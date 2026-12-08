@@ -1,0 +1,223 @@
+import type { Machine, Transition, Diff } from "./types";
+import { label } from "./model";
+export interface Position {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  l: number;
+}
+export interface LayoutEdge {
+  key: string;
+  from: string;
+  to: string;
+  labels: Set<string>;
+  transitions: Transition[];
+  diff?: Diff;
+  low?: boolean;
+}
+export function edgesOf(m: Machine) {
+  const map = new Map<string, LayoutEdge>();
+  for (const t of m.transitions)
+    for (const f of t.initial ? ["[*]"] : t.from)
+      for (const to of t.to) {
+        const k = f + "→" + to;
+        if (!map.has(k))
+          map.set(k, {
+            key: k,
+            from: f,
+            to,
+            labels: new Set(),
+            transitions: [],
+          });
+        const e = map.get(k)!;
+        e.labels.add(label(t));
+        e.transitions.push(t);
+      }
+  for (const e of map.values()) {
+    const d = e.transitions.map((t) => t.diff);
+    e.diff = d.every((x) => x === "rem")
+      ? "rem"
+      : d.includes("add")
+        ? "add"
+        : d.includes("chg")
+          ? "chg"
+          : null;
+    e.low = e.transitions.every((t) => t.provenance.confidence === "low");
+  }
+  return [...map.values()];
+}
+
+export function layout(m: Machine) {
+  const edges = edgesOf(m),
+    states = m.states.map((s) => s.value);
+  const any = edges.some((e) => e.from === "*" || e.to === "*");
+  const back = new Set<LayoutEdge>(),
+    seen = new Set<string>(),
+    stack = new Set<string>();
+  const dfs = (v: string) => {
+    seen.add(v);
+    stack.add(v);
+    for (const e of edges)
+      if (e.from === v && e.to !== v) {
+        if (stack.has(e.to)) back.add(e);
+        else if (!seen.has(e.to)) dfs(e.to);
+      }
+    stack.delete(v);
+  };
+  dfs("[*]");
+  if (any) dfs("*");
+  const layer = new Map([["[*]", 0]]);
+  if (any) layer.set("*", 0);
+  for (let i = 0; i < states.length + 2; i++)
+    for (const e of edges) {
+      if (
+        back.has(e) ||
+        e.from === e.to ||
+        !layer.has(e.from) ||
+        e.from === "*"
+      )
+        continue;
+      if ((layer.get(e.to) ?? -1) < layer.get(e.from)! + 1)
+        layer.set(e.to, layer.get(e.from)! + 1);
+    }
+  const reached = Math.max(1, ...layer.values());
+  for (const s of states)
+    if (!layer.has(s))
+      layer.set(
+        s,
+        edges.some((e) => e.from === "*" && e.to === s) ? 1 : reached + 1,
+      );
+  const ids = ["[*]", ...(any ? ["*"] : []), ...states];
+  const cols = Array.from(
+    { length: Math.max(...layer.values()) + 1 },
+    () => [] as string[],
+  );
+  ids.forEach((id) => cols[layer.get(id)!].push(id));
+  const W = (id: string) =>
+      id === "[*]" ? 16 : Math.max(76, 22 + 7.4 * (id === "*" ? 9 : id.length)),
+    H = 34,
+    GX = 118,
+    GY = 30,
+    P = 24;
+  const widths = cols.map((c) => Math.max(16, ...c.map(W))),
+    heights = cols.map((c) => Math.max(0, c.length * (H + GY) - GY)),
+    maxH = Math.max(H, ...heights),
+    pos = new Map<string, Position>();
+  let x = P;
+  cols.forEach((c, i) => {
+    let y = P + 34 + (maxH - heights[i]) / 2;
+    c.forEach((id) => {
+      const w = W(id);
+      pos.set(id, { x: x + (widths[i] - w) / 2, y, w, h: H, l: i });
+      y += H + GY;
+    });
+    x += widths[i] + GX;
+  });
+  const L = { pos, edges, width: x - GX + P + 60, height: maxH + P * 2 + 80 };
+  return L;
+}
+export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
+  if (a === b) {
+    const cx = a.x + a.w / 2;
+    return {
+      d: `M${cx - 12} ${a.y} C${cx - 30} ${a.y - 44},${cx + 30} ${a.y - 44},${cx + 12} ${a.y}`,
+      x: cx,
+      y: a.y - 38,
+    };
+  }
+  if (b.l > a.l) {
+    const ax = a.x + a.w,
+      ay = a.y + a.h / 2,
+      bx = b.x,
+      by = b.y + b.h / 2,
+      dx = (bx - ax) / 2;
+    return {
+      d: `M${ax} ${ay} C${ax + dx} ${ay},${bx - dx} ${by},${bx} ${by}`,
+      x: (ax + bx) / 2,
+      y: (ay + by) / 2 - 6,
+    };
+  }
+  if (b.l === a.l) {
+    const x1 = a.x + a.w,
+      y1 = a.y + a.h / 2,
+      x2 = b.x + b.w,
+      y2 = b.y + b.h / 2,
+      o = Math.max(x1, x2) + 34 + 16 * bend.n;
+    return {
+      d: `M${x1} ${y1} C${o} ${y1},${o} ${y2},${x2} ${y2}`,
+      x: o - 2,
+      y: (y1 + y2) / 2 + 4,
+    };
+  }
+  const sx = a.x + a.w / 2,
+    ex = b.x + b.w / 2,
+    dn = bend.down,
+    sy = dn ? a.y + a.h : a.y,
+    ey = dn ? b.y + b.h : b.y,
+    off = (dn ? 1 : -1) * (40 + 18 * bend.n + Math.abs(sx - ex) * 0.1),
+    my = (dn ? Math.max(sy, ey) : Math.min(sy, ey)) + off;
+  return {
+    d: `M${sx} ${sy} C${sx} ${my},${ex} ${my},${ex} ${ey}`,
+    x: (sx + ex) / 2,
+    y: my + (dn ? -4 : 12),
+  };
+}
+
+export function packClusters(machines: Machine[]) {
+  let x = 0,
+    y = 0,
+    h = 0;
+  return machines.map((m) => {
+    const L = layout(m),
+      w = L.width + 20,
+      height = L.height + 40;
+    if (x + w > 2100 && x) {
+      x = 0;
+      y += h + 70;
+      h = 0;
+    }
+    const placed: { x: number; y: number; w: number }[] = [];
+    const geometry = new Map<
+      string,
+      {
+        d: string;
+        x: number;
+        y: number;
+        text: string;
+        tw: number;
+        full: string;
+      }
+    >();
+    const right = new Map<number, number>();
+    let up = 0,
+      down = 0;
+    for (const e of L.edges) {
+      const a = L.pos.get(e.from),
+        b = L.pos.get(e.to);
+      if (!a || !b) continue;
+      const n = b.l === a.l ? (right.get(a.l) ?? 0) : a.y > b.y ? down++ : up++;
+      if (b.l === a.l) right.set(a.l, n + 1);
+      const p = path(a, b, { n, down: a.y > b.y }),
+        full = [...e.labels].join(", "),
+        text = full.length > 28 ? full.slice(0, 27) + "…" : full,
+        tw = 6.2 * text.length + 8;
+      for (
+        let k = 0;
+        k < 8 &&
+        placed.some(
+          (r) =>
+            Math.abs(r.x - p.x) < (r.w + tw) / 2 && Math.abs(r.y - p.y) < 15,
+        );
+        k++
+      )
+        p.y += 15;
+      placed.push({ ...p, w: tw });
+      geometry.set(e.key, { ...p, full, text, tw });
+    }
+    const c = { m, L, x, y, w, h: height, geometry };
+    x += w + 70;
+    h = Math.max(h, height);
+    return c;
+  });
+}

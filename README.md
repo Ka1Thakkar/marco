@@ -13,7 +13,9 @@ Desktop installers and CLI archives are available on [GitHub Releases](https://g
 ## Running
 
 ```sh
-# Desktop app: opens FOLDER, or asks for one.
+# Desktop app: build the bundled UI first (Node 24 and npm required).
+npm --prefix ui ci
+npm --prefix ui run build
 cargo run -p marco-app -- FOLDER
 
 # Command line: index a folder, or export Markdown, Mermaid or JSON.
@@ -29,10 +31,32 @@ first run takes minutes on a mid-sized repo; cached runs cost nothing extra. If
 the indexer fails or times out (300 seconds), marco prints one line and falls
 back to syntax attribution.
 
+For live UI development, install the Tauri CLI and run from the app directory:
+
+```sh
+cargo install tauri-cli --version '=2.13.0' --locked
+cd crates/marco-app
+cargo tauri dev
+```
+
+Tauri starts Vite on port 1420. `npm --prefix ui run dev` also opens the UI alone,
+which needs a stub Tauri bridge for workspace data. UI checks are
+`npm --prefix ui run typecheck`, `npm --prefix ui run lint`, and `npm --prefix ui test`.
+The built-page Chrome smoke test uses a fixture indexed by the Rust CLI:
+
+```sh
+cargo run -p marco -- index crates/marco-engine/tests/fixtures/convex-books -o /tmp/marco-fixture.json
+npm --prefix ui exec playwright install chromium
+npm --prefix ui run smoke -- /tmp/marco-fixture.json
+```
+
+Direct `cargo build -p marco-app` embeds the last `ui/dist` build, so rebuild the UI
+first after changing it. `cargo tauri build` does that automatically.
+
 To build an installable app locally, install the Tauri CLI once and bundle:
 
 ```sh
-cargo install tauri-cli --locked
+cargo install tauri-cli --version '=2.13.0' --locked
 cd crates/marco-app && cargo tauri build --bundles app
 # target/release/bundle/macos/marco.app
 ```

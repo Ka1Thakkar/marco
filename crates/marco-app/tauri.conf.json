@@ -4,7 +4,10 @@
   "version": "0.1.0",
   "identifier": "dev.marco.desktop",
   "build": {
-    "frontendDist": "../../ui"
+    "frontendDist": "../../ui/dist",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeDevCommand": "npm --prefix ../../ui run dev",
+    "beforeBuildCommand": "npm --prefix ../../ui run build"
   },
   "app": {
     "withGlobalTauri": true,
@@ -13,6 +16,7 @@
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420",
       "dangerousDisableAssetCspModification": ["style-src"]
     }
   },

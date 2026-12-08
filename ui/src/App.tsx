@@ -1,0 +1,334 @@
+import { useEffect, useMemo, useRef } from "react";
+import { invoke } from "./api";
+import { useAppearance } from "./appearance";
+import { Canvas, type CanvasAPI } from "./Canvas";
+import { Explorer } from "./Explorer";
+import { Inspector } from "./Inspector";
+import { ShortcutSheet, useKeyboard } from "./keyboard";
+import { layout } from "./layout";
+import { buildModel } from "./model";
+import { Handle, Pane } from "./Pane";
+import { BootScreen, BusyToast, ErrorScreen } from "./Screens";
+import { SHORTCUTS } from "./shortcuts";
+import { SourcePane } from "./SourcePane";
+import { storage } from "./storage";
+import { useStore, type AppState, type PaneName } from "./store";
+import { Toolbar } from "./Toolbar";
+import type { Comparison, Graph } from "./types";
+import {
+  choicesAt,
+  edgeSteps,
+  firstSteps,
+  scenarios,
+  type WalkStep,
+} from "./walk";
+import { WalkBar } from "./WalkBar";
+function normalize(g: Graph): Graph {
+  return {
+    ...g,
+    stateMachines: g.stateMachines.map((m) => ({
+      ...m,
+      transitions: m.transitions.map((t) =>
+        t.kind === "produce" ? { ...t, initial: true, from: [] } : t,
+      ),
+    })),
+  };
+}
+export function App() {
+  const { s, dispatch } = useStore(),
+    canvas = useRef<CanvasAPI>(null),
+    patch = (value: Partial<AppState>) => dispatch({ type: "patch", value });
+  useAppearance();
+  const model = useMemo(
+    () => (s.dataset ? buildModel(s.dataset, s.mode) : null),
+    [s.dataset, s.mode],
+  );
+  const machine =
+    model?.machines.find((m) => m.name === s.machine) ??
+    model?.machines.find((m) => m.lifecycle) ??
+    model?.machines[0];
+  async function load(command: string, args?: Record<string, unknown>) {
+    patch({ busy: "Indexing…", error: null });
+    try {
+      dispatch({
+        type: "workspace",
+        graph: normalize(await invoke<Graph>(command, args)),
+      });
+      patch({ refs: await invoke<AppState["refs"]>("refs").catch(() => null) });
+    } catch (e) {
+      patch({ error: String(e), busy: null });
+    }
+  }
+  async function open() {
+    try {
+      const path = await window.__TAURI__?.dialog.open({
+        directory: true,
+        multiple: false,
+        title: "Open a folder to index",
+      });
+      if (path) await load("open_workspace", { path });
+    } catch (e) {
+      patch({ error: String(e) });
+    }
+  }
+  async function compare(
+    base = s.refs?.defaultBase ?? "HEAD",
+    head = "WORKTREE",
+  ) {
+    patch({ busy: `Indexing ${base} and ${head}…`, menu: null });
+    try {
+      const c = await invoke<Comparison>("compare", { base, head });
+      dispatch({
+        type: "compare",
+        comparison: {
+          ...c,
+          base: normalize(c.base),
+          head: c.head === "self" ? "self" : normalize(c.head),
+          baseRef: { ...c.baseRef, id: base },
+          headRef: { ...c.headRef, id: head },
+        },
+      });
+    } catch (e) {
+      patch({ busy: null, error: String(e) });
+    }
+  }
+  async function save(next: Record<string, string | null>) {
+    const o = Object.fromEntries(
+      Object.entries(next).filter(
+        ([id, value]) => SHORTCUTS.find((k) => k.id === id)?.keys !== value,
+      ),
+    );
+    try {
+      await invoke("save_shortcuts", { overrides: o });
+      patch({ kover: o, rec: null, conflict: null, kprob: null });
+    } catch (e) {
+      patch({
+        rec: null,
+        conflict: null,
+        kprob: "Could not save shortcuts: " + String(e),
+      });
+    }
+  }
+  function pick(name: string) {
+    dispatch({ type: "pick", name });
+    canvas.current?.fit(name);
+  }
+  function applyStep(steps: WalkStep[], i: number) {
+    if (!machine || !steps[i]) return;
+    const current = steps[i];
+    patch({ walk: { steps, i } });
+    if (current.type === "state") patch({ state: current.state, edge: null });
+    else {
+      const t =
+        current.edge.transitions.find((t) => t.diff !== "rem") ??
+        current.edge.transitions[0];
+      dispatch({
+        type: "transition",
+        machine: machine.name,
+        transition: t,
+        edge: current.edge.key,
+      });
+    }
+  }
+  function start(steps: WalkStep[]) {
+    if (!steps.length) return;
+    patch({ playing: false, ci: null });
+    applyStep(steps, 0);
+    canvas.current?.fit(machine?.name);
+  }
+  function step(d: number) {
+    if (!s.walk || !machine) return;
+    let steps = s.walk.steps;
+    let i = Math.max(0, s.walk.i + d);
+    if (i >= steps.length) {
+      const current = steps.at(-1)!;
+      if (s.flow === "scenarios" || current.type !== "state") {
+        patch({ playing: false });
+        return;
+      }
+      const choices = choicesAt(machine, current.state);
+      if (choices.length !== 1) {
+        patch({ playing: false });
+        return;
+      }
+      steps = [...steps, ...edgeSteps(choices[0])];
+    }
+    i = Math.min(i, steps.length - 1);
+    applyStep(steps, i);
+  }
+  function change(index: number) {
+    if (!model?.changes.length) return;
+    const i = (index + model.changes.length) % model.changes.length,
+      c = model.changes[i];
+    patch({
+      ci: i,
+      machine: c.m,
+      state: c.target?.state ?? null,
+      edge: null,
+      bottomTab: c.schema ? "schema" : "code",
+      ...(c.file ? { file: c.file.file, line: c.file.line } : {}),
+    });
+    if (c.t) {
+      const m = model.machines.find((m) => m.name === c.m)!;
+      dispatch({
+        type: "transition",
+        machine: c.m,
+        transition: c.t,
+        edge: layout(m).edges.find((e) => e.transitions.includes(c.t!))?.key,
+      });
+    }
+    canvas.current?.fit(c.m);
+  }
+  useKeyboard((id) => {
+    if (id.startsWith("panes."))
+      dispatch({ type: "pane", pane: id.slice(6) as PaneName | "focus" });
+    else if (id === "workspace.open") void open();
+    else if (id === "mode.compare") void compare();
+    else if (id === "mode.explore") patch({ mode: "explore" });
+    else if (id === "search.focus") document.getElementById("q")?.focus();
+    else if (id === "help.shortcuts") patch({ keys: !s.keys });
+    else if (id === "settings.toggle") patch({ settings: !s.settings });
+    else if (id === "zoom.in") canvas.current?.zoom(1.25);
+    else if (id === "zoom.out") canvas.current?.zoom(0.8);
+    else if (id === "zoom.fit") canvas.current?.fit();
+    else if (id === "zoom.machine") canvas.current?.fit(machine?.name);
+    else if (id === "walk.next") {
+      if (s.mode === "compare") change((s.ci ?? -1) + 1);
+      else if (s.walk) step(1);
+      else if (machine) start(firstSteps(machine));
+    } else if (id === "walk.prev") {
+      if (s.mode === "compare") change((s.ci ?? 1) - 1);
+      else step(-1);
+    } else if (id === "walk.play") {
+      if (!s.walk && machine)
+        start(scenarios(machine)[0]?.steps ?? firstSteps(machine));
+      patch({ playing: !s.playing });
+    }
+  }, save);
+  useEffect(() => {
+    let alive = true;
+    invoke<Graph | null>("workspace")
+      .then((g) => {
+        if (alive && g) dispatch({ type: "workspace", graph: normalize(g) });
+      })
+      .catch((e) => {
+        if (alive) dispatch({ type: "patch", value: { error: String(e) } });
+      });
+    invoke<AppState["refs"]>("refs")
+      .then((refs) => {
+        if (alive) dispatch({ type: "patch", value: { refs } });
+      })
+      .catch(() => {});
+    invoke<AppState["kover"]>("shortcuts")
+      .then((kover) => {
+        if (alive) dispatch({ type: "patch", value: { kover } });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [dispatch]);
+  useEffect(() => {
+    for (const k of [
+      "panes",
+      "sizes",
+      "theme",
+      "themeId",
+      "accents",
+      "imported",
+      "flow",
+    ] as const)
+      storage.set(k, s[k]);
+  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow]);
+  useEffect(() => {
+    if (!s.playing) return;
+    const timer = setInterval(() => step(1), 1100);
+    return () => clearInterval(timer);
+  });
+  if (s.error && !s.dataset)
+    return <ErrorScreen message={s.error} open={() => void open()} />;
+  if (!model || !machine)
+    return (
+      <BootScreen
+        title={s.dataset ? "No state machines found" : "marco"}
+        open={() => void open()}
+      >
+        <p>{s.busy ?? "Open a folder to see its state machines."}</p>
+      </BootScreen>
+    );
+  return (
+    <div
+      className="studio"
+      onClick={(e) => {
+        const target = e.target as Element;
+        if (s.menu && !target.closest(".refs")) patch({ menu: null });
+        if (s.settings && !target.closest(".toggles"))
+          patch({ settings: false });
+      }}
+    >
+      <Toolbar
+        machines={model.machines}
+        open={() => void open()}
+        compare={(b, h) => void compare(b, h)}
+        pick={pick}
+      />
+      <main
+        className="body"
+        style={{
+          gridTemplateColumns: `${s.panes.left ? s.sizes.left + "px 4px" : "0 0"} minmax(0,1fr) ${s.panes.right ? "4px " + s.sizes.right + "px" : "0 0"}`,
+        }}
+      >
+        <Pane name="left">
+          <Explorer
+            model={model}
+            machine={machine}
+            pick={pick}
+            change={change}
+            walk={start}
+          />
+        </Pane>
+        <Handle name="left" />
+        <div
+          className="center"
+          style={{
+            gridTemplateRows: `minmax(0,1fr) ${s.panes.bottom ? "4px " + s.sizes.bottom + "px" : "0 0"}`,
+          }}
+        >
+          <Canvas
+            ref={canvas}
+            machines={model.machines}
+            focusChange={s.ci === null ? undefined : model.changes[s.ci]}
+          >
+            <WalkBar
+              machine={machine}
+              model={model}
+              start={start}
+              step={step}
+              change={change}
+              choose={(edge) => {
+                if (s.walk)
+                  applyStep(
+                    [
+                      ...s.walk.steps.slice(0, s.walk.i + 1),
+                      ...edgeSteps(edge),
+                    ],
+                    s.walk.i + 1,
+                  );
+              }}
+            />
+          </Canvas>
+          <Handle name="bottom" />
+          <Pane name="bottom">
+            <SourcePane machine={machine} />
+          </Pane>
+        </div>
+        <Handle name="right" />
+        <Pane name="right">
+          <Inspector machine={machine} />
+        </Pane>
+      </main>
+      {s.keys && <ShortcutSheet save={save} />}
+      <BusyToast text={s.busy ?? s.error} />
+    </div>
+  );
+}
