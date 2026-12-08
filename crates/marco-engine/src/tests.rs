@@ -347,3 +347,28 @@ fn an_earlier_write_after_the_guard_wins() {
         assert_eq!(by_to(v).from_source, FromSource::Sequence);
     }
 }
+
+#[test]
+fn declared_return_type_picks_the_domain() {
+    // Two types allow "failed", declared in other files; the return type decides.
+    let contracts = r#"
+        export type UpdateStatus = { state: "checking" } | { state: "up-to-date" } | { state: "failed"; problem: string };
+    "#;
+    let web = r#"
+        type Opening = { state: "opening" } | { state: "open" } | { state: "failed"; message: string };
+    "#;
+    let service = r#"
+        export class UpdateService {
+            async check(ok: boolean): Promise<UpdateStatus> {
+                if (!ok) return { state: "failed", problem: "network" };
+                return ok ? { state: "up-to-date" } : ({ state: "failed", problem: "verification" });
+            }
+        }
+        const fallback = (): UpdateStatus => ({ state: "checking" });
+        const opened = { state: "failed", message: "x" } satisfies Opening;
+    "#;
+    let g = index_sources(&[("contracts.ts", contracts), ("web.ts", web), ("service.ts", service)], &[]).unwrap();
+    let writes_in = |name: &str| machine(&g, name).transitions.iter().filter(|t| t.write.file == "service.ts").count();
+    assert_eq!(writes_in("UpdateStatus.state"), 4);
+    assert_eq!(writes_in("Opening.state"), 1);
+}

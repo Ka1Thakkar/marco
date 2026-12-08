@@ -591,6 +591,39 @@ fn unconditional_anchor(node: Node) -> Option<(usize, usize)> {
 }
 
 /// `useEffect`, `React.useCallback`, ...: the callee's last name is `use` + a capital.
+/// The type names written for the object literal that holds this write: the
+/// enclosing function's return type when the object is returned (through
+/// ternaries, parentheses and arrow bodies), a typed variable, or `as T` /
+/// `satisfies T`. `Promise<UpdateStatus>` yields both `Promise` and `UpdateStatus`.
+fn declared_types(write_node: Node, src: &str) -> Option<BTreeSet<String>> {
+    let obj = write_node.parent().filter(|o| o.kind() == "object")?;
+    let mut cur = obj;
+    let annotation = loop {
+        let parent = cur.parent()?;
+        match parent.kind() {
+            "parenthesized_expression" | "ternary_expression" => cur = parent,
+            "as_expression" | "satisfies_expression" => break named_children(parent).into_iter().find(|c| c.id() != cur.id()),
+            "variable_declarator" => break parent.child_by_field_name("type"),
+            "return_statement" => {
+                let mut f = parent.parent();
+                while let Some(x) = f.filter(|x| !is_function(*x)) {
+                    f = x.parent();
+                }
+                break f?.child_by_field_name("return_type");
+            }
+            "arrow_function" if parent.child_by_field_name("body").map(|b| b.id()) == Some(cur.id()) => break parent.child_by_field_name("return_type"),
+            _ => return None,
+        }
+    }?;
+    let mut names = BTreeSet::new();
+    walk(annotation, &mut |n| {
+        if n.kind() == "type_identifier" {
+            names.insert(text(n, src).to_string());
+        }
+    });
+    (!names.is_empty()).then_some(names)
+}
+
 fn is_hook(callee: Node, src: &str) -> bool {
     let name = text(callee, src).rsplit('.').next().unwrap_or("");
     name.strip_prefix("use").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
@@ -697,9 +730,21 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                 }
                 candidates.push((di, to));
             }
-            // Without types we can't tell `Opening.state` from `UpdateStatus.state` when
-            // both allow "failed". Prefer a domain declared in the same file. (SCIP
-            // types replace this guess when an index is available.)
+            // Several domains can allow the same value (`Opening.state` and
+            // `UpdateStatus.state` both allow "failed"). A type written next to the
+            // object decides: a function's return type, a typed variable, `as` or
+            // `satisfies`.
+            if candidates.len() > 1
+                && let Some(names) = declared_types(raw.node, src)
+            {
+                let typed: Vec<(usize, Vec<String>)> =
+                    candidates.iter().filter(|(di, _)| domains[*di].holders.iter().any(|h| names.contains(&h.owner))).cloned().collect();
+                if !typed.is_empty() {
+                    candidates = typed;
+                }
+            }
+            // Otherwise prefer a domain declared in the same file. (SCIP types replace
+            // this guess when an index is available.)
             if candidates.len() > 1 {
                 let local: Vec<(usize, Vec<String>)> =
                     candidates.iter().filter(|(di, _)| domains[*di].holders.iter().any(|h| h.location.file == file.rel)).cloned().collect();
