@@ -4,6 +4,7 @@
 //! recognizers written as ast-grep rules (`recognizers/*.yml`).
 
 mod build;
+mod callers;
 mod domains;
 mod explicit;
 pub mod export;

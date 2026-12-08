@@ -528,6 +528,11 @@
       "description": "How the prior state (\"from\") of a transition was found.",
       "oneOf": [
         {
+          "description": "Every visible caller checks the prior state (up to two calls deep).",
+          "type": "string",
+          "const": "caller"
+        },
+        {
           "description": "A guard on the state dominates the write.",
           "type": "string",
           "const": "guard"
@@ -557,6 +562,13 @@
     "Guard": {
       "type": "object",
       "properties": {
+        "caller": {
+          "description": "Function containing a caller guard; absent for guards at the write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "text": {
           "description": "The condition as written, negated with `not (...)` when the write runs only if it is false.",
           "type": "string"

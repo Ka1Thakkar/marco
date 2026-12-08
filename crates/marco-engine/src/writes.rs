@@ -144,7 +144,7 @@ pub(crate) fn trigger_name(node: Node, src: &str, entries: &BTreeMap<(usize, usi
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Constraint {
     /// Allowed prior values; None means unconstrained.
-    allowed: Option<BTreeSet<String>>,
+    pub(crate) allowed: Option<BTreeSet<String>>,
     /// The condition compares the field with a dynamic value (e.g. `book.status === args.status`):
     /// Some(true) when they are equal under the assumption, Some(false) when they differ.
     dynamic_eq: Option<bool>,
@@ -740,6 +740,7 @@ fn enclosing_positions(node: Node, src: &str) -> Vec<(usize, usize)> {
 }
 
 pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut [Domain], types: &crate::types::TypeIndex) {
+    let calls = crate::callers::CallIndex::new(files);
     for (file_idx, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let entries = facts.entries_for(file_idx);
@@ -891,7 +892,12 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                 let c = constraint_from(cond, &raw.field, positive, &d.values, src);
                 let shown = one_line(text(cond, src).trim_start_matches('(').trim_end_matches(')'), 90);
                 let about_state = c.allowed.is_some() || c.dynamic_eq.is_some();
-                guards.push(Guard { text: if positive { shown } else { format!("not ({shown})") }, about_state, location: loc(file, cond) });
+                guards.push(Guard {
+                    caller: None,
+                    text: if positive { shown } else { format!("not ({shown})") },
+                    about_state,
+                    location: loc(file, cond),
+                });
                 if let Some(a) = c.allowed {
                     if !raw.branch.iter().any(|(b, _)| b.id() == cond.id()) {
                         last_state_guard = last_state_guard.max(cond.start_byte());
@@ -935,6 +941,27 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                         }
                         break;
                     }
+                }
+            }
+
+            if !initial && allowed.is_none() {
+                let object = raw
+                    .node
+                    .child_by_field_name("left")
+                    .filter(|n| n.kind() == "member_expression")
+                    .and_then(|n| n.child_by_field_name("object"))
+                    .or_else(|| {
+                        context_for(raw.node, file_idx, facts)
+                            .and_then(|c| c.target)
+                            .and_then(|(a, b)| file.tree_root().descendant_for_byte_range(a, b))
+                            .map(|n| if n.kind() == "member_expression" { n.child_by_field_name("object").unwrap_or(n) } else { n })
+                    });
+                if let Some(object) = object
+                    && let Some((set, caller_guards)) = calls.infer(file_idx, raw.node, object, &raw.field, &d.values)
+                {
+                    allowed = Some(set);
+                    guards.extend(caller_guards);
+                    from_source = FromSource::Caller;
                 }
             }
 

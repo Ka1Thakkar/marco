@@ -115,7 +115,12 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 guards: t
                     .guards
                     .iter()
-                    .map(|g| marco_graph::Guard { text: g.text.clone(), about_state: g.about_state, location: g.location.clone() })
+                    .map(|g| marco_graph::Guard {
+                        caller: g.caller.clone(),
+                        text: g.text.clone(),
+                        about_state: g.about_state,
+                        location: g.location.clone(),
+                    })
                     .collect(),
                 excludes_self_loop: t.excludes_self_loop,
                 event: t.event.clone(),

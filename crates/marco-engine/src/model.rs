@@ -57,6 +57,7 @@ pub(crate) struct Transition {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Guard {
+    pub caller: Option<String>,
     pub text: String,
     /// The condition narrows the state field itself.
     pub about_state: bool,
