@@ -1,0 +1,7 @@
+# Check out text files with LF everywhere, so scripts and checks behave the same on Windows.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.woff2 binary
+*.scip binary

@@ -1,6 +1,6 @@
 name: Scheduled beta
 
-# Builds and publishes a beta from foundation once a day, but only when foundation has
+# Builds and publishes a beta from main once a day, but only when main has
 # moved since the last published beta. Set the repository variable
 # PAUSE_BETA to true to pause it. Runs never overlap, and share a queue with
 # stable promotion so two releases are never numbered at once.
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Build even if foundation hasn't changed since the last beta
+        description: Build even if main hasn't changed since the last beta
         type: boolean
         default: false
 
@@ -34,7 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: foundation
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -54,7 +54,7 @@ jobs:
           if [[ -n "$last" ]]; then last_sha="$(git rev-list -n 1 "$last")"; fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           if [[ "$sha" == "$last_sha" && "$FORCE" != true ]]; then
-            echo "foundation is still at $last ($sha); nothing to build." >> "$GITHUB_STEP_SUMMARY"
+            echo "main is still at $last ($sha); nothing to build." >> "$GITHUB_STEP_SUMMARY"
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi

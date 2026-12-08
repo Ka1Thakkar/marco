@@ -4,7 +4,7 @@ Download desktop installers and CLI archives from [GitHub Releases](https://gith
 
 ## Channels
 
-- **Beta** (`X.Y.Z-beta.N`) is built daily from `foundation` when its commit changes. It is a GitHub prerelease and is never marked latest.
+- **Beta** (`X.Y.Z-beta.N`) is built daily from `main` when its commit changes. It is a GitHub prerelease and is never marked latest.
 - **Stable** (`X.Y.Z`) rebuilds the exact commit of a published beta. The release stays a draft until the maintainer reviews and publishes it.
 
 Updates are manual: download and install a newer release from your chosen channel. An in-app updater is future work. Tauri's updater uses minisign keys; Leaflogue's Ed25519 PEM keys are not compatible.

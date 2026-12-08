@@ -1,12 +1,12 @@
 # Release operations
 
-The release source branch is `foundation`. No release job commits version changes: it stamps the workspace, Cargo.lock and Tauri configuration in its checkout, and checks that all versions agree with the intended tag.
+The release source branch is `main`; betas are built only from `main`. No release job commits version changes: it stamps the workspace, Cargo.lock and Tauri configuration in its checkout, and checks that all versions agree with the intended tag.
 
 ## Repository setup
 
 Enable GitHub Actions and allow the release jobs' requested `contents: write`, `id-token: write` and `attestations: write` permissions. Build provenance requires a repository/account plan that supports GitHub artifact attestations. No signing secrets or GitHub environments are required.
 
-Scheduled workflows run from the repository's default branch. Keep the workflow files on that branch (normally `foundation`); the beta planner explicitly checks out `foundation` regardless. Manual runs should also use the maintained workflow branch.
+Scheduled workflows run from the repository's default branch. Keep the workflow files on that branch; the beta planner explicitly checks out `main` regardless. Manual runs should also use the maintained workflow branch.
 
 The optional repository variable `PAUSE_BETA=true` disables beta runs, including manual runs. Unset it or set it to `false` to resume. No other repository variables are required.
 

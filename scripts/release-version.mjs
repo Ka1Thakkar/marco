@@ -9,7 +9,7 @@ if (!['stamp', 'verify'].includes(command) || !/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)
   throw new Error('Usage: release-version.mjs stamp|verify vX.Y.Z[-beta.N]');
 }
 const version = tag.slice(1);
-const read = (path) => readFileSync(resolve(root, path), 'utf8');
+const read = (path) => readFileSync(resolve(root, path), 'utf8').replace(/\r\n/g, '\n');
 const write = (path, value) => writeFileSync(resolve(root, path), value);
 const manifests = readdirSync(resolve(root, 'crates')).map((name) => read(`crates/${name}/Cargo.toml`));
 const names = manifests.map((manifest) => {
