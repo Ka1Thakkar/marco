@@ -555,18 +555,17 @@ enum Basis {
 }
 
 impl Basis {
-    fn confidence(&self, to_known: bool) -> Confidence {
+    fn confidence(&self) -> Confidence {
         match self {
             Basis::Type(_) => Confidence::High,
             Basis::Ambiguous(_) => Confidence::Low,
-            _ if !to_known => Confidence::Medium,
             Basis::Only | Basis::DeclaredType(_) => Confidence::High,
             Basis::SameFile | Basis::Imported(_) | Basis::SameFolder => Confidence::Medium,
         }
     }
 
-    fn reason(&self, to_known: bool) -> String {
-        let r = match self {
+    fn reason(&self) -> String {
+        match self {
             Basis::Type(owner) => format!("TypeScript types this value as {owner}"),
             Basis::Only => "the only state machine with this field and value".to_string(),
             Basis::DeclaredType(t) => format!("the value is declared as {t}"),
@@ -574,8 +573,7 @@ impl Basis {
             Basis::Imported(t) => format!("other machines also fit; this file imports {t}"),
             Basis::SameFolder => "other machines also fit; this one is declared in the same folder".to_string(),
             Basis::Ambiguous(names) => format!("could belong to any of {}", names.join(", ")),
-        };
-        if to_known { r } else { format!("{r}; the value written is not known here") }
+        }
     }
 }
 
@@ -948,11 +946,18 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                     None => vec!["*".into()],
                 }
             };
-            let to_known = a.to != ["*"];
-            let confidence = a.basis.confidence(to_known);
-            let reason = a.basis.reason(to_known);
+            // A dynamic value reaches the database only through a validator or the
+            // table's schema, both of which Convex enforces: it is one of the
+            // domain's values, so list them rather than "unknown".
+            let dynamic = a.to == ["*"];
+            let to: Vec<String> = if dynamic { d.values.clone() } else { a.to.clone() };
+            let confidence = a.basis.confidence();
+            let mut reason = a.basis.reason();
+            if dynamic {
+                reason.push_str("; the value comes from a validated argument, so it can be any state");
+            }
             if initial {
-                for t in &a.to {
+                for t in &to {
                     if !d.initial.contains(t) {
                         d.initial.push(t.clone());
                     }
@@ -961,7 +966,7 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
             let ctx = context_for(raw.node, file_idx, facts);
             d.transitions.push(Transition {
                 from,
-                to: a.to.clone(),
+                to,
                 initial,
                 trigger: trigger_name(raw.node, src, &entries),
                 kind: a.kind,

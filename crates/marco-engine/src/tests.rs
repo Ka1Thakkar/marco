@@ -65,8 +65,11 @@ fn dynamic_write_typed_by_args_validator_excludes_self_loop() {
     "#;
     let g = index_sources(&[("library.ts", code)], &["convex"]).unwrap();
     let t = &machine(&g, "readingStatus").transitions[0];
-    assert_eq!((t.from.clone(), t.to.clone()), (vec!["*".to_string()], vec!["*".to_string()]));
+    // The validator limits the written value to the domain, so every state is a target.
+    assert_eq!(t.from, vec!["*".to_string()]);
+    assert_eq!(t.to, vec!["unread", "reading", "finished"]);
     assert!(t.excludes_self_loop);
+    assert!(t.provenance.reason.as_deref().unwrap().contains("validated argument"));
 }
 
 #[test]

@@ -102,6 +102,17 @@ unknown state references, and invalid source lines are rejected.
    Change goldens only when source review establishes a correction. Never accept
    inferred output as the golden simply to improve the score.
 
+## Progress
+
+Totals per engine change, same goldens and pinned commits. P is precision, R is recall.
+
+| Engine change | leaflogue transitions P / R | libredex transitions P / R | leaflogue initial R | libredex initial R |
+| --- | --- | --- | --- | --- |
+| Baseline (`b60b7fa`) | 43.75% / 35.00% | 45.45% / 38.46% | 26.67% | 28.57% |
+| Validated dynamic values list the domain's states | 62.50% / 50.00% | 72.73% / 61.54% | 66.67% | 71.43% |
+
+The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
