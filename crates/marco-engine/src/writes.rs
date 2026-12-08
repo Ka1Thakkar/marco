@@ -488,6 +488,40 @@ struct RawWrite<'t> {
     node: Node<'t>,
     field: String,
     value: Node<'t>,
+    /// Conditions of the ternary branches this value sits in, when they test the
+    /// state itself (`status: s === "paid" ? "refunded" : "cancelled"`).
+    branch: Vec<(Node<'t>, bool)>,
+}
+
+/// True when `cond` reads `<x>.<field>`.
+fn mentions_field(cond: Node, field: &str, src: &str) -> bool {
+    let mut found = false;
+    walk(cond, &mut |n| {
+        if n.kind() == "member_expression" && n.child_by_field_name("property").map(|p| text(p, src)) == Some(field) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Split a value into its ternary branches while the condition tests the state,
+/// so each branch gets its own prior states.
+fn split_branches<'t>(value: Node<'t>, field: &str, src: &str, branch: Vec<(Node<'t>, bool)>, out: &mut Vec<(Node<'t>, Vec<(Node<'t>, bool)>)>) {
+    let v = unwrap_expr(value);
+    if v.kind() == "ternary_expression"
+        && let (Some(c), Some(yes), Some(no)) =
+            (v.child_by_field_name("condition"), v.child_by_field_name("consequence"), v.child_by_field_name("alternative"))
+        && mentions_field(c, field, src)
+    {
+        let mut b = branch.clone();
+        b.push((c, true));
+        split_branches(yes, field, src, b, out);
+        let mut b = branch;
+        b.push((c, false));
+        split_branches(no, field, src, b, out);
+        return;
+    }
+    out.push((value, branch));
 }
 
 /// A write attributed to a domain, with what it writes.
@@ -525,7 +559,11 @@ fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
         if enclosing_table(node, src).is_some() {
             return; // schema definitions, not writes
         }
-        out.push(RawWrite { node, field, value });
+        let mut parts = Vec::new();
+        split_branches(value, &field, src, Vec::new(), &mut parts);
+        for (value, branch) in parts {
+            out.push(RawWrite { node, field: field.clone(), value, branch });
+        }
     });
     out
 }
@@ -678,15 +716,16 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
         }
 
         // Anchors for the sequence rule: unconditional literal writes, by position.
-        let mut anchors: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
+        let mut anchors: BTreeMap<(usize, usize, usize), (Vec<String>, usize)> = BTreeMap::new();
         for a in &attributed {
             // Only updates: an initial value (`useState(x)`) is not the prior state of
-            // code that runs later, such as an effect.
-            if a.kind != WriteKind::Update || a.to.iter().any(|v| v == "*") {
+            // code that runs later, such as an effect. A ternary branch is conditional.
+            if a.kind != WriteKind::Update || a.to.iter().any(|v| v == "*") || !raws[a.raw].branch.is_empty() {
                 continue;
             }
             if let Some((block, index)) = unconditional_anchor(a.node) {
-                anchors.entry((a.domain, block, index)).or_default().extend(a.to.iter().cloned());
+                let entry = anchors.entry((a.domain, block, index)).or_insert_with(|| (Vec::new(), a.node.start_byte()));
+                entry.0.extend(a.to.iter().cloned());
             }
         }
 
@@ -698,12 +737,18 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
             let mut allowed: Option<BTreeSet<String>> = None;
             let mut excludes_self_loop = false;
             let mut guards = Vec::new();
-            for (cond, positive) in dominating_conditions(raw.node) {
+            // Where the last condition that narrowed the state sits, to compare with earlier writes.
+            let mut last_state_guard = 0;
+            let conditions = dominating_conditions(raw.node).into_iter().chain(raw.branch.iter().copied());
+            for (cond, positive) in conditions {
                 let c = constraint_from(cond, &raw.field, positive, &d.values, src);
                 let shown = one_line(text(cond, src).trim_start_matches('(').trim_end_matches(')'), 90);
                 let about_state = c.allowed.is_some() || c.dynamic_eq.is_some();
                 guards.push(Guard { text: if positive { shown } else { format!("not ({shown})") }, about_state, location: loc(file, cond) });
                 if let Some(a) = c.allowed {
+                    if !raw.branch.iter().any(|(b, _)| b.id() == cond.id()) {
+                        last_state_guard = last_state_guard.max(cond.start_byte());
+                    }
                     allowed = Some(match allowed {
                         Some(prev) => &prev & &a,
                         None => a,
@@ -723,13 +768,24 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
             };
 
             // Sequence rule: an earlier unconditional write of this state in the same
-            // flow is the prior state (`set(syncing)` ... later `set(idle)`).
-            if !initial && allowed.is_none() && a.kind == WriteKind::Update {
+            // flow is the prior state (`set(syncing)` ... later `set(idle)`). It also
+            // wins over a guard that comes before it: after `if (s !== "address") return;
+            // set(paying)`, a later write starts from paying, not address.
+            if !initial && a.kind == WriteKind::Update {
                 for (block, index) in enclosing_positions(raw.node, src) {
                     let earlier = anchors.range((a.domain, block, 0)..(a.domain, block, index)).next_back();
-                    if let Some((_, values)) = earlier {
-                        allowed = Some(values.iter().cloned().collect());
-                        from_source = FromSource::Sequence;
+                    if let Some((_, (values, at))) = earlier {
+                        if allowed.is_none() || *at > last_state_guard {
+                            let mut set: BTreeSet<String> = values.iter().cloned().collect();
+                            // Ternary branches still narrow within the earlier write's values.
+                            for (cond, positive) in &raw.branch {
+                                if let Some(b) = constraint_from(*cond, &raw.field, *positive, &d.values, src).allowed {
+                                    set = &set & &b;
+                                }
+                            }
+                            allowed = Some(set);
+                            from_source = FromSource::Sequence;
+                        }
                         break;
                     }
                 }

@@ -305,3 +305,45 @@ fn effects_do_not_follow_the_initial_value() {
     assert_eq!(by_to("opening").from, vec!["*"]);
     assert_eq!(by_to("open").from, vec!["opening"]);
 }
+
+#[test]
+fn a_ternary_on_the_state_splits_its_prior_states() {
+    let code = r#"
+        export const tables = { orders: defineTable({ status: v.union(v.literal("placed"), v.literal("paid"), v.literal("shipped"), v.literal("cancelled"), v.literal("refunded")) }) };
+        export const cancel = mutation({ args: { id: v.id("orders") }, handler: async (ctx, args) => {
+            const order = await ctx.db.get(args.id);
+            if (order.status === "shipped") throw new Error("too late");
+            await ctx.db.patch(order._id, { status: order.status === "paid" ? "refunded" : "cancelled" });
+        } });
+    "#;
+    let g = index_sources(&[("orders.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "orders.status");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(by_to("refunded").from, vec!["paid"]);
+    assert_eq!(by_to("cancelled").from, vec!["cancelled", "placed", "refunded"]);
+}
+
+#[test]
+fn an_earlier_write_after_the_guard_wins() {
+    let code = r#"
+        type Checkout = { step: "address" } | { step: "paying" } | { step: "confirmed" } | { step: "declined" };
+        export function Flow() {
+            const [checkout, setCheckout] = useState<Checkout>({ step: "address" });
+            async function pay() {
+                if (checkout.step !== "address") return;
+                setCheckout({ step: "paying" });
+                try { await charge(); setCheckout({ step: "confirmed" }); }
+                catch (e) { setCheckout({ step: "declined" }); }
+            }
+        }
+    "#;
+    let g = index_sources(&[("flow.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "Checkout.step");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap();
+    assert_eq!(by_to("paying").from, vec!["address"]);
+    assert_eq!(by_to("paying").from_source, FromSource::Guard);
+    for v in ["confirmed", "declined"] {
+        assert_eq!(by_to(v).from, vec!["paying"], "{v}");
+        assert_eq!(by_to(v).from_source, FromSource::Sequence);
+    }
+}
