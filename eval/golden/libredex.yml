@@ -1,0 +1,100 @@
+repo: libredex
+commit: d14da02e6687227518c067b94e748a4bbaa74131
+notes: "Hand reviewed source baseline. Sets describe all possible literal values at a write; [] has no previous holder, [\"*\"] is an unconstrained previous state. State-preserving read projections are excluded for persisted table machines. Locations are review evidence, not matching keys. Trigger labels follow marco function/entry naming. Unresolved alias/IPC boundaries are noted per machine."
+machines:
+  - name: "readingStatus"
+    states: ["unread", "reading", "finished", "paused"]
+    initial: ["unread", "reading", "finished", "paused"]
+    notes: "Convex tables.ts readingStatus validator holds books.status and readingStatusEvents.status. Inserts may restore any status from sync; createBook defaults unread. Only persisted writes count; mapBook and response projections are not state changes. Equal-state guard on setBookReadingStatus excludes self loops but does not narrow the from set. Wildcard means unconstrained prior state, not the enumerated domain."
+    transitions:
+      - from: ["*"]
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "applySyncedBook"
+        write: {"file": "convex/library.ts", "line": 428}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "applySyncedBook"
+        write: {"file": "convex/library.ts", "line": 432}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "mergeStatusEvents"
+        write: {"file": "convex/library.ts", "line": 478}
+      - from: []
+        to: ["unread"]
+        trigger: "internalMutation:createBook > handler"
+        write: {"file": "convex/library.ts", "line": 844}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:setBookReadingStatus > handler"
+        write: {"file": "convex/library.ts", "line": 1276}
+      - from: ["*"]
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:setBookReadingStatus > handler"
+        write: {"file": "convex/library.ts", "line": 1283}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:mergeBooks > handler"
+        write: {"file": "convex/library.ts", "line": 1410}
+  - name: "notes.origin"
+    states: ["reader", "import", "ai"]
+    initial: ["reader", "import", "ai"]
+    notes: "Persisted Convex notes provenance. createHighlight noteOrigin accepts reader/import; createNote accepts all three and defaults reader. Editing makes any prior origin reader; replay can restore any origin. Read projections are excluded. Validators: convex/tables.ts and convex/libraryContracts.ts."
+    transitions:
+      - from: []
+        to: ["reader", "import"]
+        trigger: "internalMutation:createHighlight > handler"
+        write: {"file": "convex/library.ts", "line": 936}
+      - from: []
+        to: ["reader", "import", "ai"]
+        trigger: "internalMutation:createNote > handler"
+        write: {"file": "convex/library.ts", "line": 1023}
+      - from: ["*"]
+        to: ["reader"]
+        trigger: "internalMutation:updateNote > handler"
+        write: {"file": "convex/library.ts", "line": 1054}
+      - from: ["*"]
+        to: ["reader", "import", "ai"]
+        trigger: "applySyncedNote"
+        write: {"file": "convex/library.ts", "line": 1563}
+      - from: []
+        to: ["reader", "import", "ai"]
+        trigger: "applySyncedNote"
+        write: {"file": "convex/library.ts", "line": 1566}
+  - name: "libraryMembers.role"
+    states: ["owner", "editor", "viewer"]
+    initial: ["owner", "editor", "viewer"]
+    notes: "convex/tables.ts and convex/access.ts. Provision accepts all roles, default owner; host ownership upgrades editor/viewer. Deletion removes the holder, not a domain state."
+    transitions:
+      - from: ["*"]
+        to: ["owner", "editor", "viewer"]
+        trigger: "internalMutation:provisionLibrary > handler"
+        write: {"file": "convex/access.ts", "line": 35}
+      - from: []
+        to: ["owner", "editor", "viewer"]
+        trigger: "internalMutation:provisionLibrary > handler"
+        write: {"file": "convex/access.ts", "line": 36}
+      - from: ["editor", "viewer"]
+        to: ["owner"]
+        trigger: "internalMutation:provisionHostOwner > handler"
+        write: {"file": "convex/access.ts", "line": 68}
+      - from: []
+        to: ["owner"]
+        trigger: "internalMutation:provisionHostOwner > handler"
+        write: {"file": "convex/access.ts", "line": 70}
+  - name: "ReadingStatus"
+    states: ["unread", "reading", "finished", "paused"]
+    initial: ["unread", "reading", "finished", "paused"]
+    notes: "Vendored contract vendor/leaflogue/contracts/src/index.ts:14. This contract-level domain is separate from the Convex validator readingStatus above. Representative value constructors/projections in webWorks and reading expose the same state set. Projections create values rather than mutate a book. General imported/synced Book creation may have any initial state; unread describes newly authored books; synced constructors admit the full domain. The field/domain association is uncertain for untyped DTOs; only typed Book constructors and projections are asserted, not a second independent book lifecycle."
+    transitions:
+      - from: []
+        to: ["unread"]
+        trigger: "addWork"
+        write: {"file": "convex/webWorks.ts", "line": 341}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "mapBook"
+        write: {"file": "convex/reading.ts", "line": 167}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "recordStatus"
+        write: {"file": "convex/webWorks.ts", "line": 447}

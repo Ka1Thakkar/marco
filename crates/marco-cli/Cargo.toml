@@ -15,3 +15,5 @@ clap.workspace = true
 marco-engine = { path = "../marco-engine" }
 marco-graph = { path = "../marco-graph" }
 serde_json.workspace = true
+serde.workspace = true
+serde-saphyr = "2.2"
