@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>marco</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --text: #1d2125; --muted: #5f6b76; --line: #dde1e5;
+  --accent: #0f766e; --accent-soft: #ccebe7; --warn: #b45309; --warn-soft: #fdf0dc;
+  --node: #ffffff; --node-line: #9aa5af; --code-bg: #f1f3f4; --hit: #fff5c2;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15181b; --panel: #1c2024; --text: #e4e7ea; --muted: #97a3ad; --line: #2e353b;
+    --accent: #2dd4bf; --accent-soft: #123b37; --warn: #f59e0b; --warn-soft: #3a2a10;
+    --node: #20262b; --node-line: #5b6670; --code-bg: #161a1d; --hit: #3b3514;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+button { font: inherit; color: inherit; }
+code, pre { font-family: var(--mono); font-size: 12.5px; }
+.app { display: grid; grid-template-columns: 290px 1fr; height: 100vh; }
+aside { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 14px 16px 6px; font-weight: 650; font-size: 16px; }
+.brand img { width: 22px; height: 22px; }
+.ws { padding: 0 16px 10px; color: var(--muted); font-size: 12px; word-break: break-all; }
+.filters { padding: 0 12px 10px; display: grid; gap: 8px; border-bottom: 1px solid var(--line); }
+.filters input[type=search] { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+.filters label { color: var(--muted); font-size: 12.5px; display: flex; gap: 6px; align-items: center; }
+.list { overflow: auto; flex: 1; padding: 6px; }
+.group { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; padding: 10px 10px 4px; }
+.item { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 7px 10px; border-radius: 6px; cursor: pointer; }
+.item:hover { background: var(--bg); }
+.item[aria-current=true] { background: var(--accent-soft); }
+.item .n { font-weight: 560; overflow-wrap: anywhere; }
+.item .m { color: var(--muted); font-size: 12px; }
+main { overflow: auto; min-width: 0; }
+.empty { padding: 48px; color: var(--muted); }
+.head { padding: 18px 24px 8px; }
+.head h1 { margin: 0 0 4px; font-size: 20px; overflow-wrap: anywhere; }
+.meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11.5px; background: var(--bg); border: 1px solid var(--line); color: var(--muted); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+a.loc, button.loc { color: var(--accent); text-decoration: none; cursor: pointer; background: none; border: 0; padding: 0; font-family: var(--mono); font-size: 12.5px; }
+a.loc:hover, button.loc:hover { text-decoration: underline; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 40%); gap: 16px; padding: 8px 24px 32px; align-items: start; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; overflow: hidden; }
+.card > h2 { margin: 0; padding: 12px 14px; font-size: 13px; font-weight: 620; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.card > .body { padding: 12px 14px; }
+.diagram { overflow: auto; padding: 8px; }
+.diagram svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+.diagram .state rect { fill: var(--node); stroke: var(--node-line); stroke-width: 1.3; }
+.diagram .state text { fill: var(--text); font: 13px var(--sans); }
+.diagram .state.initial rect { stroke: var(--accent); stroke-width: 2; }
+.diagram .state.terminal rect { stroke-width: 3; stroke-dasharray: none; }
+.diagram .state.never rect { stroke-dasharray: 4 3; }
+.diagram .state.never text { fill: var(--muted); }
+.diagram .state.any rect { fill: var(--bg); stroke-dasharray: 2 3; }
+.diagram .state.sel rect { fill: var(--accent-soft); stroke: var(--accent); }
+.diagram .state { cursor: pointer; }
+.diagram .edge path { fill: none; stroke: var(--node-line); stroke-width: 1.4; }
+.diagram .edge.low path { stroke-dasharray: 5 4; }
+.diagram .edge text { fill: var(--muted); font: 11.5px var(--sans); }
+.diagram .edge .lb { fill: var(--panel); }
+.diagram .edge { cursor: pointer; }
+.diagram .edge.sel path { stroke: var(--accent); stroke-width: 2.2; }
+.diagram .edge.sel text { fill: var(--accent); }
+.diagram .start { fill: var(--text); }
+.legend { color: var(--muted); font-size: 12px; padding: 0 14px 12px; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 560; font-size: 12px; border-top: 0; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--bg); }
+tbody tr.sel { background: var(--accent-soft); }
+tbody tr.produce td { color: var(--muted); }
+.tablewrap { overflow: auto; }
+.guard { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.chip { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
+pre.json { margin: 0; padding: 10px 12px; background: var(--code-bg); border-radius: 6px; overflow: auto; max-height: 360px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.tabs button { border: 1px solid var(--line); background: var(--bg); border-radius: 99px; padding: 2px 10px; cursor: pointer; font-size: 12.5px; }
+.tabs button[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+.src { margin: 0; background: var(--code-bg); border-radius: 6px; overflow: auto; max-height: 420px; }
+.src div { display: grid; grid-template-columns: 44px 1fr; white-space: pre; padding: 0 10px 0 0; }
+.src div.hit { background: var(--hit); }
+.src span.ln { color: var(--muted); text-align: right; padding-right: 10px; user-select: none; }
+.muted { color: var(--muted); }
+.small { font-size: 12.5px; }
+.stack { display: grid; gap: 16px; }
+.lineage li { margin-bottom: 8px; }
+.lineage ul { padding-left: 18px; margin: 6px 0 0; }
+details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+@media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
+@media (max-width: 720px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: auto; }
+  aside { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); }
+  .head, .grid { padding-left: 16px; padding-right: 16px; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><img src="/icon.svg" alt="">marco</div>
+    <div class="ws" id="ws"></div>
+    <div class="filters">
+      <input type="search" id="q" placeholder="Filter machines" aria-label="Filter machines">
+      <label><input type="checkbox" id="all"> Show value kinds</label>
+    </div>
+    <nav class="list" id="list"></nav>
+  </aside>
+  <main id="main"><div class="empty">Loading the graph…</div></main>
+</div>
+<script>
+"use strict";
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+let graph = null;
+const ui = { machine: null, state: null, edge: null, transition: null, showAll: false, query: "" };
+
+// ---------- state from the URL hash, so a reload keeps the selection ----------
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  ui.machine = p.get("m");
+  ui.state = p.get("s");
+}
+function writeHash() {
+  const p = new URLSearchParams();
+  if (ui.machine) p.set("m", ui.machine);
+  if (ui.state) p.set("s", ui.state);
+  history.replaceState(null, "", "#" + p.toString());
+}
+
+// ---------- helpers over the graph ----------
+const node = (id) => graph.nodes.find((n) => n.id === id);
+const realm = (m) => (node(m.domain)?.attrs?.realm) || "typescript";
+const realmName = { convex: "Convex validator", typescript: "TypeScript union", xstate: "XState machine" };
+const drawn = (m) => m.transitions.filter((t) => t.kind !== "produce");
+// Declared machines have no writes; their unwritten states are unreachable.
+const neverWord = (m) => m.kind === "explicit" ? "unreachable" : "never written";
+function label(t) {
+  if (t.event) return t.event;
+  const parts = t.trigger.split(" > ");
+  const entry = parts.find((p) => p.includes(":"));
+  return entry ? entry.split(":")[1] : parts[parts.length - 1];
+}
+function locLink(l, short) {
+  const shown = short ? l.file.split("/").pop() : l.file;
+  return `<button class="loc" data-file="${esc(l.file)}" data-line="${l.line}" title="${esc(l.file)}:${l.line}">${esc(shown)}:${l.line}</button>`;
+}
+
+// ---------- sidebar ----------
+function renderList() {
+  const q = ui.query.toLowerCase();
+  const match = (m) => !q || m.name.toLowerCase().includes(q) || m.holders.some((h) => h.toLowerCase().includes(q));
+  const life = graph.stateMachines.filter((m) => m.lifecycle && match(m));
+  const kinds = graph.stateMachines.filter((m) => !m.lifecycle && match(m));
+  const item = (m) => {
+    const never = m.states.filter((s) => s.neverWritten).length;
+    return `<button class="item" data-id="${esc(m.id)}" aria-current="${m.id === ui.machine}">
+      <div class="n">${esc(m.name)}</div>
+      <div class="m">${m.states.length} states · ${drawn(m).length} transitions${never ? ` · <span style="color:var(--warn)">${never} ${neverWord(m)}</span>` : ""}</div>
+    </button>`;
+  };
+  let html = `<div class="group">Lifecycles (${life.length})</div>` + (life.map(item).join("") || `<div class="item m muted">None match.</div>`);
+  if (ui.showAll) html += `<div class="group">Value kinds (${kinds.length})</div>` + kinds.map(item).join("");
+  $("#list").innerHTML = html;
+}
+
+// ---------- diagram layout: columns by breadth-first distance from the start ----------
+function layout(m) {
+  const states = m.states.map((s) => s.value);
+  const edges = new Map(); // "from\u0000to" -> {from, to, labels:Set, transitions:[], low}
+  let any = false;
+  for (const t of drawn(m)) {
+    const froms = t.initial ? ["[*]"] : t.from;
+    for (const f of froms) for (const to of t.to) {
+      if (f === "*" || to === "*") any = true;
+      const k = f + "\u0000" + to;
+      if (!edges.has(k)) edges.set(k, { from: f, to, labels: new Set(), transitions: [], low: true });
+      const e = edges.get(k);
+      e.labels.add(label(t));
+      e.transitions.push(t);
+      if (t.provenance.confidence !== "low") e.low = false;
+    }
+  }
+  const ids = ["[*]", ...(any ? ["*"] : []), ...states];
+  const layer = new Map([["[*]", 0]]);
+  if (any) layer.set("*", 0);
+  const queue = ["[*]"];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const e of edges.values()) {
+      if (e.from !== cur || layer.has(e.to)) continue;
+      layer.set(e.to, layer.get(cur) + 1);
+      queue.push(e.to);
+    }
+  }
+  // States reached only from "any state", or not at all, follow the rest.
+  const reachedMax = Math.max(1, ...[...layer.values()]);
+  for (const s of states) {
+    if (layer.has(s)) continue;
+    const fromAny = edges.has("*\u0000" + s);
+    layer.set(s, fromAny ? 1 : reachedMax + 1);
+  }
+  // Dense columns: an empty layer still gets a (narrow) column, never a hole.
+  const cols = Array.from({ length: Math.max(...layer.values()) + 1 }, () => []);
+  for (const id of ids) cols[layer.get(id)].push(id);
+  const W = (id) => id === "[*]" ? 16 : Math.max(72, 18 + 7.6 * (id === "*" ? 9 : id.length));
+  const H = 34, GAPX = 130, GAPY = 34, PAD = 40;
+  const pos = new Map();
+  let x = PAD, height = 0;
+  const colWidths = cols.map((c) => Math.max(...c.map(W), 16));
+  const colHeights = cols.map((c) => Math.max(0, c.length * (H + GAPY) - GAPY));
+  const maxH = Math.max(...colHeights, H);
+  cols.forEach((c, i) => {
+    let y = PAD + 30 + (maxH - colHeights[i]) / 2;
+    for (const id of c) {
+      const w = W(id);
+      pos.set(id, { x: x + (colWidths[i] - w) / 2, y, w, h: H, layer: i });
+      y += H + GAPY;
+    }
+    x += colWidths[i] + GAPX;
+  });
+  height = maxH + PAD * 2 + 60;
+  return { pos, edges: [...edges.values()], width: x - GAPX + PAD + 60, height, any };
+}
+
+function edgePath(a, b, bend) {
+  const ax = a.x + a.w, ay = a.y + a.h / 2, bx = b.x, by = b.y + b.h / 2;
+  if (a === b) { // self loop above the node
+    const cx = a.x + a.w / 2, top = a.y;
+    return { d: `M ${cx - 12} ${top} C ${cx - 30} ${top - 46}, ${cx + 30} ${top - 46}, ${cx + 12} ${top}`, lx: cx, ly: top - 40 };
+  }
+  if (b.layer > a.layer) {
+    const dx = (bx - ax) / 2;
+    return { d: `M ${ax} ${ay} C ${ax + dx} ${ay}, ${bx - dx} ${by}, ${bx} ${by}`, lx: (ax + bx) / 2, ly: (ay + by) / 2 - 6 };
+  }
+  if (b.layer === a.layer) { // same column: bulge out to the right of both
+    const x1 = a.x + a.w, y1 = a.y + a.h / 2, x2 = b.x + b.w, y2 = b.y + b.h / 2;
+    const out = Math.max(x1, x2) + 34 + 16 * bend.n;
+    return { d: `M ${x1} ${y1} C ${out} ${y1}, ${out} ${y2}, ${x2} ${y2}`, lx: out - 4, ly: (y1 + y2) / 2 + 4 };
+  }
+  // Backwards: an arc on the source's side (above when the source
+  // sits higher than the target), stacked outward when several share a side.
+  const sx = a.x + a.w / 2, ex = b.x + b.w / 2;
+  const down = bend.down;
+  const sy = down ? a.y + a.h : a.y, ey = down ? b.y + b.h : b.y;
+  const off = (down ? 1 : -1) * (40 + 18 * bend.n + Math.abs(sx - ex) * 0.1);
+  const my = Math.max(sy, ey) * (down ? 1 : 0) + Math.min(sy, ey) * (down ? 0 : 1) + off;
+  return { d: `M ${sx} ${sy} C ${sx} ${my}, ${ex} ${my}, ${ex} ${ey}`, lx: (sx + ex) / 2, ly: my - (down ? 4 : -12) };
+}
+
+function renderDiagram(m) {
+  const L = layout(m);
+  if (!L.edges.length) return `<div class="body muted">No transitions to draw.</div>`;
+  const stateInfo = new Map(m.states.map((s) => [s.value, s]));
+  const sides = { up: 0, down: 0 };
+  const placed = [];
+  const right = new Map(); // same-column bulges per column
+  const parts = [];
+  // When every arrow has the same label (one component does all the writes), say it once.
+  const allLabels = new Set(L.edges.flatMap((e) => [...e.labels]));
+  const oneLabel = allLabels.size === 1 && L.edges.length > 1 ? [...allLabels][0] : null;
+  parts.push(`<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>`);
+  L.edges.forEach((e, i) => {
+    const a = L.pos.get(e.from), b = L.pos.get(e.to);
+    if (!a || !b) return;
+    let bend = null;
+    if (a !== b && b.layer === a.layer) {
+      const n = right.get(a.layer) || 0;
+      right.set(a.layer, n + 1);
+      bend = { down: false, n };
+    } else if (a !== b && b.layer < a.layer) {
+      const down = a.y + a.h / 2 > b.y + b.h / 2 || (a.y === b.y && sides.down <= sides.up);
+      bend = { down, n: down ? sides.down++ : sides.up++ };
+    }
+    const p = edgePath(a, b, bend);
+    const text = [...e.labels].join(", ");
+    const short = oneLabel ? "" : text.length > 34 ? text.slice(0, 33) + "…" : text;
+    const tw = 6.4 * short.length + 8;
+    // Move a label down until it no longer overlaps one already placed.
+    if (short) {
+      for (let tries = 0; tries < 8 && placed.some((r) => Math.abs(r.x - p.lx) < (r.w + tw) / 2 && Math.abs(r.y - p.ly) < 16); tries++) p.ly += 16;
+      placed.push({ x: p.lx, y: p.ly, w: tw });
+    }
+    const sel = ui.edge === i ? " sel" : "";
+    parts.push(`<g class="edge${e.low ? " low" : ""}${sel}" data-edge="${i}" style="color:var(--node-line)">
+      <path d="${p.d}" marker-end="url(#arrow)"/>
+      <path d="${p.d}" stroke="transparent" stroke-width="12" style="stroke:transparent"/>
+      <title>${esc(text)}</title>
+      ${short ? `<rect class="lb" x="${p.lx - tw / 2}" y="${p.ly - 12}" width="${tw}" height="16" rx="3"/>
+      <text x="${p.lx}" y="${p.ly}" text-anchor="middle">${esc(short)}</text>` : ""}</g>`);
+  });
+  for (const [id, p] of L.pos) {
+    if (id === "[*]") { parts.push(`<circle class="start" cx="${p.x + 8}" cy="${p.y + p.h / 2}" r="8"><title>start</title></circle>`); continue; }
+    const s = stateInfo.get(id);
+    const cls = ["state"];
+    if (id === "*") cls.push("any");
+    if (s?.initial) cls.push("initial");
+    if (s?.terminalCandidate) cls.push("terminal");
+    if (s?.neverWritten) cls.push("never");
+    if (ui.state === id) cls.push("sel");
+    const name = id === "*" ? "any state" : id;
+    const tip = id === "*" ? "Prior state unknown (no guard narrowed it), or a dynamic value" : [s?.initial && "initial", s?.terminalCandidate && "nothing leaves it", s?.neverWritten && "no write found"].filter(Boolean).join(", ");
+    parts.push(`<g class="${cls.join(" ")}" data-state="${esc(id)}"><title>${esc(name + (tip ? " — " + tip : ""))}</title>
+      <rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="9"/>
+      <text x="${p.x + p.w / 2}" y="${p.y + p.h / 2 + 4.5}" text-anchor="middle">${esc(name)}</text></g>`);
+  }
+  diagramEdges = L.edges;
+  return `<div class="diagram"><svg width="${L.width}" height="${L.height}" viewBox="0 0 ${L.width} ${L.height}" role="img" aria-label="State diagram of ${esc(m.name)}">${parts.join("")}</svg></div>
+    <div class="legend">${oneLabel ? `<span>Every write is in <b>${esc(oneLabel)}</b></span>` : ""}<span>Bold border: initial</span><span>Thick border: nothing leaves it</span><span>Dashed state: no write found</span><span>Dashed arrow: low confidence</span>${L.any ? "<span><i>any state</i>: prior state unknown</span>" : ""}</div>`;
+}
+let diagramEdges = [];
+
+// ---------- transitions, shape, lineage, source ----------
+function fromText(t) {
+  if (t.initial) return `<span class="muted">(initial)</span>`;
+  const f = t.from.map((v) => `<span class="chip">${esc(v === "*" ? "any" : v)}</span>`).join(" ");
+  return t.fromSource === "sequence" ? `${f} <span class="muted small" title="An earlier write in the same flow">earlier write</span>` : f;
+}
+function guardText(t) {
+  const g = t.guards || [];
+  const parts = g.filter((x) => x.aboutState).map((x) => `<div class="guard">${esc(x.text)}</div>`);
+  if (t.excludesSelfLoop) parts.push(`<div class="guard">value changes (no self loop)</div>`);
+  const other = g.filter((x) => !x.aboutState).length;
+  if (other) parts.push(`<div class="muted small">+${other} other condition${other === 1 ? "" : "s"}</div>`);
+  return parts.join("");
+}
+function selectedTransitions(m) {
+  if (ui.edge != null && diagramEdges[ui.edge]) return new Set(diagramEdges[ui.edge].transitions.map((t) => t.id));
+  if (ui.state) return new Set(m.transitions.filter((t) => t.to.includes(ui.state)).map((t) => t.id));
+  return new Set();
+}
+function renderTable(m) {
+  const sel = selectedTransitions(m);
+  const rows = m.transitions.map((t) => `<tr data-t="${esc(t.id)}" class="${t.kind}${sel.has(t.id) || ui.transition === t.id ? " sel" : ""}">
+    <td>${esc(t.kind)}</td><td>${fromText(t)}</td><td>${t.to.map((v) => `<span class="chip">${esc(v === "*" ? "any" : v)}</span>`).join(" ")}</td>
+    <td>${t.event ? `on <b>${esc(t.event)}</b>` : esc(t.trigger)}</td><td>${guardText(t)}</td><td>${locLink(t.write, true)}</td><td>${esc(t.provenance.confidence)}</td></tr>`).join("");
+  return `<div class="tablewrap"><table><thead><tr><th>Kind</th><th>From</th><th>To</th><th>Trigger</th><th>Guards</th><th>Write</th><th>Confidence</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function shared(variants) {
+  const first = variants[0]?.example;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(first)) if (variants.every((x) => JSON.stringify(x.example?.[k]) === JSON.stringify(v))) out[k] = v;
+  return out;
+}
+function renderShapes(m) {
+  if (!m.shapes?.length) return "";
+  return m.shapes.map((sh) => {
+    const keys = Object.keys(sh.examples);
+    const perState = !(keys.length === 1 && keys[0] === "*");
+    const shown = perState ? (keys.includes(ui.state) ? ui.state : keys[0]) : "*";
+    const tabs = perState ? `<div class="tabs">${keys.map((k) => `<button data-shape-state="${esc(k)}" aria-pressed="${k === shown}">${esc(k)}</button>`).join("")}</div>` : "";
+    const alts = (sh.alternatives || []).map((a) => {
+      const common = shared(a.variants);
+      const ck = Object.keys(common);
+      return `<div class="small" style="margin-top:10px"><code>${esc(a.path)}</code> has ${a.variants.length} shapes${a.discriminator ? `, told apart by <code>${esc(a.discriminator)}</code>` : ""}${ck.length ? `; all have <code>${esc(JSON.stringify(common))}</code>` : ""}:
+        <ul style="margin:4px 0 0;padding-left:18px">${a.variants.map((v) => {
+          const own = v.example && typeof v.example === "object" && !Array.isArray(v.example) ? Object.fromEntries(Object.entries(v.example).filter(([k]) => !ck.includes(k))) : v.example;
+          return `<li><code>${esc(v.label)}</code>: <code>${esc(JSON.stringify(own))}</code></li>`;
+        }).join("")}</ul></div>`;
+    }).join("");
+    return `<section class="card"><h2><span>Data shape: ${esc(sh.owner)}</span>${locLink(sh.location)}</h2><div class="body">
+      ${perState ? `<div class="small muted" style="margin-bottom:6px">Each state carries different fields.</div>` : ""}${tabs}
+      <pre class="json">${esc(JSON.stringify(sh.examples[shown], null, 2))}</pre>
+      ${sh.optionalFields?.length ? `<div class="small muted" style="margin-top:8px">Optional: ${sh.optionalFields.map((f) => `<code>${esc(f)}</code>`).join(", ")}</div>` : ""}
+      ${alts}
+      <details><summary>JSON Schema</summary><pre class="json">${esc(JSON.stringify(sh.schema, null, 2))}</pre></details>
+    </div></section>`;
+  }).join("");
+}
+
+function renderLineage(m) {
+  if (!ui.state) return `<section class="card"><h2>Where states are produced</h2><div class="body muted small">Click a state to see every write that produces it, and what each one requires first.</div></section>`;
+  const s = m.states.find((x) => x.value === ui.state);
+  const writes = m.transitions.filter((t) => t.to.includes(ui.state));
+  const dynamic = m.transitions.filter((t) => t.to.includes("*"));
+  const byTrigger = new Map();
+  for (const t of writes) (byTrigger.get(t.trigger) || byTrigger.set(t.trigger, []).get(t.trigger)).push(t);
+  const items = [...byTrigger].map(([trigger, ts]) => `<li><b>${esc(ts[0].event ? "on " + ts[0].event : trigger)}</b>
+    <ul>${ts.map((t) => `<li>${esc(t.kind)} from ${fromText(t)} · ${locLink(t.write, true)}${guardText(t)}<div><code class="small">${esc(t.code)}</code></div></li>`).join("")}</ul></li>`).join("");
+  return `<section class="card lineage"><h2><span>Where <span class="chip">${esc(ui.state)}</span> is produced</span></h2><div class="body">
+    ${s?.neverWritten ? `<p class="small" style="color:var(--warn)">No write produces this state. It may be unused, or written through a value marco cannot follow yet.</p>` : ""}
+    ${items ? `<ul style="padding-left:18px;margin:0">${items}</ul>` : `<p class="muted small">No direct writes.</p>`}
+    ${dynamic.length ? `<p class="small muted">Also possibly by ${dynamic.length} write${dynamic.length === 1 ? "" : "s"} of a dynamic value: ${dynamic.map((t) => locLink(t.write)).join(", ")}</p>` : ""}
+  </div></section>`;
+}
+
+async function showSource(file, line) {
+  const box = $("#source");
+  if (!box) return;
+  box.innerHTML = `<h2>${esc(file)}:${line}</h2><div class="body muted small">Loading…</div>`;
+  try {
+    const r = await fetch(`/api/source?file=${encodeURIComponent(file)}&line=${line}`);
+    if (!r.ok) throw new Error("not found");
+    const s = await r.json();
+    const rows = s.lines.map((l, i) => {
+      const n = s.start + i;
+      return `<div class="${n === s.line ? "hit" : ""}"><span class="ln">${n}</span><span>${esc(l)}</span></div>`;
+    }).join("");
+    box.innerHTML = `<h2><span>${esc(file)}:${line}</span><a class="loc" href="vscode://file/${encodeURI(s.absolute)}:${line}">Open in VS Code</a></h2><div class="body"><pre class="src">${rows}</pre></div>`;
+    box.querySelector(".hit")?.scrollIntoView({ block: "center", inline: "nearest" });
+  } catch {
+    box.innerHTML = `<h2>${esc(file)}:${line}</h2><div class="body muted small">Source is not available (the graph was loaded without its workspace).</div>`;
+  }
+}
+
+function renderMachine() {
+  const m = graph.stateMachines.find((x) => x.id === ui.machine);
+  if (!m) {
+    $("#main").innerHTML = `<div class="empty">${graph.stateMachines.length ? "Pick a machine on the left." : "No state machines found in this workspace."}</div>`;
+    return;
+  }
+  const dom = node(m.domain);
+  const never = m.states.filter((s) => s.neverWritten).map((s) => s.value);
+  const holders = m.holders.map((h) => node(h)).filter(Boolean);
+  $("#main").innerHTML = `
+    <div class="head">
+      <h1>${esc(m.name)}</h1>
+      <div class="meta">
+        <span class="badge">${esc(realmName[realm(m)] || realm(m))}</span>
+        <span class="badge">${m.kind === "explicit" ? "declared in code" : "inferred from writes"}</span>
+        ${m.lifecycle ? "" : `<span class="badge">value kind</span>`}
+        ${never.length ? `<span class="badge warn">${neverWord(m)}: ${esc(never.join(", "))}</span>` : ""}
+        ${dom?.locations?.[0] ? `<span>Declared at ${locLink(dom.locations[0])}</span>` : ""}
+        ${holders.length ? `<span>Held by ${holders.map((h) => `<code>${esc(h.name)}</code>`).join(", ")}</span>` : ""}
+      </div>
+    </div>
+    <div class="grid">
+      <div class="stack">
+        <section class="card"><h2>States and transitions</h2>${renderDiagram(m)}</section>
+        <section class="card"><h2>Every write</h2>${renderTable(m)}</section>
+      </div>
+      <div class="stack">
+        ${renderLineage(m)}
+        <section class="card" id="source"><h2>Source</h2><div class="body muted small">Click a location to see the code.</div></section>
+        ${renderShapes(m)}
+      </div>
+    </div>`;
+}
+
+function render() {
+  renderList();
+  renderMachine();
+  writeHash();
+}
+
+// ---------- events ----------
+document.addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-id],[data-state],[data-edge],[data-t],[data-file],[data-shape-state]");
+  if (!el) return;
+  if (el.dataset.file) { showSource(el.dataset.file, +el.dataset.line); ev.stopPropagation(); return; }
+  if (el.dataset.id) { ui.machine = el.dataset.id; ui.state = ui.edge = ui.transition = null; render(); $("#main").scrollTop = 0; return; }
+  if (el.dataset.shapeState) { ui.state = el.dataset.shapeState === "*" ? null : el.dataset.shapeState; ui.edge = null; render(); return; }
+  if (el.dataset.state) { const s = el.dataset.state; ui.state = ui.state === s || s === "*" ? null : s; ui.edge = ui.transition = null; render(); return; }
+  if (el.dataset.edge) {
+    const i = +el.dataset.edge;
+    ui.edge = ui.edge === i ? null : i; ui.state = ui.transition = null; render();
+    const t = diagramEdges[i]?.transitions[0];
+    if (ui.edge != null && t) showSource(t.write.file, t.write.line);
+    return;
+  }
+  if (el.dataset.t) {
+    const m = graph.stateMachines.find((x) => x.id === ui.machine);
+    const t = m?.transitions.find((x) => x.id === el.dataset.t);
+    ui.transition = el.dataset.t; ui.edge = null; ui.state = null; render();
+    if (t) showSource(t.write.file, t.write.line);
+  }
+});
+$("#q").addEventListener("input", (e) => { ui.query = e.target.value; renderList(); });
+$("#all").addEventListener("change", (e) => { ui.showAll = e.target.checked; renderList(); });
+
+fetch("/api/graph").then((r) => r.json()).then((g) => {
+  graph = g;
+  const w = g.workspace;
+  $("#ws").textContent = `${w.root} · ${w.files} files · ${w.recognizers.join(", ") || "no recognizers"}`;
+  readHash();
+  const current = g.stateMachines.find((m) => m.id === ui.machine);
+  if (!current) { ui.machine = (g.stateMachines.find((m) => m.lifecycle) || g.stateMachines[0])?.id || null; ui.state = null; }
+  if (current && !current.lifecycle) { ui.showAll = true; $("#all").checked = true; }
+  render();
+}).catch((e) => { $("#main").innerHTML = `<div class="empty">Could not load the graph: ${esc(e.message)}</div>`; });
+</script>
+</body>
+</html>

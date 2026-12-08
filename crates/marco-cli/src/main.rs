@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use marco_graph::Graph;
 
+mod serve;
+
 #[derive(Parser)]
 #[command(name = "marco", version, about = "Shows a codebase as state machines, data shapes and system diagrams, fully offline")]
 struct Cli {
@@ -44,6 +46,17 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Open the web UI on localhost.
+    Serve {
+        /// Workspace root to index, and to read source snippets from.
+        #[arg(default_value = ".")]
+        root: PathBuf,
+        /// Show an existing graph file instead of indexing (source snippets still come from ROOT).
+        #[arg(long)]
+        graph: Option<PathBuf>,
+        #[arg(short, long, default_value_t = 7878)]
+        port: u16,
+    },
     /// Print the JSON Schema of the graph format.
     Schema {
         #[arg(short, long)]
@@ -72,6 +85,11 @@ fn write_out(output: Option<&Path>, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_graph(p: &Path) -> Result<Graph> {
+    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Index { root, output } => {
@@ -91,8 +109,7 @@ fn main() -> Result<()> {
         }
         Command::Export { root, format, graph, all, only, output } => {
             let mut g: Graph = match graph {
-                Some(p) => serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?)
-                    .with_context(|| format!("parsing {}", p.display()))?,
+                Some(p) => read_graph(&p)?,
                 None => marco_engine::index(&root)?,
             };
             if !only.is_empty() {
@@ -104,6 +121,18 @@ fn main() -> Result<()> {
                 Format::Json => serde_json::to_string_pretty(&g)? + "\n",
             };
             write_out(output.as_deref(), &text)?;
+        }
+        Command::Serve { root, graph, port } => {
+            let g = match graph {
+                Some(p) => read_graph(&p)?,
+                None => {
+                    let start = std::time::Instant::now();
+                    let g = marco_engine::index(&root)?;
+                    eprintln!("Indexed {} files in {:.1}s.", g.workspace.files, start.elapsed().as_secs_f64());
+                    g
+                }
+            };
+            serve::Server::new(&g, Some(&root))?.run(port)?;
         }
         Command::Schema { output } => {
             write_out(output.as_deref(), &(serde_json::to_string_pretty(&marco_graph::json_schema())? + "\n"))?;
