@@ -293,6 +293,23 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .settings .note { padding: 8px 14px 0; color: var(--faint); font-size: 11.5px; } .settings .note code { font-size: 11px; }
 .settings .prob { margin: 8px 14px 0; padding: 6px 8px; border-left: 2px solid var(--rem); background: var(--rem-soft); font-size: 12px; }
 .settings .prob ul { margin: 4px 0 0; padding-left: 16px; }
+/* shortcut sheet */
+.keys { position: fixed; inset: 0; z-index: 90; background: rgba(0,0,0,.28); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.ksheet { width: min(560px, 100%); max-height: 100%; display: flex; flex-direction: column; background: var(--raise); border: 1px solid var(--line); box-shadow: 0 14px 40px rgba(0,0,0,.2); }
+.khead { display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); flex: none; }
+.khead h4 { margin: 0; font-size: 14px; font-weight: 600; } .khead .sp { flex: 1; }
+.kbody { overflow-y: auto; min-height: 0; padding: 0 0 12px; overscroll-behavior: contain; }
+.ksheet h5 { margin: 0; padding: 14px 16px 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.krow { display: grid; grid-template-columns: 1fr auto 132px; align-items: center; gap: 8px; padding: 2px 16px; min-height: 32px; }
+.krow:hover { background: var(--hover); } .krow.rec { background: var(--acc-soft); }
+.krow .chord { border: 1px solid transparent; background: none; padding: 2px 6px; min-width: 64px; text-align: right; color: var(--muted); font-family: var(--mono); font-size: 12px; }
+.krow .chord:hover { border-color: var(--line); } .krow.rec .chord { border-color: var(--acc); color: var(--ink); }
+.krow kbd, .ksheet kbd { font: 12px var(--mono); color: var(--ink); border: 1px solid var(--line); border-bottom-width: 2px; padding: 0 5px; background: var(--panel); }
+.krow .none { color: var(--faint); }
+.kacts { display: flex; gap: 2px; justify-content: flex-end; } .kacts button { border: 0; background: none; color: var(--muted); font-size: 12px; padding: 2px 6px; } .kacts button:hover { color: var(--ink); background: var(--hover); }
+.kconf { margin: 2px 16px 6px; padding: 6px 8px; border-left: 2px solid var(--chg); background: var(--hover); font-size: 12.5px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; } .kconf span { display: flex; gap: 6px; }
+.ksheet .prob { margin: 10px 16px 0; padding: 6px 8px; border-left: 2px solid var(--rem); background: var(--rem-soft); font-size: 12px; }
+.ksheet .note { padding: 12px 16px 0; margin: 0; color: var(--faint); font-size: 11.5px; } .ksheet .note code { font-size: 11px; }
 
 /* theme switch */
 .theme { display: inline-flex; margin-left: 4px; border: 1px solid var(--line); border-radius: var(--r); }
@@ -344,6 +361,9 @@ const api = {
   refs: () => tauri.core.invoke("refs"),
   compare: (base, head) => tauri.core.invoke("compare", { base, head }),
   pickFolder: () => tauri.dialog.open({ directory: true, multiple: false, title: "Open a folder to index" }),
+  // Shortcut overrides live in the config file; outside the app, in this browser.
+  shortcuts: () => tauri ? tauri.core.invoke("shortcuts") : Promise.resolve(store.get("shortcuts", {})),
+  saveShortcuts: (overrides) => tauri ? tauri.core.invoke("save_shortcuts", { overrides }) : Promise.resolve(store.set("shortcuts", overrides)),
 };
 // One workspace at a time; `compare` is filled in when Compare is first opened.
 const SETS = {};
@@ -462,7 +482,143 @@ const ST = {
   leftTab: "machines", srcView: "diff", bottomTab: "code", flow: params.get("flow") || store.get("flow", "choices"), theme: params.get("theme") || store.get("theme", "system"), accents: store.get("accents", {}), themeId: params.get("variant") || store.get("themeId", "marco"), settings: false, themeProblem: null, imported: store.get("imported", []),
   machine: params.get("m"), state: null, edge: null, file: null, line: null,
   walk: null, playing: false, query: "", menu: null, scenario: 0,
+  keys: false, rec: null, conflict: null, kprob: null, kover: {},
 };
+
+// ---------------- keyboard shortcuts ----------------
+/* One chord per action, stored as Mod+Alt+Shift+Key. Mod is Command on macOS and Control
+   elsewhere. Only changed bindings are saved (null removes one); see crates/marco-app/src/config.rs.
+   Actions without Mod are ignored while typing unless marked whileTyping. */
+const SHORTCUTS = [
+  { id: "panes.left", label: "Show or hide the explorer", group: "Panels", keys: "1" },
+  { id: "panes.bottom", label: "Show or hide the source", group: "Panels", keys: "2" },
+  { id: "panes.right", label: "Show or hide the inspector", group: "Panels", keys: "3" },
+  { id: "panes.focus", label: "Hide or bring back every panel", group: "Panels", keys: "F" },
+  { id: "search.focus", label: "Go to machine or state", group: "Navigate", keys: "/" },
+  { id: "mode.explore", label: "Explore", group: "Navigate", keys: "Mod+1", whileTyping: true },
+  { id: "mode.compare", label: "Compare", group: "Navigate", keys: "Mod+2", whileTyping: true },
+  { id: "workspace.open", label: "Open a folder", group: "Navigate", keys: "Mod+O", whileTyping: true },
+  { id: "walk.next", label: "Next step or change", group: "Walk through", keys: "]" },
+  { id: "walk.prev", label: "Previous step or change", group: "Walk through", keys: "[" },
+  { id: "walk.play", label: "Start, play or pause", group: "Walk through", keys: "Space" },
+  { id: "zoom.in", label: "Zoom in", group: "Canvas", keys: "=" },
+  { id: "zoom.out", label: "Zoom out", group: "Canvas", keys: "-" },
+  { id: "zoom.machine", label: "Fit this machine", group: "Canvas", keys: "0" },
+  { id: "zoom.fit", label: "Fit everything", group: "Canvas", keys: "Shift+0" },
+  { id: "settings.toggle", label: "Appearance", group: "App", keys: "Mod+,", whileTyping: true },
+  { id: "help.shortcuts", label: "Keyboard shortcuts", group: "App", keys: "Shift+/" },
+];
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+// Editing and window chords stay with the system, on both platforms so a config file travels.
+const RESERVED = new Set(["Mod+A", "Mod+C", "Mod+V", "Mod+X", "Mod+Z", "Mod+Shift+Z", "Mod+Y", "Mod+Q", "Mod+W", "Mod+H", "Mod+M", "Mod+R", "Mod+Alt+I", "Mod+Shift+R"]);
+const CODE_KEYS = { Space: "Space", BracketLeft: "[", BracketRight: "]", Slash: "/", Backslash: "\\", Comma: ",", Period: ".", Semicolon: ";", Quote: "'", Minus: "-", Equal: "=", Backquote: "`", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Enter: "Enter", Escape: "Escape", Tab: "Tab", Backspace: "Backspace", Delete: "Delete", Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown" };
+const KEY_NAMES = new Set([...Object.values(CODE_KEYS), ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", ...Array.from({ length: 12 }, (_, i) => "F" + (i + 1))]);
+/* The chord for a key event, or null for a lone modifier or a modifier this platform leaves alone.
+   Letters follow the keyboard layout; digits, symbols and named keys use the physical key. */
+function chordOf(e) {
+  if (["Shift", "Control", "Alt", "Meta", "CapsLock", "Dead"].includes(e.key)) return null;
+  if (IS_MAC ? e.ctrlKey : e.metaKey) return null;
+  let key = null;
+  if (/^[a-z]$/i.test(e.key) && !e.altKey) key = e.key.toUpperCase();
+  else if (/^Key[A-Z]$/.test(e.code)) key = e.code.slice(3);
+  else if (/^(Digit|Numpad)[0-9]$/.test(e.code)) key = e.code.slice(-1);
+  else if (/^F([1-9]|1[0-2])$/.test(e.code)) key = e.code;
+  else key = CODE_KEYS[e.code] || null;
+  if (!key) return null;
+  return [(IS_MAC ? e.metaKey : e.ctrlKey) && "Mod", e.altKey && "Alt", e.shiftKey && "Shift", key].filter(Boolean).join("+");
+}
+function chordValid(c) {
+  if (typeof c !== "string") return false;
+  const parts = c.split("+"), key = parts.pop();
+  if (!KEY_NAMES.has(key) || key === "Escape" || key === "Tab") return false;
+  const order = ["Mod", "Alt", "Shift"];
+  return parts.every((m, i) => order.includes(m) && (i === 0 || order.indexOf(m) > order.indexOf(parts[i - 1]))) && !RESERVED.has(c);
+}
+/* Overrides first, then defaults; a default that collides with an override is left unbound. */
+function bindings() {
+  const out = {}, used = new Set();
+  for (const overridden of [true, false]) for (const s of SHORTCUTS) {
+    const has = Object.hasOwn(ST.kover, s.id) && (ST.kover[s.id] === null || chordValid(ST.kover[s.id]));
+    if (has !== overridden) continue;
+    const k = has ? ST.kover[s.id] : s.keys;
+    out[s.id] = k && !used.has(k) ? (used.add(k), k) : null;
+  }
+  return out;
+}
+const MAC_GLYPH = { Mod: "⌘", Alt: "⌥", Shift: "⇧", Up: "↑", Down: "↓", Left: "←", Right: "→", Enter: "↩", Backspace: "⌫" };
+function fmtChord(c) {
+  if (!c) return "";
+  const parts = c.split("+");
+  return IS_MAC ? parts.map((p) => MAC_GLYPH[p] || p).join("") : parts.map((p) => p === "Mod" ? "Ctrl" : p).join("+");
+}
+function keyHint(id) { const k = bindings()[id]; return k ? ` (${fmtChord(k)})` : ""; }
+function ariaKeys(id) { const k = bindings()[id]; return k ? ` aria-keyshortcuts="${esc(k.replace("Mod", IS_MAC ? "Meta" : "Control"))}"` : ""; }
+function togglePane(p) { ST.panes[p] = !ST.panes[p]; store.set("panes", ST.panes); render(); }
+const RUN = {
+  "panes.left": () => togglePane("left"),
+  "panes.bottom": () => togglePane("bottom"),
+  "panes.right": () => togglePane("right"),
+  "panes.focus": () => { const any = ST.panes.left || ST.panes.right || ST.panes.bottom; ST.panes = { left: !any, right: !any, bottom: !any }; store.set("panes", ST.panes); render(); },
+  "search.focus": () => { ST.focusSearch = true; render(); },
+  "mode.explore": () => document.querySelector('[data-mode="explore"]')?.click(),
+  "mode.compare": () => { const b = document.querySelector('[data-mode="compare"]'); if (b && !b.disabled) b.click(); },
+  "workspace.open": () => openFolder(),
+  "walk.next": () => ST.mode === "compare" ? changeWalk(1) : ST.walk ? stepWalk(1) : flow() === "choices" && startWalk(machine()),
+  "walk.prev": () => ST.mode === "compare" ? changeWalk(-1) : stepWalk(-1),
+  "walk.play": () => { if (ST.mode === "compare") return; if (flow() === "scenarios" && !ST.walk) { const m = machine(); const sc = scenarios(m)[0]; if (sc) { ST.scenario = 0; ST.walk = { m: m.name, steps: sc.steps, i: 0 }; applyStep(); } } togglePlay(); },
+  "zoom.in": () => document.querySelector('[data-zoom="1.25"]')?.click(),
+  "zoom.out": () => document.querySelector('[data-zoom="0.8"]')?.click(),
+  "zoom.machine": () => document.querySelector('[data-zoom="machine"]')?.click(),
+  "zoom.fit": () => document.querySelector('[data-zoom="fit"]')?.click(),
+  "settings.toggle": () => { ST.settings = !ST.settings; ST.themeProblem = null; render(); },
+  "help.shortcuts": () => { ST.keys = !ST.keys; ST.rec = ST.conflict = ST.kprob = null; render(); },
+};
+/* Save overrides, dropping any that match the default. The page only changes once the file is written. */
+async function saveKeys(next) {
+  const clean = {};
+  for (const s of SHORTCUTS) if (Object.hasOwn(next, s.id) && next[s.id] !== s.keys) clean[s.id] = next[s.id];
+  try { await api.saveShortcuts(clean); ST.kover = clean; ST.kprob = null; }
+  catch (e) { ST.kprob = `Could not save shortcuts: ${e}. Your previous shortcuts were kept.`; }
+  ST.rec = ST.conflict = null; render();
+}
+function recordKey(id, c) {
+  if (!chordValid(c)) { ST.kprob = RESERVED.has(c) ? `${fmtChord(c)} belongs to the system.` : `${fmtChord(c)} cannot be a shortcut.`; ST.rec = null; return render(); }
+  const B = bindings(), other = SHORTCUTS.find((s) => s.id !== id && B[s.id] === c);
+  if (B[id] === c) { ST.rec = null; return render(); }
+  if (other) { ST.conflict = { id, c, other: other.id }; ST.rec = null; ST.kprob = null; return render(); }
+  saveKeys({ ...ST.kover, [id]: c });
+}
+function keysHTML() {
+  const B = bindings(), groups = [...new Set(SHORTCUTS.map((s) => s.group))];
+  const label = (id) => SHORTCUTS.find((s) => s.id === id).label;
+  const row = (s) => {
+    const changed = Object.hasOwn(ST.kover, s.id), rec = ST.rec === s.id, cf = ST.conflict?.id === s.id ? ST.conflict : null;
+    return `<div class="krow${rec ? " rec" : ""}"><span class="kl">${esc(s.label)}</span>
+      <button class="chord" data-krec="${s.id}" title="Change">${rec ? "Press keys…" : B[s.id] ? `<kbd>${esc(fmtChord(B[s.id]))}</kbd>` : `<span class="none">None</span>`}</button>
+      <span class="kacts">${changed ? `<button data-kreset="${s.id}" title="Back to ${esc(fmtChord(s.keys))}">Reset</button>` : ""}${B[s.id] ? `<button data-kclear="${s.id}">Remove</button>` : ""}</span></div>
+      ${cf ? `<div class="kconf">${esc(fmtChord(cf.c))} is used by ${esc(label(cf.other))}.<span><button class="btn line" data-kswap>Swap them</button><button class="btn line" data-ktake>Use it here instead</button><button class="btn" data-kcancel>Cancel</button></span></div>` : ""}`;
+  };
+  return `<div class="keys" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts"><div class="ksheet">
+    <div class="khead"><h4>Keyboard shortcuts</h4><span class="sp"></span><button class="btn line" data-kresetall ${Object.keys(ST.kover).length ? "" : "disabled"}>Reset all</button><button class="btn" data-kclose title="Close (Esc)">${ic.close}</button></div>
+    ${ST.kprob ? `<div class="prob">${esc(ST.kprob)}</div>` : ""}
+    <div class="kbody">${groups.map((g) => `<h5>${esc(g)}</h5>${SHORTCUTS.filter((s) => s.group === g).map(row).join("")}`).join("")}
+    <p class="note">Click a shortcut and press the new keys. Esc cancels; it always closes menus and stops a walk. ${IS_MAC ? "⌘" : "Ctrl"} shortcuts also work while typing. Changes are saved to <code>~/.config/marco/config.json</code>.</p></div>
+  </div></div>`;
+}
+function keysClick(ev) {
+  const el = ev.target.closest("[data-krec],[data-kreset],[data-kclear],[data-kresetall],[data-kclose],[data-kswap],[data-ktake],[data-kcancel]");
+  if (!el) { if (!ev.target.closest(".ksheet")) { ST.keys = false; ST.rec = ST.conflict = ST.kprob = null; render(); } return; }
+  const d = el.dataset, cf = ST.conflict;
+  if (d.krec) { ST.rec = ST.rec === d.krec ? null : d.krec; ST.conflict = ST.kprob = null; return render(); }
+  if (d.kreset) { const n = { ...ST.kover }; delete n[d.kreset]; return saveKeys(n); }
+  if (d.kclear) return saveKeys({ ...ST.kover, [d.kclear]: null });
+  if (el.matches("[data-kresetall]")) return saveKeys({});
+  if (el.matches("[data-kclose]")) { ST.keys = false; ST.rec = ST.conflict = ST.kprob = null; return render(); }
+  if (el.matches("[data-kswap]") && cf) return saveKeys({ ...ST.kover, [cf.id]: cf.c, [cf.other]: bindings()[cf.id] });
+  if (el.matches("[data-ktake]") && cf) return saveKeys({ ...ST.kover, [cf.id]: cf.c, [cf.other]: null });
+  if (el.matches("[data-kcancel]")) { ST.conflict = null; return render(); }
+}
+api.shortcuts().then((o) => { ST.kover = o && typeof o === "object" ? o : {}; if (dataset()) render(); }).catch(() => {});
 
 // ---------------- data and diff model ----------------
 function dataset() { return SETS[ST.set]; }
@@ -906,7 +1062,7 @@ function explorerHTML() {
     const sc = scenarios(machine());
     body = `<div class="group">${esc(machine().name)}</div>` + sc.map((s, i) => `<button class="row${ST.walk && ST.scenario === i ? " on" : ""}" data-scenario="${i}" title="${esc(s.states.join(" → "))}"><span class="mk ${s.diff || ""}"></span><span class="n">${esc(s.title)}<span class="two">${esc(s.states.join(" → "))}</span></span></button>`).join("");
   }
-  return `<div class="ptabs">${tabs.map((t) => `<button class="${ST.leftTab === t ? "on" : ""}" data-ltab="${t}">${t[0].toUpperCase() + t.slice(1)}${t === "changes" ? `<span class="count">${model.changes.length}</span>` : ""}</button>`).join("")}<span class="sp"></span><button class="x" data-toggle="left" title="Hide explorer (1)">${ic.close}</button></div><div class="pbody">${body}</div>`;
+  return `<div class="ptabs">${tabs.map((t) => `<button class="${ST.leftTab === t ? "on" : ""}" data-ltab="${t}">${t[0].toUpperCase() + t.slice(1)}${t === "changes" ? `<span class="count">${model.changes.length}</span>` : ""}</button>`).join("")}<span class="sp"></span><button class="x" data-toggle="left" title="Hide explorer${keyHint("panes.left")}">${ic.close}</button></div><div class="pbody">${body}</div>`;
 }
 function exampleFor(m, state) {
   const sh = m.shapes?.[0]; if (!sh) return null;
@@ -960,7 +1116,7 @@ function inspectorHTML() {
       <h4>Writes</h4>${drawn(m).map((t) => transitionCard(t, { to: true })).join("")}
       ${m.shapes?.[0] ? `<h4>${ST.mode === "compare" ? "Schema, against base" : "Shape"}</h4>${ST.mode === "compare" && perState(m.head || m.base) ? `<div class="none">Per state. Pick a state, or open the Schema tab.</div>` : shapeHTML(m, Object.keys(m.shapes[0].examples)[0])}` : ""}`;
   }
-  return `<div class="ptabs"><button class="on">Inspector</button><span class="sp"></span><button class="x" data-toggle="right" title="Hide inspector (3)">${ic.close}</button></div><div class="pbody ins">${body}</div>`;
+  return `<div class="ptabs"><button class="on">Inspector</button><span class="sp"></span><button class="x" data-toggle="right" title="Hide inspector${keyHint("panes.right")}">${ic.close}</button></div><div class="pbody ins">${body}</div>`;
 }
 function schemaRowsHTML(rows) {
   const enumDiff = (r) => { const was = new Set(r.was?.enumv || []), now = new Set(r.enumv); return [...r.enumv.map((v) => was.has(v) || !r.was ? esc(JSON.stringify(v)) : `<ins>${esc(JSON.stringify(v))}</ins>`), ...(r.was?.enumv || []).filter((v) => !now.has(v)).map((v) => `<del>${esc(JSON.stringify(v))}</del>`)].join(" | "); };
@@ -989,7 +1145,7 @@ function sourcePaneHTML() {
   const title = tab === "code" ? (ST.file ? esc(ST.file) + (ST.line ? ":" + ST.line : "") : "") : esc(m.name) + (st && perState(m.head || m) ? " / " + esc(st) : "");
   return `<div class="ptabs">${tabs}<span class="title" style="color:var(--muted)">${title}</span>
     ${tab === "code" && canDiff ? `<span class="seg2"><button class="${ST.srcView === "diff" ? "on" : ""}" data-srcview="diff">Diff</button><button class="${ST.srcView === "file" ? "on" : ""}" data-srcview="file">File</button></span>` : ""}
-    <span class="sp"></span><button class="x" data-toggle="bottom" title="Hide (2)">${ic.close}</button></div><div class="pbody" id="srcbody">${tab === "code" ? sourceHTML() : schemaHTML(m, st && perState(m.head || m) ? st : null)}</div>`;
+    <span class="sp"></span><button class="x" data-toggle="bottom" title="Hide${keyHint("panes.bottom")}">${ic.close}</button></div><div class="pbody" id="srcbody">${tab === "code" ? sourceHTML() : schemaHTML(m, st && perState(m.head || m) ? st : null)}</div>`;
 }
 
 // ---------------- walk bar ----------------
@@ -999,10 +1155,10 @@ function walkbarHTML() {
     const n = model.changes.length, c = ST.ci != null ? model.changes[ST.ci] : null, r = dataset().compare;
     return `<div class="walkbar"><div class="ctl"><button class="btn" data-cw="-1" title="Previous change ([)">${ic.back}</button><button class="btn" data-cw="1" title="Next change (])">${ic.next}</button>
       <div class="what">${c ? `<span class="n">${ST.ci + 1}/${n}</span><b>${esc(c.m)}</b>&ensp;${esc(c.text)}` : `${n} state change${n === 1 ? "" : "s"} between <b>${esc(r.baseRef.name)}</b> and <b>${esc(r.headRef.name)}</b>`}</div>
-      ${c ? "" : `<button class="btn pri" data-cw="1">Step through changes</button>`}<span class="kbd">[ ]</span></div></div>`;
+      ${c ? "" : `<button class="btn pri" data-cw="1">Step through changes</button>`}<span class="kbd">${esc([bindings()["walk.prev"], bindings()["walk.next"]].filter(Boolean).map(fmtChord).join(" "))}</span></div></div>`;
   }
   const w = ST.walk, m = machine();
-  if (!w) return `<div class="walkbar"><div class="ctl"><div class="what"><b>${esc(m.name)}</b>&ensp;${m.states.length} states, ${drawn(m).length} writes</div><span class="seg2" title="How the walk branches"><button class="${v === "choices" ? "on" : ""}" data-flow="choices">Choices</button><button class="${v === "scenarios" ? "on" : ""}" data-flow="scenarios">Scenarios</button></span><button class="btn pri" data-walk="start" style="margin-left:8px">${v === "scenarios" ? "Choose a scenario" : "Walk through"}</button><span class="kbd">space</span></div></div>`;
+  if (!w) return `<div class="walkbar"><div class="ctl"><div class="what"><b>${esc(m.name)}</b>&ensp;${m.states.length} states, ${drawn(m).length} writes</div><span class="seg2" title="How the walk branches"><button class="${v === "choices" ? "on" : ""}" data-flow="choices">Choices</button><button class="${v === "scenarios" ? "on" : ""}" data-flow="scenarios">Scenarios</button></span><button class="btn pri" data-walk="start" style="margin-left:8px">${v === "scenarios" ? "Choose a scenario" : "Walk through"}</button><span class="kbd">${esc(fmtChord(bindings()["walk.play"]))}</span></div></div>`;
   const s = w.steps[w.i], cur = s.type === "state" ? `<b>${esc(s.state)}</b>` : `<b>${esc(s.from === "[*]" ? "start" : s.from === "*" ? "any" : s.from)} → ${esc(s.to)}</b>&ensp;on ${esc([...s.e.labels].join(", "))}${s.t ? `&ensp;<span style="font-family:var(--mono);font-size:12px">${esc(short(s.t.write.file))}:${s.t.write.line}</span>` : ""}`;
   let extra = "";
   if (v === "choices" && w.i === w.steps.length - 1 && s.type === "state") {
@@ -1016,7 +1172,7 @@ function walkbarHTML() {
   return `<div class="walkbar"><div class="ctl"><button class="btn" data-walk="restart" title="Start again">${ic.restart}</button><button class="btn" data-step="-1" title="Back ([)">${ic.back}</button><button class="btn" data-step="1" title="Forward (])">${ic.next}</button>
     <button class="btn line" data-walk="play">${ST.playing ? ic.pause + "Pause" : ic.play + "Play"}</button>
     <div class="what"><span class="n">step ${w.i + 1}${v === "scenarios" ? "/" + w.steps.length : ""}</span>${cur}</div>
-    <span class="seg2" title="How the walk branches"><button class="${v === "choices" ? "on" : ""}" data-flow="choices">Choices</button><button class="${v === "scenarios" ? "on" : ""}" data-flow="scenarios">Scenarios</button></span><span class="kbd">[ ] space</span><button class="btn" data-walk="end" title="Stop (Esc)">${ic.close}</button></div>${extra}</div>`;
+    <span class="seg2" title="How the walk branches"><button class="${v === "choices" ? "on" : ""}" data-flow="choices">Choices</button><button class="${v === "scenarios" ? "on" : ""}" data-flow="scenarios">Scenarios</button></span><span class="kbd">${esc([bindings()["walk.prev"], bindings()["walk.next"], bindings()["walk.play"]].filter(Boolean).map(fmtChord).join(" "))}</span><button class="btn" data-walk="end" title="Stop (Esc)">${ic.close}</button></div>${extra}</div>`;
 }
 
 // ---------------- render ----------------
@@ -1039,8 +1195,8 @@ function render() {
       <div class="ds"><button class="ds-btn" data-openws title="${esc(dataset().workspace.root)}: open another folder">${esc(dataset().workspace.name || dataset().workspace.root)}<span class="caret">▾</span></button></div>
       <div class="seg"><button class="${ST.mode === "explore" ? "on" : ""}" data-mode="explore">Explore</button><button class="${ST.mode === "compare" ? "on" : ""}" data-mode="compare" ${ST.refs ? "" : 'disabled title="Compare needs a git repository"'}>Compare</button></div>
       ${refs}
-      <div class="search">${ic.search}<input id="q" placeholder="Go to machine or state" value="${esc(ST.query)}" autocomplete="off">${ST.query ? "" : "<kbd>/</kbd>"}${results.length ? `<div class="results">${results.map((x) => `<button data-pick="${esc(x.name)}"><span>${esc(x.name)}</span><small>${x.states.length} states</small></button>`).join("")}</div>` : ""}</div>
-      <div class="toggles"><button class="${P.left ? "on" : ""}" data-toggle="left" title="Explorer (1)">${icon.left}</button><button class="${P.bottom ? "on" : ""}" data-toggle="bottom" title="Source (2)">${icon.bottom}</button><button class="${P.right ? "on" : ""}" data-toggle="right" title="Inspector (3)">${icon.right}</button><span class="gear"><button class="${ST.settings ? "on" : ""}" data-settings title="Appearance">${ic.palette}</button>${ST.settings ? settingsHTML() : ""}</span></div>
+      <div class="search">${ic.search}<input id="q" placeholder="Go to machine or state" value="${esc(ST.query)}" autocomplete="off">${ST.query || !bindings()["search.focus"] ? "" : `<kbd>${esc(fmtChord(bindings()["search.focus"]))}</kbd>`}${results.length ? `<div class="results">${results.map((x) => `<button data-pick="${esc(x.name)}"><span>${esc(x.name)}</span><small>${x.states.length} states</small></button>`).join("")}</div>` : ""}</div>
+      <div class="toggles"><button class="${P.left ? "on" : ""}" data-toggle="left" title="Explorer${keyHint("panes.left")}"${ariaKeys("panes.left")}>${icon.left}</button><button class="${P.bottom ? "on" : ""}" data-toggle="bottom" title="Source${keyHint("panes.bottom")}"${ariaKeys("panes.bottom")}>${icon.bottom}</button><button class="${P.right ? "on" : ""}" data-toggle="right" title="Inspector${keyHint("panes.right")}"${ariaKeys("panes.right")}>${icon.right}</button><span class="gear"><button class="${ST.settings ? "on" : ""}" data-settings title="Appearance${keyHint("settings.toggle")}">${ic.palette}</button>${ST.settings ? settingsHTML() : ""}</span></div>
     </div>
     <div class="body" style="grid-template-columns:${cols}">
       <aside class="pane" data-pane="left">${P.left ? explorerHTML() : ""}</aside><div class="handle v" data-resize="left" style="${P.left ? "" : "visibility:hidden"}"></div>
@@ -1050,7 +1206,7 @@ function render() {
         <div class="handle h" data-resize="bottom" style="${P.bottom ? "" : "visibility:hidden"}"></div><section class="pane" data-pane="bottom">${P.bottom ? sourcePaneHTML() : ""}</section>
       </div>
       <div class="handle v" data-resize="right" style="${P.right ? "" : "visibility:hidden"}"></div><aside class="pane" data-pane="right">${P.right ? inspectorHTML() : ""}</aside>
-    </div></div>`;
+    </div>${ST.keys ? keysHTML() : ""}</div>`;
   { const h = document.getElementById("hitline"), b = h?.closest(".pbody"); if (b) b.scrollTop += h.getBoundingClientRect().top - b.getBoundingClientRect().top - b.clientHeight / 2; }
   restoreScroll(scrolls);
   if (ST.menu) document.getElementById("refq")?.focus({ preventScroll: true });
@@ -1059,7 +1215,7 @@ function render() {
 }
 /* render() rebuilds the page, so remember where each scroll area was. A pane keeps its place
    while it shows the same tab and subject; a new subject starts at the top. */
-const SCROLLERS = ".pbody, .settings, .reflist, .results";
+const SCROLLERS = ".pbody, .settings, .reflist, .results, .kbody";
 function scrollKey(el) {
   const pane = el.closest("[data-pane]");
   return [pane?.dataset.pane || "", el.className, pane?.querySelector(".ptabs .on")?.textContent || "", el.querySelector("h1, h2, h3")?.textContent || ""].join("|");
@@ -1096,7 +1252,7 @@ function settingsHTML() {
   return `<div class="settings" data-keep><h5>Mode</h5><div class="modes" role="group" aria-label="Mode">${modes.map(([k, i, t]) => `<button class="${ST.theme === k ? "on" : ""}" data-scheme="${k}" aria-pressed="${ST.theme === k}">${i}${t}</button>`).join("")}</div>
     <h5>Theme</h5><div class="themes">${allThemes().map((t) => `<button class="${ST.themeId === t.id ? "on" : ""}" data-themeid="${esc(t.id)}">${swatch(t)}<span>${esc(t.name)}</span><small>${THEMES.includes(t) ? "" : "imported"}</small></button>`).join("")}</div>
     ${accentHTML()}
-    <div class="acts"><button class="btn line" data-themeimport>${ic.upload}Import theme</button><button class="btn line" data-themeexport>${ic.download}Export ${esc(allThemes().find((t) => t.id === ST.themeId)?.name || "")}</button></div>
+    <div class="acts"><button class="btn line" data-keys>Keyboard shortcuts${esc(keyHint("help.shortcuts"))}</button><button class="btn line" data-themeimport>${ic.upload}Import theme</button><button class="btn line" data-themeexport>${ic.download}Export ${esc(allThemes().find((t) => t.id === ST.themeId)?.name || "")}</button></div>
     ${ST.themeProblem ? `<div class="prob">${esc(ST.themeProblem.title)}${ST.themeProblem.list?.length ? `<ul>${ST.themeProblem.list.slice(0, 5).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>` : ""}
     <div class="note">A theme is a JSON file with light and dark colours. Syntax colours and a named <code>accents</code> list are optional. In the app, files in <code>~/.config/marco/themes</code> load as you save them.</div>
     <input type="file" id="themefile" accept="application/json,.json" hidden></div>`;
@@ -1133,6 +1289,8 @@ function pick(name) { ST.machine = name; ST.state = ST.edge = null; ST.walk = nu
 root.addEventListener("click", (ev) => {
   if (dragged) return;
   if (ev.target.closest(".refq")) return;
+  if (ST.keys) return keysClick(ev);
+  if (ev.target.closest("[data-keys]")) { ST.settings = false; ST.keys = true; return render(); }
   if (ST.settings && !ev.target.closest(".gear")) { ST.settings = false; render(); }
   const el = ev.target.closest("[data-settings],[data-accent],[data-ref],[data-openws],[data-themeid],[data-themeimport],[data-themeexport],[data-scheme],[data-flow],[data-btab],[data-toggle],[data-mode],[data-pick],[data-state],[data-edge],[data-ltab],[data-file],[data-src],[data-jump],[data-walk],[data-step],[data-choose],[data-goto],[data-zoom],[data-cw],[data-change],[data-scenario],[data-srcview],[data-menu],[data-cl]");
   if (!el) { if (ST.menu) { ST.menu = null; render(); } return; }
@@ -1195,19 +1353,26 @@ function filterRefs(q) {
 root.addEventListener("input", (e) => { if (e.target.id === "refq") filterRefs(e.target.value); });
 root.addEventListener("input", (e) => { if (e.target.id === "q") { ST.query = e.target.value; ST.focusSearch = true; render(); } });
 addEventListener("keydown", (e) => {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+  // Recording a new shortcut takes every key; a plain Esc cancels.
+  if (ST.rec) { e.preventDefault(); if (e.key === "Escape" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) { ST.rec = null; return render(); } const c = chordOf(e); if (c) recordKey(ST.rec, c); return; }
   if (e.target.id === "refq") { if (e.key === "Enter") document.querySelector(".refmenu button[data-ref]:not([hidden])")?.click(); if (e.key === "Escape") { ST.menu = null; render(); } return; }
-  if (e.target.matches?.("input,textarea,select,[contenteditable]")) { if (e.key === "Escape") { ST.query = ""; e.target.blur(); render(); }
-    if (e.key === "Enter") { const r = document.querySelector(".results button"); if (r) pick(r.dataset.pick); } return; }
-  const k = e.key;
-  if (k === "1") { ST.panes.left = !ST.panes.left; store.set("panes", ST.panes); render(); }
-  if (k === "2") { ST.panes.bottom = !ST.panes.bottom; store.set("panes", ST.panes); render(); }
-  if (k === "3") { ST.panes.right = !ST.panes.right; store.set("panes", ST.panes); render(); }
-  if (k === "f" || k === "F") { const any = ST.panes.left || ST.panes.right || ST.panes.bottom; ST.panes = { left: !any, right: !any, bottom: !any }; store.set("panes", ST.panes); render(); }
-  if (k === "/") { e.preventDefault(); ST.focusSearch = true; render(); }
-  if (k === "]" || k === ".") ST.mode === "compare" ? changeWalk(1) : ST.walk ? stepWalk(1) : flow() === "choices" && startWalk(machine());
-  if (k === "[" || k === ",") ST.mode === "compare" ? changeWalk(-1) : stepWalk(-1);
-  if (k === " ") { e.preventDefault(); if (ST.mode !== "compare") { if (flow() === "scenarios" && !ST.walk) { const m = machine(); const sc = scenarios(m)[0]; if (sc) { ST.scenario = 0; ST.walk = { m: m.name, steps: sc.steps, i: 0 }; applyStep(); } } togglePlay(); } }
-  if (k === "Escape") { if (ST.walk) endWalk(); else { ST.state = ST.edge = null; ST.focusChange = null; ST.menu = null; render(); } }
+  const typing = e.target.matches?.("input:not([type=button]):not([type=checkbox]):not([type=radio]):not([readonly]):not([disabled]),textarea,select,[contenteditable],[role=textbox]");
+  if (e.key === "Escape") {
+    if (ST.keys) { if (ST.conflict) ST.conflict = null; else ST.keys = false; return render(); }
+    if (typing) { ST.query = ""; e.target.blur(); return render(); }
+    if (ST.walk) return endWalk();
+    ST.state = ST.edge = null; ST.focusChange = null; ST.menu = null; ST.settings = false; return render();
+  }
+  if (typing && e.key === "Enter" && e.target.id === "q") { const r = document.querySelector(".results button"); if (r) pick(r.dataset.pick); return; }
+  const c = chordOf(e); if (!c) return;
+  const B = bindings(), s = SHORTCUTS.find((x) => B[x.id] === c);
+  if (!s || (typing && !s.whileTyping)) return;
+  // While the shortcut sheet is open, only its own shortcut works.
+  if (ST.keys && s.id !== "help.shortcuts") return;
+  if (!dataset() && !["workspace.open", "help.shortcuts"].includes(s.id)) return;
+  e.preventDefault();
+  RUN[s.id]();
 });
 // Pan and zoom the canvas; drag pane edges to resize.
 let drag = null, dragged = false;

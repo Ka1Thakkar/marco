@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
 mod git;
 
 use std::collections::BTreeMap;
@@ -155,13 +156,26 @@ async fn compare(base: String, head: String, ws: State<'_, Shared>) -> Result<Va
     .map_err(err)?
 }
 
+/// Shortcut overrides from the config file (only the changed ones).
+#[tauri::command]
+fn shortcuts() -> serde_json::Map<String, Value> {
+    config::path().map(|p| config::load_shortcuts(&p)).unwrap_or_default()
+}
+
+/// Save shortcut overrides; an empty object restores every default.
+#[tauri::command]
+fn save_shortcuts(overrides: Value) -> Result<(), String> {
+    let path = config::path().ok_or("no config folder: set MARCO_CONFIG_FILE")?;
+    config::save_shortcuts(&path, &overrides)
+}
+
 fn main() {
     let root = std::env::args_os().nth(1).map(PathBuf::from);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Mutex::new(Workspace { root, dataset: None }))
-        .invoke_handler(tauri::generate_handler![workspace, open_workspace, refs, compare])
+        .invoke_handler(tauri::generate_handler![workspace, open_workspace, refs, compare, shortcuts, save_shortcuts])
         .run(tauri::generate_context!())
         .expect("marco failed to start");
 }

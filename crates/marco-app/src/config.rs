@@ -1,0 +1,150 @@
+//! The user's config file, `config.json`:
+//!
+//! ```json
+//! { "version": 1, "shortcuts": { "panes.left": "Mod+Alt+1", "walk.play": null } }
+//! ```
+//!
+//! Only changed shortcuts are stored; `null` removes an action's shortcut. The
+//! page owns the list of actions and validates chords; this side keeps the file
+//! well formed, bounded, and leaves other sections alone.
+//!
+//! Location: `$MARCO_CONFIG_FILE`, else `$XDG_CONFIG_HOME/marco/config.json`,
+//! else `~/.config/marco/config.json` (`%APPDATA%\marco\config.json` on Windows).
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+/// Config files larger than this are ignored.
+const MAX_BYTES: u64 = 64 * 1024;
+const MAX_SHORTCUTS: usize = 200;
+
+pub fn path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("MARCO_CONFIG_FILE").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.map(|b| b.join("marco").join("config.json"))
+}
+
+/// The whole file as an object; empty when it is missing, too big, or not JSON.
+fn read(path: &Path) -> Map<String, Value> {
+    let ok = std::fs::metadata(path).map(|m| m.is_file() && m.len() <= MAX_BYTES).unwrap_or(false);
+    if !ok {
+        return Map::new();
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| match v {
+            Value::Object(o) => Some(o),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// A chord is short, printable text such as `Mod+Shift+K`.
+fn chord_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 40 && s.chars().all(|c| c.is_ascii_graphic())
+}
+
+fn id_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Keep only well-formed overrides: `id -> chord | null`.
+fn clean(v: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Value::Object(o) = v {
+        for (k, x) in o.iter().take(MAX_SHORTCUTS) {
+            match x {
+                Value::Null if id_ok(k) => {
+                    out.insert(k.clone(), Value::Null);
+                }
+                Value::String(s) if id_ok(k) && chord_ok(s) => {
+                    out.insert(k.clone(), json!(s));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+pub fn load_shortcuts(path: &Path) -> Map<String, Value> {
+    read(path).get("shortcuts").map(clean).unwrap_or_default()
+}
+
+/// Replace the shortcuts section, keeping the rest of the file. Written to a
+/// sibling and renamed so a crash never leaves half a file.
+pub fn save_shortcuts(path: &Path, overrides: &Value) -> Result<(), String> {
+    let Value::Object(given) = overrides else { return Err("shortcuts must be an object".into()) };
+    let kept = clean(overrides);
+    if kept.len() != given.len().min(MAX_SHORTCUTS) || given.len() > MAX_SHORTCUTS {
+        return Err("a shortcut is not valid".into());
+    }
+    let mut file = read(path);
+    file.insert("version".into(), json!(1));
+    if kept.is_empty() {
+        file.remove("shortcuts");
+    } else {
+        file.insert("shortcuts".into(), Value::Object(kept));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension("json.partial");
+    let text = serde_json::to_string_pretty(&Value::Object(file)).map_err(|e| e.to_string())? + "\n";
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marco-config-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("config.json")
+    }
+
+    #[test]
+    fn saves_only_shortcuts_and_keeps_other_sections() {
+        let p = temp("keep");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"version":1,"other":{"a":1}}"#).unwrap();
+        save_shortcuts(&p, &json!({ "panes.left": "Mod+Alt+1", "walk.play": null })).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["other"]["a"], 1);
+        let s = load_shortcuts(&p);
+        assert_eq!(s["panes.left"], "Mod+Alt+1");
+        assert!(s["walk.play"].is_null());
+        // Restoring every default removes the section.
+        save_shortcuts(&p, &json!({})).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v.get("shortcuts").is_none());
+    }
+
+    #[test]
+    fn rejects_bad_input_and_ignores_bad_files() {
+        let p = temp("bad");
+        assert!(save_shortcuts(&p, &json!({ "panes.left": "a b" })).is_err());
+        assert!(save_shortcuts(&p, &json!({ "bad id!": "K" })).is_err());
+        assert!(save_shortcuts(&p, &json!(["K"])).is_err());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "not json").unwrap();
+        assert!(load_shortcuts(&p).is_empty());
+        std::fs::write(&p, r#"{"shortcuts":{"ok":"K","bad":5}}"#).unwrap();
+        let s = load_shortcuts(&p);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s["ok"], "K");
+    }
+}
