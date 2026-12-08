@@ -1,6 +1,6 @@
 //! Conservative syntax-only call graph. Unknown entry points and escaped values
 //! deliberately stop inference; a missing edge must never strengthen a guard.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
 use tree_sitter::Node;
@@ -191,6 +191,10 @@ impl<'a> CallIndex<'a> {
                 }
             }
         }
+        let mut by_name = HashMap::<(usize, &str), Vec<usize>>::new();
+        for (id, f) in index.functions.iter().enumerate() {
+            by_name.entry((f.file, f.name.as_str())).or_default().push(id);
+        }
         for (file, source) in files.iter().enumerate() {
             walk(source.tree_root(), &mut |n| {
                 if n.kind() != "export_specifier" {
@@ -198,13 +202,12 @@ impl<'a> CallIndex<'a> {
                 }
                 let Some(name) = n.child_by_field_name("name") else { return };
                 let alias = n.child_by_field_name("alias").unwrap_or(name);
-                for (id, f) in index.functions.iter().enumerate() {
-                    if f.file == file && f.name == text(name, &source.text) {
-                        exports.entry((file, text(alias, &source.text).into())).or_default().insert(id);
-                    }
+                for &id in by_name.get(&(file, text(name, &source.text))).into_iter().flatten() {
+                    exports.entry((file, text(alias, &source.text).into())).or_default().insert(id);
                 }
             });
         }
+        drop(by_name);
         for (file, source) in files.iter().enumerate() {
             let mut imports = BTreeMap::<String, BTreeSet<usize>>::new();
             walk(source.tree_root(), &mut |n| {
@@ -241,13 +244,29 @@ impl<'a> CallIndex<'a> {
                 }
             });
         }
+        // One pass per file: every identifier by its text, and whether `this` is
+        // used other than as `this.x`. Checking each function against these is
+        // linear; walking the file once per function was quadratic.
+        let mut names: Vec<HashMap<&str, Vec<Node>>> = Vec::with_capacity(files.len());
+        let mut bare_this = vec![false; files.len()];
+        for (file, source) in files.iter().enumerate() {
+            let mut map = HashMap::<&str, Vec<Node>>::new();
+            walk(source.tree_root(), &mut |n| match n.kind() {
+                "this" if !n.parent().is_some_and(|p| p.kind() == "member_expression") => bare_this[file] = true,
+                "identifier" | "property_identifier" | "shorthand_property_identifier" => map.entry(text(n, &source.text)).or_default().push(n),
+                _ => {}
+            });
+            names.push(map);
+        }
+        let called: HashSet<(usize, usize, usize)> =
+            index.calls.iter().filter_map(|c| c.node.child_by_field_name("function").map(|f| (c.file, f.id(), c.target))).collect();
         for (id, f) in index.functions.iter_mut().enumerate() {
-            let source = &files[f.file];
-            walk(source.tree_root(), &mut |n| {
-                if f.receiver.is_some() && n.kind() == "this" && !n.parent().is_some_and(|p| p.kind() == "member_expression") {
-                    f.open = true;
-                }
-                if f.receiver.as_deref() == Some(text(n, &source.text)) && n.kind() == "identifier" {
+            let map = &names[f.file];
+            if f.receiver.is_some() && bare_this[f.file] {
+                f.open = true;
+            }
+            if let Some(receiver) = f.receiver.as_deref() {
+                for &n in map.get(receiver).into_iter().flatten().filter(|n| n.kind() == "identifier") {
                     let binding = n.parent().is_some_and(|p| {
                         matches!(p.kind(), "variable_declarator" | "class_declaration")
                             && p.child_by_field_name("name").is_some_and(|x| x.id() == n.id())
@@ -271,27 +290,22 @@ impl<'a> CallIndex<'a> {
                         f.open = true;
                     }
                 }
-                if !matches!(n.kind(), "identifier" | "property_identifier" | "shorthand_property_identifier") || text(n, &source.text) != f.name {
-                    return;
-                }
+            }
+            for &n in map.get(f.name.as_str()).into_iter().flatten() {
                 if f.node.child_by_field_name("name").is_some_and(|x| x.id() == n.id())
                     || f.node
                         .parent()
                         .is_some_and(|p| p.kind() == "variable_declarator" && p.child_by_field_name("name").is_some_and(|x| x.id() == n.id()))
                     || f.node.parent().is_some_and(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|x| x.id() == n.id()))
                 {
-                    return;
+                    continue;
                 }
                 let p = n.parent();
                 let callee = if p.is_some_and(|p| p.kind() == "member_expression") { p.unwrap() } else { n };
-                if !index
-                    .calls
-                    .iter()
-                    .any(|c| c.file == f.file && c.target == id && c.node.child_by_field_name("function").is_some_and(|x| x.id() == callee.id()))
-                {
+                if !called.contains(&(f.file, callee.id(), id)) {
                     f.open = true;
                 }
-            });
+            }
         }
         index
     }
