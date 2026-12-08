@@ -85,6 +85,18 @@ try {
   await page.mouse.down(); await page.mouse.move(handle.x + 42, handle.y + 80); await page.mouse.up();
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('marco-sizes')).left), 290);
   await page.locator('[data-settings]').click();
+  await page.locator('[data-scheme="dark"]').click();
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
+  await page.locator('[data-themeid="marco"]').click();
+  await page.locator('[data-accent="Green"]').click();
+  const downloadPromise = page.waitForEvent('download');
+  await page.locator('[data-themeexport]').click();
+  const exported = JSON.parse(await readFile(await (await downloadPromise).path(), 'utf8'));
+  assert.equal(exported.id, 'marco');
+  exported.id = 'smoke-theme'; exported.name = 'Smoke theme';
+  await page.locator('#themefile').setInputFiles({ name: 'smoke.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(exported)) });
+  await page.waitForFunction(() => document.documentElement.dataset.themeId === 'smoke-theme');
+  await page.locator('[data-scheme="light"]').click();
   await page.locator('[data-keys]').click();
   await page.locator('.ksheet').waitFor();
   await page.locator('[data-krec="panes.left"]').click();
@@ -98,6 +110,7 @@ try {
   await page.reload();
   await page.locator('.cl').first().waitFor();
   assert.equal(await page.locator('[data-pane="left"]').evaluate(el => el.getBoundingClientRect().width), 290);
+  assert.equal(await page.locator("html").getAttribute("data-theme-id"), "smoke-theme");
   assert.deepEqual(errors, []);
-  console.log('Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, compare, ref filtering, shortcut conflict and reset; zero console errors.');
+  console.log('Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, compare, ref filtering, shortcut conflict/reset, theme import/export and appearance persistence; zero console errors.');
 } catch (error) { console.error(await page.locator('body').innerText()); console.error(errors); throw error; } finally { await browser.close(); }
