@@ -209,7 +209,8 @@ fn machine_section(out: &mut String, g: &Graph, m: &StateMachine) {
         return;
     }
     if !never.is_empty() {
-        out.push_str(&format!("No write found for: {}\n\n", never.join(", ")));
+        let what = if realm == "xstate" { "No transition reaches" } else { "No write found for" };
+        out.push_str(&format!("{what}: {}\n\n", never.join(", ")));
     }
     if let Some(d) = mermaid(m) {
         out.push_str(&format!("```mermaid\n{d}```\n\n"));

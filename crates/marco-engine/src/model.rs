@@ -62,9 +62,9 @@ pub(crate) struct Guard {
 }
 
 impl Domain {
-    /// Declared states that no write ever produces (dynamic writes count as all).
+    /// Declared states that no write or declared transition ever reaches (dynamic writes count as all).
     pub fn never_written(&self) -> Vec<String> {
-        if self.explicit || self.transitions.iter().any(|t| t.to.iter().any(|v| v == "*")) {
+        if self.transitions.iter().any(|t| t.to.iter().any(|v| v == "*")) {
             return Vec::new();
         }
         self.values.iter().filter(|v| !self.transitions.iter().any(|t| t.to.contains(v))).cloned().collect()
