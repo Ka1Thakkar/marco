@@ -42,19 +42,37 @@ fn rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
 
 pub fn refs(root: &Path) -> Option<Refs> {
     git(root, &["rev-parse", "--is-inside-work-tree"]).filter(|s| s == "true")?;
-    let branches: Vec<Ref> = git(root, &["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)", "refs/heads"])
-        .map(|t| rows(&t).map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() }).collect())
-        .unwrap_or_default();
+    let branches: Vec<Ref> = git(
+        root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--count=300",
+            "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)",
+            "refs/heads",
+        ],
+    )
+    .map(|t| rows(&t).map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() }).collect())
+    .unwrap_or_default();
     // Remote branches, minus `origin/HEAD` and ones that match a local branch.
-    let remotes: Vec<Ref> = git(root, &["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)", "refs/remotes"])
-        .map(|t| {
-            rows(&t)
-                .filter(|r| !r[0].ends_with("/HEAD") && r[0].contains('/'))
-                .filter(|r| !branches.iter().any(|b| r[0].split_once('/').is_some_and(|(_, n)| n == b.name)))
-                .map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() })
-                .collect()
-        })
-        .unwrap_or_default();
+    let remotes: Vec<Ref> = git(
+        root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--count=300",
+            "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)",
+            "refs/remotes",
+        ],
+    )
+    .map(|t| {
+        rows(&t)
+            .filter(|r| !r[0].ends_with("/HEAD") && r[0].contains('/'))
+            .filter(|r| !branches.iter().any(|b| r[0].split_once('/').is_some_and(|(_, n)| n == b.name)))
+            .map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() })
+            .collect()
+    })
+    .unwrap_or_default();
     let commits: Vec<Ref> = git(root, &["log", "-200", "--format=%h\t%h\t%cs %s"])
         .map(|t| rows(&t).map(|r| Ref { kind: "commit", id: r[0].into(), name: r[0].into(), detail: r[2].into() }).collect())
         .unwrap_or_default();
@@ -81,10 +99,15 @@ pub fn extract(root: &Path, rev: &str) -> Result<(PathBuf, RefInfo), String> {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(format!("{rev:?} is not a ref"));
     }
-    let sha = git(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok_or_else(|| format!("{rev} is not a branch or commit here"))?;
+    let sha = git(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .ok_or_else(|| format!("{rev} is not a branch or commit here"))?;
     let detail = git(root, &["log", "-1", "--format=%cs %s", &sha]).unwrap_or_default();
     let is_branch = git(root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{rev}")]).is_some();
-    let info = RefInfo { kind: if is_branch { "branch" } else { "commit" }, name: if is_branch { rev.to_string() } else { sha[..sha.len().min(9)].to_string() }, detail };
+    let info = RefInfo {
+        kind: if is_branch { "branch" } else { "commit" },
+        name: if is_branch { rev.to_string() } else { sha[..sha.len().min(9)].to_string() },
+        detail,
+    };
 
     let cache = std::env::temp_dir().join("marco-refs");
     let dest = cache.join(&sha);
@@ -92,8 +115,21 @@ pub fn extract(root: &Path, rev: &str) -> Result<(PathBuf, RefInfo), String> {
         let partial = cache.join(format!("{sha}.partial"));
         let _ = std::fs::remove_dir_all(&partial);
         std::fs::create_dir_all(&partial).map_err(|e| e.to_string())?;
-        let mut archive = Command::new("git").arg("-C").arg(root).args(["archive", "--format=tar", &sha]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-        let tar = Command::new("tar").arg("-x").arg("-C").arg(&partial).stdin(archive.stdout.take().ok_or("git archive gave no output")?).status().map_err(|e| e.to_string())?;
+        let mut archive = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["archive", "--format=tar", &sha])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let tar = Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(&partial)
+            .stdin(archive.stdout.take().ok_or("git archive gave no output")?)
+            .status()
+            .map_err(|e| e.to_string())?;
         let ok = archive.wait().map(|s| s.success()).unwrap_or(false) && tar.success();
         if !ok {
             let _ = std::fs::remove_dir_all(&partial);

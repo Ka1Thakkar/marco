@@ -36,7 +36,13 @@ fn err(e: impl std::fmt::Display) -> String {
 fn dataset(root: &Path, name: &str) -> Result<Value, String> {
     let start = std::time::Instant::now();
     let graph: Graph = marco_engine::index(root).map_err(|e| format!("{e:#}"))?;
-    eprintln!("Indexed {} in {:.1}s: {} files, {} state machines.", root.display(), start.elapsed().as_secs_f64(), graph.workspace.files, graph.state_machines.len());
+    eprintln!(
+        "Indexed {} in {:.1}s: {} files, {} state machines.",
+        root.display(),
+        start.elapsed().as_secs_f64(),
+        graph.workspace.files,
+        graph.state_machines.len()
+    );
     let mut v = serde_json::to_value(&graph).map_err(err)?;
     if let Some(machines) = v["stateMachines"].as_array_mut() {
         for m in machines {

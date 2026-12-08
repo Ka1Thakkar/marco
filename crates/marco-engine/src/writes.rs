@@ -611,7 +611,9 @@ fn declared_types(write_node: Node, src: &str) -> Option<BTreeSet<String>> {
                 }
                 break f?.child_by_field_name("return_type");
             }
-            "arrow_function" if parent.child_by_field_name("body").map(|b| b.id()) == Some(cur.id()) => break parent.child_by_field_name("return_type"),
+            "arrow_function" if parent.child_by_field_name("body").map(|b| b.id()) == Some(cur.id()) => {
+                break parent.child_by_field_name("return_type");
+            }
             _ => return None,
         }
     }?;
