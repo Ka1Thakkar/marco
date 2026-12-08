@@ -1,0 +1,23 @@
+# State machines in tests/fixtures/http-clients
+
+Scanned 1 files with recognizers http, convex, react, zustand, redux-toolkit, xstate, setters. Found 0 state sets: 0 lifecycles (changed after they are first set) and 0 value kinds (only set when a record or value is created).
+
+How to read: `*` as a source means the prior state is unknown; `*` as a target means the written value is dynamic. Kinds: create (new record or initial value), update (changes an existing value), produce (a value built and handed on; listed, not drawn).
+
+## HTTP calls
+
+| Caller | Route | Location | Confidence |
+|---|---|---|---|
+| `books` | `GET /api/books` | `client.ts:5` | high |
+| `books` | `PATCH /api/books/{id}` | `client.ts:6` | medium |
+| `books` | `GET {?}` | `client.ts:7` | low |
+| `books` | `POST /api/books` | `client.ts:8` | high |
+| `books` | `GET /api/books` | `client.ts:9` | high |
+| `books` | `POST /api/books` | `client.ts:10` | high |
+| `books` | `PUT /api/books` | `client.ts:11` | high |
+| `books` | `PATCH /api/books` | `client.ts:12` | high |
+| `books` | `DELETE /api/books` | `client.ts:13` | high |
+| `books` | `HEAD /api/books` | `client.ts:14` | high |
+| `books` | `GET https://example.com/v1/books/{id}` | `client.ts:15` | medium |
+| `books` | `POST https://example.com/v1/books` | `client.ts:16` | high |
+

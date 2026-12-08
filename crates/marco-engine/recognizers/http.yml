@@ -1,0 +1,22 @@
+id: http
+description: Fetch and axios HTTP client calls; lexical client and URL resolution follows in the engine.
+rules:
+  - id: fetch
+    rule:
+      pattern: fetch($$$ARGS)
+    emit:
+      http: { client: fetch }
+  - id: axios
+    rule:
+      kind: call_expression
+    emit:
+      http: { client: axios }
+examples:
+  - code: fetch('/api/books');
+    match: [fetch, axios]
+  - code: axios.get('/api/books');
+    match: [axios]
+  - code: const n = 1;
+    match: []
+  - code: axios.get<Book[]>('/api/books');
+    match: [axios]

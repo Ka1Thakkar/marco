@@ -40,3 +40,8 @@ fn react_store() {
 fn xstate_redux() {
     check("xstate-redux");
 }
+
+#[test]
+fn http_clients() {
+    check("http-clients");
+}
