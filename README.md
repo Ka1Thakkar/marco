@@ -4,7 +4,11 @@ An open-source tool that maps any codebase, or a folder of microservices, into s
 
 Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and every service answers "Polo!".
 
-Status: research and planning.
+Status: early development. Work in progress lives on the `foundation` branch and lands here once it is ready; betas are built from `main`.
+
+## Download
+
+Releases, when available, are on [GitHub Releases](https://github.com/Ka1Thakkar/marco/releases).
 
 ## License
 
