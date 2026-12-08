@@ -1,0 +1,103 @@
+// Build first. Generate the graph with the CLI, then pass its path as argument 1.
+// Assets are fulfilled in-process so the test needs no HTTP server.
+import { chromium } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { resolve, extname, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+const ui = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const fixture = resolve(ui, '../crates/marco-engine/tests/fixtures/convex-books');
+const graph = JSON.parse(await readFile(process.argv[2] ?? '/tmp/marco-fixture.json', 'utf8'));
+graph.workspace.name = 'convex-books';
+graph.sources = {};
+const files = new Set();
+function collect(value) {
+  if (!value || typeof value !== 'object') return;
+  if (typeof value.file === 'string' && typeof value.line === 'number') files.add(value.file);
+  for (const v of Object.values(value)) collect(v);
+}
+collect(graph);
+for (const file of files) graph.sources[file] = await readFile(resolve(fixture, file), 'utf8');
+for (const machine of graph.stateMachines) machine.app = 'convex-books';
+const base = structuredClone(graph);
+base.stateMachines[0].states.push({ value: 'old-state' });
+for (const file of Object.keys(base.sources)) base.sources[file] = '// base revision\n' + base.sources[file];
+const browser = await chromium.launch({ headless: true });
+const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+const errors = [];
+page.on('pageerror', error => { errors.push(error.message); console.error(error.message); });
+page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+await page.route('http://marco.test/**', async route => {
+  const path = new URL(route.request().url()).pathname;
+  const file = resolve(ui, 'dist', path === '/' ? 'index.html' : path.slice(1));
+  const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' }[extname(file)];
+  const headers = { 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost" };
+  await route.fulfill({ body: await readFile(file), contentType: mime, headers });
+});
+await page.addInitScript(({ graph, base }) => {
+  window.__TAURI__ = { dialog: { open: async () => '/fixture' }, core: { invoke: async (command, args) => {
+    if (command === 'workspace' || command === 'open_workspace') return structuredClone(graph);
+    if (command === 'shortcuts') return JSON.parse(localStorage.getItem('test-shortcuts') || '{}');
+    if (command === 'save_shortcuts') { localStorage.setItem('test-shortcuts', JSON.stringify(args.overrides)); return; }
+    if (command === 'refs') return { defaultBase: 'main', branches: [{ id: 'main', name: 'main', detail: 'current branch' }], remotes: [{ id: 'origin/main', name: 'origin/main', detail: 'remote' }], commits: [{ id: '1234567', name: '1234567', detail: 'fixture commit' }] };
+    if (command === 'compare') return { base: structuredClone(base), head: 'self', baseRef: { kind: 'branch', name: args.base }, headRef: { kind: 'worktree', name: args.head } };
+    throw Error(`Unexpected command: ${command}`);
+  } } };
+}, { graph, base });
+try {
+  await page.goto('http://marco.test');
+  console.log('Loaded built page');
+  await page.locator('.cl').first().waitFor();
+  assert.equal(await page.locator('.cl').count(), graph.stateMachines.length);
+  console.log('Starting walk');
+  await page.locator('[data-walk="start"]').click();
+  await page.locator('.cm-editor').waitFor();
+  await page.locator('[data-step="1"]').click();
+  await page.keyboard.press('Escape');
+  await page.locator('[data-flow="scenarios"]').click();
+  await page.locator('[data-walk="start"]').click();
+  await page.locator('[data-scenario]').first().click();
+  await page.locator('.timeline').waitFor();
+  await page.keyboard.press('Escape');
+  for (const pane of ['left', 'bottom', 'right']) {
+    await page.locator(`.toggles [data-toggle="${pane}"]`).click();
+    assert.equal(await page.locator(`[data-pane="${pane}"] > *`).count(), 0);
+    await page.locator(`.toggles [data-toggle="${pane}"]`).click();
+  }
+  await page.locator('#q').fill('BOOK');
+  await page.locator('.results button').first().click();
+  assert.equal(await page.locator('#q').inputValue(), '');
+  await page.locator('[data-mode="compare"]').click();
+  await page.locator('[data-menu="base"]').waitFor();
+  await page.locator('[data-menu="base"]').click();
+  await page.locator('#refq').fill('origin');
+  assert.equal(await page.locator('.refmenu button:visible').count(), 1);
+  await page.locator('#refq').press('Enter');
+  await page.locator('.refmenu').waitFor({ state: 'detached' });
+  await page.locator('[data-cw="1"]').first().click();
+  await page.locator('[data-ltab="files"]').click();
+  await page.locator('[data-file]').first().click();
+  await page.locator('.diff-numbers').waitFor();
+  await page.locator('[data-srcview="file"]').click();
+  assert.equal(await page.locator('.diff-numbers').count(), 0);
+  const handle = await page.locator('[data-resize="left"]').boundingBox();
+  await page.mouse.move(handle.x + 2, handle.y + 80);
+  await page.mouse.down(); await page.mouse.move(handle.x + 42, handle.y + 80); await page.mouse.up();
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('marco-sizes')).left), 290);
+  await page.locator('[data-settings]').click();
+  await page.locator('[data-keys]').click();
+  await page.locator('.ksheet').waitFor();
+  await page.locator('[data-krec="panes.left"]').click();
+  await page.keyboard.press('2');
+  await page.locator('[data-kswap]').click();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem('test-shortcuts') || '{}')['panes.left'] === '2');
+  await page.locator('[data-kresetall]').click();
+  await page.waitForFunction(() => localStorage.getItem('test-shortcuts') === '{}');
+  await page.keyboard.press('Escape');
+  await page.locator('.ksheet').waitFor({ state: 'detached' });
+  await page.reload();
+  await page.locator('.cl').first().waitFor();
+  assert.equal(await page.locator('[data-pane="left"]').evaluate(el => el.getBoundingClientRect().width), 290);
+  assert.deepEqual(errors, []);
+  console.log('Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, compare, ref filtering, shortcut conflict and reset; zero console errors.');
+} catch (error) { console.error(await page.locator('body').innerText()); console.error(errors); throw error; } finally { await browser.close(); }
