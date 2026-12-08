@@ -1,0 +1,17 @@
+[package]
+name = "marco"
+description = "marco command line: index a codebase and export its state machines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "marco"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+marco-engine = { path = "../marco-engine" }
+marco-graph = { path = "../marco-graph" }
+serde_json.workspace = true
