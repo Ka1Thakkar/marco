@@ -6,6 +6,10 @@ Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase an
 
 Status: early. The engine indexes TypeScript (Convex, React, Redux, Zustand, XState) and infers state machines; Java and Python come next.
 
+## Download
+
+Desktop installers and CLI archives are available on [GitHub Releases](https://github.com/Ka1Thakkar/marco/releases). See [installation instructions](docs/install.md) for platform downloads, beta and stable channels, and checksum verification.
+
 ## Running
 
 ```sh

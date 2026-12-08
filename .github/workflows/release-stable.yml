@@ -1,0 +1,70 @@
+name: Promote the latest beta to stable
+
+# Stable is always the commit of the latest published beta, rebuilt at the
+# version that beta was heading for (1.0.0-beta.3 becomes 1.0.0), so stable
+# never ships code beta users haven't run. The release stays a draft until
+# a maintainer reviews and publishes it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      beta:
+        description: Beta tag to promote (empty for the latest published beta)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marco-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Find the beta to promote
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: foundation
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED: ${{ inputs.beta }}
+        run: |
+          set -euo pipefail
+          releases="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | {tagName: .tag_name, isPrerelease: .prerelease, isDraft: .draft}' | jq -s .)"
+          latest="$(node scripts/release-plan.mjs latest-beta <<< "$releases")"
+          beta="${REQUESTED:-$latest}"
+          if [[ -z "$beta" ]]; then echo "There is no published beta to promote." >&2; exit 1; fi
+          # Only a published beta may be promoted; a draft was never run by beta users.
+          node -e 'const [tag, list] = process.argv.slice(1); if (!JSON.parse(list).some((r) => r.tagName === tag && !r.isDraft && r.isPrerelease)) throw new Error(tag + " is not a published beta")' "$beta" "$releases"
+          version="$(node scripts/release-plan.mjs stable-from-beta "$beta")"
+          sha="$(git rev-list -n 1 "$beta")"
+          echo "Promoting $beta ($sha) to $version." >> "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build the stable release
+    needs: plan
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      sha: ${{ needs.plan.outputs.sha }}
+      channel: stable
+    secrets: inherit
