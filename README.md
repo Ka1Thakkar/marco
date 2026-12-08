@@ -21,6 +21,23 @@ cargo run -p marco -- index FOLDER -o graph.json
 cargo run -p marco -- export FOLDER --format mermaid
 ```
 
+TypeScript attribution uses `@sourcegraph/scip-typescript` (pinned to 0.4.0)
+when Node and npx are available. The first run may download the indexer into
+npm's cache; marco never installs workspace dependencies. SCIP output is cached
+under `$TMPDIR/marco-scip` using the root, Git HEAD, source contents and JSON
+configuration. Installed dependency and ignored generated file contents are not
+fingerprinted; clear the cache after changing those without a manifest or
+source change. Indexer failures or a 300-second timeout print one line and fall
+back to syntax attribution. Use `marco index FOLDER --no-types` or
+`MARCO_NO_TYPES=1` for syntax-only, fully offline indexing. In-memory indexing
+and fixture snapshot tests always run offline.
+
+Compiler property symbols are matched to holder declaration locations, so
+imports, renamed imports, type aliases and contextual object literals can be
+attributed without owner-name guesses. Missing symbols (including `any` and
+untyped setter APIs) retain the syntax tier. Types from dependencies without
+local holder declarations cannot identify a machine.
+
 To build an installable app locally, install the Tauri CLI once and bundle:
 
 ```sh

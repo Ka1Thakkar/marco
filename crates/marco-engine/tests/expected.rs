@@ -6,7 +6,7 @@ use std::path::Path;
 
 fn check(name: &str) {
     let root = Path::new("tests/fixtures").join(name);
-    let graph = marco_engine::index(&root).unwrap();
+    let graph = marco_engine::index_with_options(&root, &marco_engine::IndexOptions { types: false }).unwrap();
     let actual = marco_engine::export::markdown(&graph, true);
     let path = root.join("expected.md");
     if std::env::var_os("UPDATE_EXPECT").is_some() {

@@ -7,10 +7,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use marco_graph::Graph;
 
 #[derive(Parser)]
-#[command(name = "marco", version, about = "Shows a codebase as state machines, data shapes and system diagrams, fully offline")]
+#[command(name = "marco", version, about = "Shows a codebase as state machines, data shapes and system diagrams")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Disable optional TypeScript compiler attribution (also MARCO_NO_TYPES=1).
+    #[arg(long, global = true)]
+    no_types: bool,
 }
 
 #[derive(Subcommand)]
@@ -78,10 +81,12 @@ fn read_graph(p: &Path) -> Result<Graph> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let options = marco_engine::IndexOptions { types: !cli.no_types };
+    match cli.command {
         Command::Index { root, output } => {
             let start = std::time::Instant::now();
-            let graph = marco_engine::index(&root)?;
+            let graph = marco_engine::index_with_options(&root, &options)?;
             let output = output.unwrap_or_else(|| root.join(".marco").join("graph.json"));
             write_out(Some(&output), &(serde_json::to_string_pretty(&graph)? + "\n"))?;
             let lifecycles = graph.state_machines.iter().filter(|m| m.lifecycle).count();
@@ -97,7 +102,7 @@ fn main() -> Result<()> {
         Command::Export { root, format, graph, all, only, output } => {
             let mut g: Graph = match graph {
                 Some(p) => read_graph(&p)?,
-                None => marco_engine::index(&root)?,
+                None => marco_engine::index_with_options(&root, &options)?,
             };
             if !only.is_empty() {
                 g.state_machines.retain(|m| only.iter().any(|o| o == &m.name || o == &m.id));
