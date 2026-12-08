@@ -75,7 +75,7 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .search input { width: 100%; background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r); padding: 4px 8px 4px 26px; color: var(--ink); font: inherit; }
 .search input::placeholder { color: var(--faint); }
 .search kbd { position: absolute; right: 16px; font: 11px var(--mono); color: var(--faint); border: 1px solid var(--line); border-radius: 2px; padding: 0 4px; }
-.results { position: absolute; top: 34px; left: 8px; right: 8px; background: var(--raise); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; z-index: 50; box-shadow: 0 6px 16px rgba(0,0,0,.08); }
+.results { position: absolute; top: 34px; left: 8px; right: 8px; max-height: calc(100dvh - 48px); background: var(--raise); border: 1px solid var(--line); border-radius: var(--r); overflow-y: auto; z-index: 50; box-shadow: 0 6px 16px rgba(0,0,0,.08); }
 .results button { display: flex; justify-content: space-between; width: 100%; border: 0; background: none; padding: 6px 10px; text-align: left; }
 .results button:hover { background: var(--hover); } .results small { color: var(--muted); font-family: var(--mono); }
 .toggles { gap: 0; padding: 0 6px; border-left: 1px solid var(--line); }
@@ -84,8 +84,8 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .toggles button.on { color: var(--ink); }
 .toggles svg.i { width: 16px; height: 16px; }
 .menu { position: absolute; top: 34px; left: 8px; z-index: 60; background: var(--raise); border: 1px solid var(--line); border-radius: var(--r); width: 320px; box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 4px 0; font-family: var(--ui); }
-.refmenu { display: flex; flex-direction: column; max-height: min(560px, calc(100vh - 60px)); width: 380px; }
-.refmenu .reflist { overflow-y: auto; min-height: 0; }
+.refmenu { display: flex; flex-direction: column; max-height: min(560px, calc(100dvh - 48px)); width: 380px; }
+.refmenu .reflist { overflow-y: auto; min-height: 0; overscroll-behavior: contain; }
 .refmenu [hidden] { display: none !important; }
 .refq { margin: 6px 8px 4px; padding: 5px 8px; background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r); color: var(--ink); font: inherit; font-family: var(--ui); }
 .menu h6 { margin: 8px 12px 2px; font-size: 11.5px; font-weight: 500; color: var(--muted); }
@@ -263,7 +263,7 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 
 /* appearance settings */
 .gear { position: relative; }
-.settings { position: absolute; top: 34px; right: 6px; z-index: 70; width: 340px; background: var(--raise); border: 1px solid var(--line); box-shadow: 0 10px 28px rgba(0,0,0,.14); padding: 4px 0 8px; }
+.settings { position: absolute; top: 34px; right: 6px; z-index: 70; width: 340px; max-height: calc(100dvh - 48px); overflow-y: auto; overscroll-behavior: contain; background: var(--raise); border: 1px solid var(--line); box-shadow: 0 10px 28px rgba(0,0,0,.14); padding: 4px 0 8px; }
 .settings h5 { margin: 0; padding: 10px 14px 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
 .settings .modes { display: flex; margin: 0 14px; border: 1px solid var(--line); }
 .settings .modes button { flex: 1; border: 0; background: none; padding: 5px 0; color: var(--muted); display: inline-flex; gap: 6px; justify-content: center; align-items: center; }
@@ -1033,6 +1033,7 @@ function render() {
   const rows = `minmax(0,1fr) ${P.bottom ? "4px " + Z.bottom + "px" : "0 0"}`;
   const crumbs = ST.walk ? `<div class="crumbs">${ST.walk.steps.slice(0, ST.walk.i + 1).filter((s) => s.type === "state").map((s, i, a) => `${i ? `<span class="sepa">→</span>` : ""}<button class="crumb${i === a.length - 1 ? " cur" : ""}" data-goto="${ST.walk.steps.indexOf(s)}">${esc(s.state)}</button>`).join("")}</div>` : "";
   const menu = ST.menu ? refMenu(ST.menu) : "";
+  const scrolls = keepScroll();
   root.innerHTML = `<div class="studio">
     <div class="top"><div class="logo">${MARK}marco</div>
       <div class="ds"><button class="ds-btn" data-openws title="${esc(dataset().workspace.root)}: open another folder">${esc(dataset().workspace.name || dataset().workspace.root)}<span class="caret">▾</span></button></div>
@@ -1042,18 +1043,31 @@ function render() {
       <div class="toggles"><button class="${P.left ? "on" : ""}" data-toggle="left" title="Explorer (1)">${icon.left}</button><button class="${P.bottom ? "on" : ""}" data-toggle="bottom" title="Source (2)">${icon.bottom}</button><button class="${P.right ? "on" : ""}" data-toggle="right" title="Inspector (3)">${icon.right}</button><span class="gear"><button class="${ST.settings ? "on" : ""}" data-settings title="Appearance">${ic.palette}</button>${ST.settings ? settingsHTML() : ""}</span></div>
     </div>
     <div class="body" style="grid-template-columns:${cols}">
-      <aside class="pane">${P.left ? explorerHTML() : ""}</aside><div class="handle v" data-resize="left" style="${P.left ? "" : "visibility:hidden"}"></div>
+      <aside class="pane" data-pane="left">${P.left ? explorerHTML() : ""}</aside><div class="handle v" data-resize="left" style="${P.left ? "" : "visibility:hidden"}"></div>
       <div class="center" style="grid-template-rows:${rows}">
         <div class="canvas"><svg class="world" id="world"><defs>${markers()}</defs><g id="cam" transform="translate(${cam.x},${cam.y}) scale(${cam.k})">${clusters.map(clusterSVG).join("")}</g></svg>
           ${crumbs}<div class="zoom"><button data-zoom="1.25" title="Zoom in">${ic.plus}</button><button data-zoom="0.8" title="Zoom out">${ic.minus}</button><button data-zoom="machine" title="Fit this machine">${ic.target}</button><button data-zoom="fit" title="Fit everything">${ic.fit}</button></div>${walkbarHTML()}</div>
-        <div class="handle h" data-resize="bottom" style="${P.bottom ? "" : "visibility:hidden"}"></div><section class="pane">${P.bottom ? sourcePaneHTML() : ""}</section>
+        <div class="handle h" data-resize="bottom" style="${P.bottom ? "" : "visibility:hidden"}"></div><section class="pane" data-pane="bottom">${P.bottom ? sourcePaneHTML() : ""}</section>
       </div>
-      <div class="handle v" data-resize="right" style="${P.right ? "" : "visibility:hidden"}"></div><aside class="pane">${P.right ? inspectorHTML() : ""}</aside>
+      <div class="handle v" data-resize="right" style="${P.right ? "" : "visibility:hidden"}"></div><aside class="pane" data-pane="right">${P.right ? inspectorHTML() : ""}</aside>
     </div></div>`;
   { const h = document.getElementById("hitline"), b = h?.closest(".pbody"); if (b) b.scrollTop += h.getBoundingClientRect().top - b.getBoundingClientRect().top - b.clientHeight / 2; }
+  restoreScroll(scrolls);
   if (ST.menu) document.getElementById("refq")?.focus({ preventScroll: true });
   if (ST.focusSearch) { const q = document.getElementById("q"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); ST.focusSearch = false; }
   if (needFit) { needFit = false; requestAnimationFrame(() => { Object.assign(cam, camFor(worldBox(machine()), 1.1)); applyCam(); }); }
+}
+/* render() rebuilds the page, so remember where each scroll area was. A pane keeps its place
+   while it shows the same tab and subject; a new subject starts at the top. */
+const SCROLLERS = ".pbody, .settings, .reflist, .results";
+function scrollKey(el) {
+  const pane = el.closest("[data-pane]");
+  return [pane?.dataset.pane || "", el.className, pane?.querySelector(".ptabs .on")?.textContent || "", el.querySelector("h1, h2, h3")?.textContent || ""].join("|");
+}
+function keepScroll() { return [...root.querySelectorAll(SCROLLERS)].map((el) => [scrollKey(el), el.scrollTop, el.scrollLeft]); }
+function restoreScroll(saved) {
+  const at = new Map(saved.map(([k, t, l]) => [k, [t, l]]));
+  for (const el of root.querySelectorAll(SCROLLERS)) { const v = at.get(scrollKey(el)); if (v) [el.scrollTop, el.scrollLeft] = v; }
 }
 function swatch(th) {
   return `<span class="sw">${["light", "dark"].map((md) => { const t = resolveTokens(th[md]); return `<span style="background:${t.paper}"><i style="background:${t.ink};width:70%"></i><i style="background:${t.highlighter};width:40%"></i><em>${["keyword", "string", "number", "type"].map((k) => `<b style="background:${t[k]}"></b>`).join("")}</em></span>`; }).join("")}</span>`;
