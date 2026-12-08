@@ -21,6 +21,16 @@ cargo run -p marco -- index FOLDER -o graph.json
 cargo run -p marco -- export FOLDER --format mermaid
 ```
 
+To build an installable app locally, install the Tauri CLI once and bundle:
+
+```sh
+cargo install tauri-cli --locked
+cd crates/marco-app && cargo tauri build --bundles app
+# target/release/bundle/macos/marco.app
+```
+
+To put the CLI on your PATH from source: `cargo install --path crates/marco-cli`.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
