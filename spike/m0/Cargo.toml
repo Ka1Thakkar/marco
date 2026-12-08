@@ -1,0 +1,13 @@
+[package]
+name = "marco-spike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+ignore = "0.4.35"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+streaming-iterator = "0.1.9"
+tree-sitter = "0.27.2"
+tree-sitter-typescript = "0.23.2"
