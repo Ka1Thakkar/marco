@@ -3,7 +3,7 @@
     "target": "ES2022", "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext", "moduleResolution": "Bundler", "jsx": "react-jsx",
     "skipLibCheck": true, "noEmit": true, "allowImportingTsExtensions": true,
-    "strictNullChecks": false, "noImplicitAny": false
+    "strict": true
   },
   "include": ["src", "vite.config.ts"]
 }
