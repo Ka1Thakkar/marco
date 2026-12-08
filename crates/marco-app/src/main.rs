@@ -5,33 +5,88 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+mod git;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use marco_engine::snippet::Snippet;
 use marco_graph::Graph;
+use serde_json::{Value, json};
 use tauri::State;
+
+/// Files larger than this are not sent to the page.
+const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct Workspace {
     root: Option<PathBuf>,
-    graph: Option<Graph>,
+    /// The working tree's dataset, once indexed.
+    dataset: Option<Value>,
 }
 
 type Shared = Mutex<Workspace>;
 
-fn index(root: PathBuf) -> Result<Graph, String> {
-    marco_engine::index(&root).map_err(|e| format!("{e:#}"))
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
 
-/// The open workspace's graph, indexing it first if needed; `None` when no
+/// Index a folder into what the page shows: the graph, each machine tagged with
+/// its app name, and the text of every file the graph points at.
+fn dataset(root: &Path, name: &str) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    let graph: Graph = marco_engine::index(root).map_err(|e| format!("{e:#}"))?;
+    eprintln!("Indexed {} in {:.1}s: {} files, {} state machines.", root.display(), start.elapsed().as_secs_f64(), graph.workspace.files, graph.state_machines.len());
+    let mut v = serde_json::to_value(&graph).map_err(err)?;
+    if let Some(machines) = v["stateMachines"].as_array_mut() {
+        for m in machines {
+            m["app"] = json!(name);
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    collect_files(&v, &mut files);
+    let root = root.canonicalize().map_err(err)?;
+    let mut sources = BTreeMap::new();
+    for rel in files {
+        let Ok(path) = root.join(&rel).canonicalize() else { continue };
+        if !path.starts_with(&root) || std::fs::metadata(&path).map(|m| m.len() > MAX_SOURCE_BYTES).unwrap_or(true) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            sources.insert(rel, text);
+        }
+    }
+    v["sources"] = json!(sources);
+    v["workspace"]["name"] = json!(name);
+    Ok(v)
+}
+
+/// Every `file` named by a location (an object with `file` and `line`).
+fn collect_files(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::Object(o) => {
+            if let (Some(Value::String(f)), Some(Value::Number(_))) = (o.get("file"), o.get("line")) {
+                out.insert(f.clone());
+            }
+            o.values().for_each(|x| collect_files(x, out));
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_files(x, out)),
+        _ => {}
+    }
+}
+
+fn folder_name(root: &Path) -> String {
+    root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string())
+}
+
+/// The open workspace's dataset, indexing it first if needed; `None` when no
 /// folder is open yet.
 #[tauri::command]
-async fn graph(ws: State<'_, Shared>) -> Result<Option<Graph>, String> {
+async fn workspace(ws: State<'_, Shared>) -> Result<Option<Value>, String> {
     let root = {
-        let w = ws.lock().map_err(|e| e.to_string())?;
-        if let Some(g) = &w.graph {
-            return Ok(Some(g.clone()));
+        let w = ws.lock().map_err(err)?;
+        if let Some(d) = &w.dataset {
+            return Ok(Some(d.clone()));
         }
         match &w.root {
             Some(r) => r.clone(),
@@ -43,28 +98,55 @@ async fn graph(ws: State<'_, Shared>) -> Result<Option<Graph>, String> {
 
 /// Open a folder and index it.
 #[tauri::command]
-async fn open_workspace(path: String, ws: State<'_, Shared>) -> Result<Graph, String> {
+async fn open_workspace(path: String, ws: State<'_, Shared>) -> Result<Value, String> {
     open_root(PathBuf::from(path), ws).await
 }
 
-async fn open_root(root: PathBuf, ws: State<'_, Shared>) -> Result<Graph, String> {
+async fn open_root(root: PathBuf, ws: State<'_, Shared>) -> Result<Value, String> {
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let r = root.clone();
-    let start = std::time::Instant::now();
-    let g = tauri::async_runtime::spawn_blocking(move || index(r)).await.map_err(|e| e.to_string())??;
-    eprintln!("Indexed {} in {:.1}s: {} files, {} state machines.", root.display(), start.elapsed().as_secs_f64(), g.workspace.files, g.state_machines.len());
-    let mut w = ws.lock().map_err(|e| e.to_string())?;
+    let d = tauri::async_runtime::spawn_blocking(move || dataset(&r, &folder_name(&r))).await.map_err(err)??;
+    let mut w = ws.lock().map_err(err)?;
     w.root = Some(root);
-    w.graph = Some(g.clone());
-    Ok(g)
+    w.dataset = Some(d.clone());
+    Ok(d)
 }
 
-/// Lines around a location in the open workspace.
+fn root_of(ws: &State<'_, Shared>) -> Result<PathBuf, String> {
+    ws.lock().map_err(err)?.root.clone().ok_or_else(|| "no folder is open".into())
+}
+
+/// Branches and recent commits to compare, or `null` outside a git repository.
 #[tauri::command]
-fn source(file: String, line: usize, ws: State<'_, Shared>) -> Result<Snippet, String> {
-    let w = ws.lock().map_err(|e| e.to_string())?;
-    let root = w.root.as_ref().ok_or("no folder is open")?;
-    marco_engine::snippet::snippet(root, &file, line).ok_or_else(|| format!("{file} is not in the open folder"))
+async fn refs(ws: State<'_, Shared>) -> Result<Option<git::Refs>, String> {
+    let root = root_of(&ws)?;
+    tauri::async_runtime::spawn_blocking(move || git::refs(&root)).await.map_err(err)
+}
+
+/// Index two refs for Compare. `WORKTREE` is the folder as it is on disk; any
+/// other ref is a branch or commit, extracted with `git archive` and indexed by
+/// this same build, so only the code differs between the two sides.
+#[tauri::command]
+async fn compare(base: String, head: String, ws: State<'_, Shared>) -> Result<Value, String> {
+    let root = root_of(&ws)?;
+    let name = folder_name(&root);
+    tauri::async_runtime::spawn_blocking(move || {
+        let side = |r: &str| -> Result<(Value, Value), String> {
+            if r == git::WORKTREE {
+                return Ok((json!("self"), json!({ "kind": "worktree", "name": "Working tree", "detail": "the folder on disk" })));
+            }
+            let (dir, info) = git::extract(&root, r)?;
+            Ok((dataset(&dir, &name)?, json!({ "kind": info.kind, "name": info.name, "detail": info.detail })))
+        };
+        let (b, base_ref) = side(&base)?;
+        let (h, head_ref) = side(&head)?;
+        if b == "self" {
+            return Err("the base must be a branch or a commit".into());
+        }
+        Ok(json!({ "base": b, "head": h, "baseRef": base_ref, "headRef": head_ref }))
+    })
+    .await
+    .map_err(err)?
 }
 
 fn main() {
@@ -72,8 +154,25 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Mutex::new(Workspace { root, graph: None }))
-        .invoke_handler(tauri::generate_handler![graph, open_workspace, source])
+        .manage(Mutex::new(Workspace { root, dataset: None }))
+        .invoke_handler(tauri::generate_handler![workspace, open_workspace, refs, compare])
         .run(tauri::generate_context!())
         .expect("marco failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_carries_sources_and_app_names() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../marco-engine/tests/fixtures/convex-books");
+        let d = dataset(&root, "books").unwrap();
+        let machines = d["stateMachines"].as_array().unwrap();
+        assert!(!machines.is_empty());
+        assert!(machines.iter().all(|m| m["app"] == "books"));
+        let sources = d["sources"].as_object().unwrap();
+        assert!(sources.keys().any(|k| k.ends_with("schema.ts")));
+        assert_eq!(d["workspace"]["name"], "books");
+    }
 }
