@@ -3,7 +3,15 @@ import { CORE, OPTIONAL, THEMES, resolveTokens, themeProblems, applyAppearance, 
 import { SHORTCUTS, IS_MAC, RESERVED, chordOf, chordValid, bindings } from './shortcuts';
 import { buildModel as createModel, label, guardsOf, short, perState, stateSchema, schemaRows, schemaDiff, lineDiff } from './model';
 
-export function start(paint, setToast) {
+export function start(paintView: (markup: string) => void, toastView: (text: string | null) => void) {
+let disposed = false;
+const cleanups: (() => void)[] = [];
+const paint = (markup: string) => { if (!disposed) paintView(markup); };
+const setToast = (text: string | null) => { if (!disposed) toastView(text); };
+function listen<K extends keyof WindowEventMap>(target: EventTarget, type: K, listener: (event: WindowEventMap[K]) => void, options?: boolean | AddEventListenerOptions) {
+  target.addEventListener(type, listener as EventListener, options);
+  cleanups.push(() => target.removeEventListener(type, listener as EventListener, options));
+}
 
 
 // The shell (crates/marco-app) provides these through Tauri.
@@ -226,7 +234,7 @@ const markers = () => ["n", "on", "add", "rem", "chg"].map((k) => `<marker id="a
 // ---------------- camera ----------------
 const cam = { x: 0, y: 0, k: 0.7 };
 let anim = null, needFit = true;
-function applyCam() { const g = document.getElementById("cam"); if (g) g.setAttribute("transform", `translate(${cam.x},${cam.y}) scale(${cam.k})`); }
+function applyCam() { if (disposed) return; const g = document.getElementById("cam"); if (g) g.setAttribute("transform", `translate(${cam.x},${cam.y}) scale(${cam.k})`); }
 function canvasRect() { return document.querySelector<HTMLElement>(".canvas")?.getBoundingClientRect() || { width: innerWidth, height: innerHeight, left: 0, top: 0 }; }
 function camFor(box, maxK = 1.35, pad = 70) {
   const r = canvasRect(), bottomPad = ST.walk ? 150 : 40;
@@ -519,7 +527,7 @@ function walkbarHTML() {
 /** How a walk branches: pick at each fork ("choices"), or follow a whole path ("scenarios"). */
 function flow() { return ST.flow; }
 function render() {
-  if (!dataset()) return;
+  if (disposed || !dataset()) return;
   const P = ST.panes, Z = ST.sizes;
   const cmp = dataset().compare;
   const refChip = (side) => { const r = cmp[side + "Ref"]; return `<button class="ref ${side === "base" ? "base" : "head"}" data-menu="${side}"><span class="k">${r.kind === "pr" ? "pull request" : r.kind}</span>${esc(r.name)}</button>`; };
@@ -613,7 +621,7 @@ function refMenu(side) {
 // ---------------- events ----------------
 function reset(keepMachine = false) { layoutCache.clear(); buildModel(); packClusters(); ST.walk = null; ST.playing = false; clearInterval(timer); ST.state = ST.edge = null; ST.focusChange = null; ST.ci = null; if (!keepMachine) ST.machine = null; ST.file = null; ST.line = null; needFit = true; }
 function pick(name) { ST.machine = name; ST.state = ST.edge = null; ST.walk = null; ST.focusChange = null; ST.query = ""; render(); flyTo(worldBox(machine()), 1.1); }
-root.addEventListener("click", (ev: any) => {
+listen(root, "click", (ev: any) => {
   if (dragged) return;
   if (ev.target.closest(".refq")) return;
   if (ST.keys) return keysClick(ev);
@@ -673,7 +681,7 @@ root.addEventListener("click", (ev: any) => {
   }
   if (d.cl && d.cl !== ST.machine) { ST.machine = d.cl; ST.state = ST.edge = null; ST.walk = null; return render(); }
 });
-root.addEventListener("change", (e: any) => { if (e.target.id === "themefile" && e.target.files[0]) e.target.files[0].text().then(importTheme); });
+listen(root, "change", (e: any) => { if (e.target.id === "themefile" && e.target.files[0]) e.target.files[0].text().then(importTheme); });
 function setAccent(c) { if (c) ST.accents[ST.themeId] = c; else delete ST.accents[ST.themeId]; store.set("accents", ST.accents); applyTheme(); }
 function filterRefs(q) {
   const m = document.querySelector<HTMLElement>(".refmenu"); if (!m) return;
@@ -682,9 +690,9 @@ function filterRefs(q) {
   for (const h of m.querySelectorAll<HTMLElement>("h6")) { let n = h.nextElementSibling, vis = false; while (n && n.tagName === "BUTTON") { vis ||= !(n as HTMLElement).hidden; n = n.nextElementSibling; } h.hidden = !vis; }
   m.querySelector<HTMLElement>(".none").hidden = any;
 }
-root.addEventListener("input", (e: any) => { if (e.target.id === "refq") filterRefs(e.target.value); });
-root.addEventListener("input", (e: any) => { if (e.target.id === "q") { ST.query = e.target.value; ST.focusSearch = true; render(); } }, true);
-addEventListener("keydown", (e: any) => {
+listen(root, "input", (e: any) => { if (e.target.id === "refq") filterRefs(e.target.value); });
+listen(root, "input", (e: any) => { if (e.target.id === "q") { ST.query = e.target.value; ST.focusSearch = true; render(); } }, true);
+listen(window, "keydown", (e: any) => {
   if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
   // Recording a new shortcut takes every key; a plain Esc cancels.
   if (ST.rec) { e.preventDefault(); if (e.key === "Escape" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) { ST.rec = null; return render(); } const c = chordOf(e); if (c) recordKey(ST.rec, c); return; }
@@ -708,13 +716,13 @@ addEventListener("keydown", (e: any) => {
 });
 // Pan and zoom the canvas; drag pane edges to resize.
 let drag = null, dragged = false;
-root.addEventListener("pointerdown", (e: any) => {
+listen(root, "pointerdown", (e: any) => {
   const h = e.target.closest("[data-resize]");
   if (h) { drag = { resize: h.dataset.resize, x: e.clientX, y: e.clientY, start: { ...ST.sizes } }; h.classList.add("drag"); e.preventDefault(); return; }
   if (!e.target.closest("#world") || e.target.closest(".st,.ed")) return;
   drag = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y }; dragged = false;
 });
-addEventListener("pointermove", (e) => {
+listen(window, "pointermove", (e) => {
   if (!drag) return;
   if (drag.resize) {
     const r = drag.resize, s = drag.start;
@@ -730,8 +738,8 @@ addEventListener("pointermove", (e) => {
   if (Math.abs(dx) + Math.abs(dy) > 4) { dragged = true; document.getElementById("world")?.classList.add("drag"); }
   cam.x = drag.cx + dx; cam.y = drag.cy + dy; applyCam();
 });
-addEventListener("pointerup", () => { if (drag?.resize) store.set("sizes", ST.sizes); drag = null; document.querySelectorAll(".drag").forEach((x) => x.classList.remove("drag")); setTimeout(() => (dragged = false), 0); });
-root.addEventListener("wheel", (e: any) => {
+listen(window, "pointerup", () => { if (drag?.resize) store.set("sizes", ST.sizes); drag = null; document.querySelectorAll(".drag").forEach((x) => x.classList.remove("drag")); setTimeout(() => (dragged = false), 0); });
+listen(root, "wheel", (e: any) => {
   if (!e.target.closest("#world")) return; e.preventDefault();
   const r = canvasRect(), px = e.clientX - r.left, py = e.clientY - r.top, f = Math.exp(-e.deltaY * 0.0015), k = Math.min(3, Math.max(0.12, cam.k * f)), q = k / cam.k;
   cam.x = px - (px - cam.x) * q; cam.y = py - (py - cam.y) * q; cam.k = k; applyCam();
@@ -745,7 +753,7 @@ function applyTheme() {
   const mode = ST.theme === "system" ? (darkQuery.matches ? "dark" : "light") : ST.theme;
   applyAppearance(th, mode, accentFor(th, mode));
 }
-darkQuery.addEventListener("change", () => { if (ST.theme === "system") { applyTheme(); render(); } });
+listen(darkQuery, "change", () => { if (ST.theme === "system") { applyTheme(); render(); } });
 applyTheme();
 /** Produce writes create the object already in a state: in statechart terms, an initial transition. */
 function normalize(g) { for (const m of g?.stateMachines || []) for (const t of m.transitions) if (t.kind === "produce" && !t.initial) { t.initial = true; t.from = []; } return g; }
@@ -780,4 +788,10 @@ else {
   api.workspace().then((d) => d ? showWorkspace(d) : boot(`<h1>marco</h1><p>Open a folder to see its state machines.</p><button class="btn line" data-openws>Open folder…</button>`)).catch((e) => showError("Could not index the workspace", e));
 }
 
+return () => {
+  disposed = true;
+  cleanups.forEach(cleanup => cleanup());
+  clearInterval(timer);
+  cancelAnimationFrame(anim);
+};
 }

@@ -28,10 +28,13 @@ function App() {
   const [toast, setToast] = useState<string | null>(null);
   useLayoutEffect(() => {
     // Start after this commit so synchronous controller updates can focus new nodes.
-    queueMicrotask(() => start(
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    queueMicrotask(() => { if (!disposed) cleanup = start(
       (next: string) => flushSync(() => setMarkup(next)),
       (next: string | null) => flushSync(() => setToast(next)),
-    ));
+    ); });
+    return () => { disposed = true; cleanup?.(); };
   }, []);
   return <><View markup={markup} />{toast && <div className="busy" role="status">{toast}</div>}</>;
 }
