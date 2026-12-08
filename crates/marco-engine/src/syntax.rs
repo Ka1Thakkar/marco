@@ -1,0 +1,70 @@
+//! Small tree-sitter helpers shared by the analyses.
+
+use marco_graph::Location;
+use tree_sitter::Node;
+
+use crate::source::SourceFile;
+
+pub(crate) fn text<'a>(node: Node, src: &'a str) -> &'a str {
+    node.utf8_text(src.as_bytes()).unwrap_or("")
+}
+
+pub(crate) fn loc(file: &SourceFile, node: Node) -> Location {
+    let p = node.start_position();
+    Location { file: file.rel.clone(), line: p.row + 1, column: p.column + 1 }
+}
+
+pub(crate) fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).collect()
+}
+
+pub(crate) fn named_children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+pub(crate) fn walk<'t>(node: Node<'t>, f: &mut dyn FnMut(Node<'t>)) {
+    f(node);
+    for child in named_children(node) {
+        walk(child, f);
+    }
+}
+
+/// The unquoted value of a string literal node.
+pub(crate) fn string_value(node: Node, src: &str) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let raw = text(node, src);
+    Some(raw.trim_matches(|c| c == '"' || c == '\'').to_string())
+}
+
+/// Strip wrappers that don't change the value: parentheses, `as const`, `satisfies`, `!`.
+pub(crate) fn unwrap_expr(mut node: Node) -> Node {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" | "non_null_expression" => match node.named_child(0) {
+                Some(inner) => node = inner,
+                None => return node,
+            },
+            _ => return node,
+        }
+    }
+}
+
+pub(crate) fn property_name(key: Node, src: &str) -> String {
+    string_value(key, src).unwrap_or_else(|| text(key, src).to_string())
+}
+
+pub(crate) fn one_line(s: &str, max: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > max { format!("{}…", collapsed.chars().take(max).collect::<String>()) } else { collapsed }
+}
+
+pub(crate) fn is_function(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "function_declaration" | "function_expression" | "function" | "arrow_function" | "method_definition" | "generator_function_declaration"
+    )
+}

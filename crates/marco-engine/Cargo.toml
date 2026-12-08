@@ -1,0 +1,17 @@
+[package]
+name = "marco-engine"
+description = "Indexes a codebase into marco's code graph, fully offline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ast-grep-config.workspace = true
+ast-grep-core.workspace = true
+ast-grep-language.workspace = true
+ignore.workspace = true
+marco-graph = { path = "../marco-graph" }
+serde.workspace = true
+serde_json.workspace = true
+tree-sitter.workspace = true

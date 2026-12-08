@@ -1,0 +1,89 @@
+//! Internal analysis model; converted to the public graph in `build.rs`.
+
+use marco_graph::{Confidence, DataShape, FromSource, Location, WriteKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Realm {
+    /// Declared as a Convex validator (database documents).
+    Convex,
+    /// Declared as a TypeScript type.
+    Typescript,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Holder {
+    /// The type or table that has the field.
+    pub owner: String,
+    pub field: String,
+    pub location: Location,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Domain {
+    pub id: String,
+    pub name: String,
+    pub realm: Realm,
+    pub values: Vec<String>,
+    pub location: Location,
+    pub holders: Vec<Holder>,
+    pub initial: Vec<String>,
+    pub transitions: Vec<Transition>,
+    pub shapes: Vec<DataShape>,
+    /// Set for machines declared in code (XState).
+    pub explicit: bool,
+}
+
+/// `*` in `from` means the prior state could not be narrowed; `*` in `to`
+/// means the written value is dynamic (any state of the domain).
+#[derive(Debug, Clone)]
+pub(crate) struct Transition {
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+    pub initial: bool,
+    pub trigger: String,
+    pub kind: WriteKind,
+    pub from_source: FromSource,
+    pub guards: Vec<Guard>,
+    pub excludes_self_loop: bool,
+    pub event: Option<String>,
+    pub write: Location,
+    pub code: String,
+    pub confidence: Confidence,
+    /// Recognizer rule that classified the write, if any.
+    pub rule: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Guard {
+    pub text: String,
+    /// The condition narrows the state field itself.
+    pub about_state: bool,
+    pub location: Location,
+}
+
+impl Domain {
+    /// Declared states that no write ever produces (dynamic writes count as all).
+    pub fn never_written(&self) -> Vec<String> {
+        if self.explicit || self.transitions.iter().any(|t| t.to.iter().any(|v| v == "*")) {
+            return Vec::new();
+        }
+        self.values.iter().filter(|v| !self.transitions.iter().any(|t| t.to.contains(v))).cloned().collect()
+    }
+
+    pub fn update_count(&self) -> usize {
+        self.transitions.iter().filter(|t| t.kind == WriteKind::Update).count()
+    }
+
+    /// A lifecycle is a field that is changed after it is first set. Fields only
+    /// ever set at creation (kinds, roles, discriminators) are value kinds.
+    pub fn is_lifecycle(&self) -> bool {
+        self.explicit || self.update_count() > 0
+    }
+
+    pub fn name_hint(&self) -> bool {
+        self.holders.iter().any(|h| {
+            let f = h.field.to_ascii_lowercase();
+            ["status", "state", "phase", "stage", "step", "lifecycle"].iter().any(|k| f.contains(k))
+        })
+    }
+}

@@ -1,0 +1,27 @@
+id: zustand
+description: Zustand stores and their initial state. set() and setState() calls are in the setters recognizer.
+detect:
+  npm: [zustand]
+rules:
+  - id: create
+    rule:
+      any:
+        - pattern: create(($$$PARAMS) => $DOC)
+        - pattern: create<$T>()(($$$PARAMS) => $DOC)
+        - pattern: create()(($$$PARAMS) => $DOC)
+        - pattern: createStore(($$$PARAMS) => $DOC)
+        - pattern: createStore<$T>()(($$$PARAMS) => $DOC)
+    emit:
+      write: { kind: create, document: DOC, store: memory }
+examples:
+  - code: |
+      export const useSync = create<SyncState>()((set) => ({
+        status: "idle",
+        start: () => set({ status: "syncing" }),
+        finish: () => set((s) => ({ ...s, status: "idle" })),
+      }));
+      useSync.setState({ status: "idle" });
+    match: [create]
+  - code: |
+      const s = createSelector(a, b);
+    match: []

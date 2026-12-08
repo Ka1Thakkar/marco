@@ -1,0 +1,56 @@
+id: convex
+description: Convex database writes and the functions that perform them.
+detect:
+  npm: [convex]
+rules:
+  - id: insert
+    rule:
+      any:
+        - pattern: $DB.insert($TABLE, $DOC)
+    constraints:
+      DB: { regex: '(^|\.)db$' }
+    emit:
+      write: { kind: create, document: DOC, table: TABLE, store: database }
+  - id: patch
+    rule:
+      any:
+        - pattern: $DB.patch($ID, $DOC)
+        - pattern: $DB.replace($ID, $DOC)
+    constraints:
+      DB: { regex: '(^|\.)db$' }
+    emit:
+      write: { kind: update, document: DOC, target: ID, store: database }
+  # Newer Convex API: the table comes first.
+  - id: patch-with-table
+    rule:
+      any:
+        - pattern: $DB.patch($TABLE, $ID, $DOC)
+        - pattern: $DB.replace($TABLE, $ID, $DOC)
+    constraints:
+      DB: { regex: '(^|\.)db$' }
+      TABLE: { kind: string }
+    emit:
+      write: { kind: update, document: DOC, table: TABLE, target: ID, store: database }
+  - id: function
+    rule:
+      pattern: const $NAME = $KIND($CONFIG)
+    constraints:
+      KIND: { regex: '^(internal)?([Mm]utation|[Qq]uery|[Aa]ction)$|^httpAction$' }
+    emit:
+      entry: { name: '$KIND:$NAME' }
+examples:
+  - code: |
+      export const add = mutation({
+        args: { title: v.string() },
+        handler: async (ctx, args) => ctx.db.insert("books", { title: args.title, status: "unread" }),
+      });
+    match: [function, insert]
+  - code: |
+      await ctx.db.patch(book._id, { status: "read" });
+      await ctx.db.patch("books", book._id, { status: "read" });
+      await ctx.db.replace(id, doc);
+    match: [patch, patch-with-table]
+  - code: |
+      map.patch(a, b);
+      const x = compute(y);
+    match: []

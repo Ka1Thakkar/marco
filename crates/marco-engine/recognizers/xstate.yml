@@ -1,0 +1,18 @@
+id: xstate
+description: XState machines declared in code.
+detect:
+  npm: [xstate]
+rules:
+  - id: machine
+    rule:
+      any:
+        - pattern: createMachine($CONFIG)
+        - pattern: createMachine($CONFIG, $OPTIONS)
+        - pattern: $SETUP.createMachine($CONFIG)
+    emit:
+      machine: { config: CONFIG }
+examples:
+  - code: |
+      const toggle = createMachine({ id: "toggle", initial: "off", states: { off: { on: { TOGGLE: "on" } }, on: {} } });
+      const m = setup({ actions: {} }).createMachine({ initial: "a", states: { a: {} } });
+    match: [machine]

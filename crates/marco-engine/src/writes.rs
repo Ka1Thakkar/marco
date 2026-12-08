@@ -1,0 +1,778 @@
+//! Collecting writes of state values and the guards around them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use marco_graph::{Confidence, FromSource, WriteKind};
+use tree_sitter::Node;
+
+use crate::domains::{convex_union_values, enclosing_table};
+use crate::model::{Domain, Guard, Realm, Transition};
+use crate::recognize::{Facts, Store, WriteContext};
+use crate::source::SourceFile;
+use crate::syntax::{children, is_function, loc, named_children, one_line, property_name, string_value, text, unwrap_expr, walk};
+
+/// The set of literal values an expression can evaluate to, or None if dynamic.
+pub(crate) fn eval_values(node: Node, file: &SourceFile, depth: usize) -> Option<BTreeSet<String>> {
+    let src = file.text.as_str();
+    let node = unwrap_expr(node);
+    match node.kind() {
+        "string" => Some(BTreeSet::from([string_value(node, src)?])),
+        "ternary_expression" => {
+            let mut a = eval_values(node.child_by_field_name("consequence")?, file, depth)?;
+            a.extend(eval_values(node.child_by_field_name("alternative")?, file, depth)?);
+            Some(a)
+        }
+        // `state()` where `const state = () => cond ? "idle" : "off"` lives in the same file.
+        "call_expression" if depth < 3 => {
+            let callee = node.child_by_field_name("function")?;
+            if callee.kind() != "identifier" {
+                return None;
+            }
+            let body = find_local_function_body(file, text(callee, src))?;
+            eval_function_body(body, file, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn find_local_function_body<'t>(file: &'t SourceFile, name: &str) -> Option<Node<'t>> {
+    let src = file.text.as_str();
+    let mut found = None;
+    walk(file.tree_root(), &mut |node| {
+        if found.is_some() {
+            return;
+        }
+        match node.kind() {
+            "variable_declarator" => {
+                if node.child_by_field_name("name").map(|n| text(n, src)) == Some(name)
+                    && let Some(v) = node.child_by_field_name("value")
+                    && matches!(v.kind(), "arrow_function" | "function_expression" | "function")
+                {
+                    found = v.child_by_field_name("body");
+                }
+            }
+            "function_declaration" if node.child_by_field_name("name").map(|n| text(n, src)) == Some(name) => {
+                found = node.child_by_field_name("body");
+            }
+            _ => {}
+        }
+    });
+    found
+}
+
+pub(crate) fn eval_function_body(body: Node, file: &SourceFile, depth: usize) -> Option<BTreeSet<String>> {
+    if body.kind() != "statement_block" {
+        return eval_values(body, file, depth);
+    }
+    let mut out = BTreeSet::new();
+    let mut ok = true;
+    let mut any = false;
+    walk(body, &mut |n| {
+        if n.kind() == "return_statement" {
+            any = true;
+            match n.named_child(0).and_then(|e| eval_values(e, file, depth)) {
+                Some(v) => out.extend(v),
+                None => ok = false,
+            }
+        }
+    });
+    (ok && any).then_some(out)
+}
+
+/// True when the object literal is a variable's initial value (`let s: T = { ... }`).
+pub(crate) fn is_initializer(node: Node) -> bool {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "object" | "pair" | "parenthesized_expression" | "as_expression" | "satisfies_expression" => cur = n.parent(),
+            "variable_declarator" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A readable name for the code that performs a write: the chain of named
+/// enclosing functions, with entry points named by recognizers
+/// (`mutation:setStatus`, `fetchBooks.pending`) in place of anonymous code.
+pub(crate) fn trigger_name(node: Node, src: &str, entries: &BTreeMap<(usize, usize), String>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if let Some(entry) = entries.get(&(n.start_byte(), n.end_byte())) {
+            // `const setStatus = mutation(...)`: the entry `mutation:setStatus` replaces the plain name.
+            let short = entry.rsplit(':').next().unwrap_or(entry);
+            if parts.last().map(|p| p == short).unwrap_or(false) {
+                parts.pop();
+            }
+            if parts.last() != Some(entry) {
+                parts.push(entry.clone());
+            }
+            cur = n.parent();
+            continue;
+        }
+        let name = match n.kind() {
+            "function_declaration" | "method_definition" | "generator_function_declaration" => {
+                n.child_by_field_name("name").map(|x| text(x, src).to_string())
+            }
+            "variable_declarator" => {
+                let value = n.child_by_field_name("value");
+                let is_fn = value.map(|v| is_function(v) || v.kind() == "call_expression").unwrap_or(false);
+                if is_fn { n.child_by_field_name("name").filter(|x| x.kind() == "identifier").map(|x| text(x, src).to_string()) } else { None }
+            }
+            "pair" => {
+                let is_fn = n.child_by_field_name("value").map(is_function).unwrap_or(false);
+                if is_fn { n.child_by_field_name("key").map(|k| property_name(k, src)) } else { None }
+            }
+            _ => None,
+        };
+        if let Some(name) = name
+            && parts.last() != Some(&name)
+        {
+            parts.push(name);
+        }
+        cur = n.parent();
+    }
+    if parts.is_empty() {
+        return "(module scope)".into();
+    }
+    parts.reverse();
+    parts.join(" > ")
+}
+
+/// Facts a condition gives about the state field when it holds.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct Constraint {
+    /// Allowed prior values; None means unconstrained.
+    allowed: Option<BTreeSet<String>>,
+    /// The condition compares the field with a dynamic value (e.g. `book.status === args.status`):
+    /// Some(true) when they are equal under the assumption, Some(false) when they differ.
+    dynamic_eq: Option<bool>,
+}
+
+/// What `cond` (assumed true when `positive`) says about `<x>.<field>`.
+pub(crate) fn constraint_from(cond: Node, field: &str, positive: bool, domain: &[String], src: &str) -> Constraint {
+    let cond = unwrap_expr(cond);
+    let all: BTreeSet<String> = domain.iter().cloned().collect();
+    match cond.kind() {
+        "unary_expression" if text(cond.child_by_field_name("operator").unwrap_or(cond), src) == "!" => match cond.child_by_field_name("argument") {
+            Some(arg) => constraint_from(arg, field, !positive, domain, src),
+            None => Constraint::default(),
+        },
+        "binary_expression" => {
+            let op = cond.child_by_field_name("operator").map(|o| text(o, src)).unwrap_or("");
+            let (Some(l), Some(r)) = (cond.child_by_field_name("left"), cond.child_by_field_name("right")) else {
+                return Constraint::default();
+            };
+            match op {
+                "&&" | "||" => {
+                    let a = constraint_from(l, field, positive, domain, src);
+                    let b = constraint_from(r, field, positive, domain, src);
+                    // (A && B) true, or !(A || B) true: both hold, so intersect.
+                    let both = (op == "&&") == positive;
+                    let allowed = match (a.allowed, b.allowed) {
+                        (Some(x), Some(y)) => Some(if both { &x & &y } else { &x | &y }),
+                        (Some(x), None) | (None, Some(x)) => {
+                            if both {
+                                Some(x)
+                            } else {
+                                None
+                            }
+                        }
+                        (None, None) => None,
+                    };
+                    Constraint { allowed, dynamic_eq: if both { a.dynamic_eq.or(b.dynamic_eq) } else { None } }
+                }
+                "===" | "==" | "!==" | "!=" => {
+                    let eq = matches!(op, "===" | "==") == positive;
+                    let is_field = |n: Node| {
+                        let n = unwrap_expr(n);
+                        n.kind() == "member_expression" && n.child_by_field_name("property").map(|p| text(p, src)) == Some(field)
+                    };
+                    let other = if is_field(l) {
+                        r
+                    } else if is_field(r) {
+                        l
+                    } else {
+                        return Constraint::default();
+                    };
+                    match string_value(unwrap_expr(other), src) {
+                        Some(v) if all.contains(&v) => {
+                            let allowed = if eq { BTreeSet::from([v]) } else { all.iter().filter(|x| **x != v).cloned().collect() };
+                            Constraint { allowed: Some(allowed), dynamic_eq: None }
+                        }
+                        Some(_) => Constraint::default(),
+                        None => Constraint { allowed: None, dynamic_eq: Some(eq) },
+                    }
+                }
+                _ => Constraint::default(),
+            }
+        }
+        _ => Constraint::default(),
+    }
+}
+
+/// True if a statement always leaves the function (return/throw, or a block ending in one).
+pub(crate) fn exits(stmt: Node) -> bool {
+    match stmt.kind() {
+        "return_statement" | "throw_statement" => true,
+        "statement_block" => named_children(stmt).last().map(|n| exits(*n)).unwrap_or(false),
+        "expression_statement" => false,
+        _ => false,
+    }
+}
+
+/// Conditions that must hold for `node` to run, from enclosing `if`/ternary
+/// branches and earlier `if (...) return/throw` statements, up to the function.
+pub(crate) fn dominating_conditions<'t>(node: Node<'t>) -> Vec<(Node<'t>, bool)> {
+    let mut out = Vec::new();
+    let mut child = node;
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if is_function(n) {
+            break;
+        }
+        match n.kind() {
+            "if_statement" => {
+                if let Some(cond) = n.child_by_field_name("condition") {
+                    if n.child_by_field_name("consequence").map(|c| c.id()) == Some(child.id()) {
+                        out.push((cond, true));
+                    } else if n.child_by_field_name("alternative").map(|c| c.id()) == Some(child.id()) {
+                        out.push((cond, false));
+                    }
+                }
+            }
+            "ternary_expression" => {
+                if let Some(cond) = n.child_by_field_name("condition") {
+                    if n.child_by_field_name("consequence").map(|c| c.id()) == Some(child.id()) {
+                        out.push((cond, true));
+                    } else if n.child_by_field_name("alternative").map(|c| c.id()) == Some(child.id()) {
+                        out.push((cond, false));
+                    }
+                }
+            }
+            "statement_block" | "program" | "switch_body" => {
+                for sib in children(n) {
+                    if sib.id() == child.id() {
+                        break;
+                    }
+                    if sib.kind() == "if_statement"
+                        && sib.child_by_field_name("alternative").is_none()
+                        && sib.child_by_field_name("consequence").map(exits).unwrap_or(false)
+                        && let Some(cond) = sib.child_by_field_name("condition")
+                    {
+                        out.push((cond, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+        child = n;
+        cur = n.parent();
+    }
+    out
+}
+
+/// The table a database write targets: the `table` capture (`insert("books", ...)`),
+/// or for `patch(x._id, ...)` the table `x` was loaded from in the same function.
+fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[SourceFile]) -> Option<String> {
+    let src = file.text.as_str();
+    let root = file.tree_root();
+    if let Some((a, b)) = ctx.table {
+        return string_value(root.descendant_for_byte_range(a, b)?, src);
+    }
+    let (a, b) = ctx.target?;
+    let first = unwrap_expr(root.descendant_for_byte_range(a, b)?);
+    let var = if first.kind() == "member_expression" {
+        first.child_by_field_name("object").filter(|o| o.kind() == "identifier").map(|o| text(o, src))?
+    } else if first.kind() == "identifier" {
+        text(first, src)
+    } else {
+        return None;
+    };
+    // Find `const <var> = await ctx.db.query("table")...` in an enclosing function.
+    let mut scope = first.parent();
+    while let Some(n) = scope {
+        if is_function(n) {
+            let mut table = None;
+            walk(n, &mut |d| {
+                if table.is_none()
+                    && d.kind() == "variable_declarator"
+                    && d.child_by_field_name("name").map(|x| text(x, src)) == Some(var)
+                    && let Some(v) = d.child_by_field_name("value")
+                {
+                    // `const book = await ctx.db.get(args.id)` with `id: v.id("books")`.
+                    let mut get_arg = None;
+                    walk(v, &mut |c| {
+                        if get_arg.is_none()
+                            && c.kind() == "call_expression"
+                            && c.child_by_field_name("function").map(|f| text(f, src).ends_with("db.get")).unwrap_or(false)
+                        {
+                            get_arg = c.child_by_field_name("arguments").and_then(|a| a.named_child(0));
+                        }
+                    });
+                    if let Some(arg) = get_arg
+                        && let Some((validator, vsrc)) = convex_arg_validator(arg, src, files)
+                    {
+                        table = convex_id_table(validator, vsrc);
+                        if table.is_some() {
+                            return;
+                        }
+                    }
+                    let t = text(v, src);
+                    if let Some(i) = t.find(".query(") {
+                        let rest = &t[i + 7..];
+                        let rest = rest.trim_start();
+                        if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                            table = rest[1..].split(q).next().map(|x| x.to_string());
+                        }
+                    }
+                }
+            });
+            if table.is_some() {
+                return table;
+            }
+        }
+        scope = n.parent();
+    }
+    None
+}
+
+/// For a dynamic value `args.<f>`, the validator of `<f>` in the enclosing
+/// Convex function's `args: { ... }`: a named domain or inline literal values.
+pub(crate) enum ArgType {
+    Named(String),
+    Values(BTreeSet<String>),
+}
+
+/// The `args: { ... }` object of the Convex function enclosing `node`. Follows an
+/// identifier (`args: setBookReadingStatusArgs`) to its declaration in any file.
+pub(crate) fn convex_args_object<'t>(node: Node<'t>, src: &str, files: &'t [SourceFile]) -> Option<(Node<'t>, &'t str)> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == "call_expression" {
+            let callee = n.child_by_field_name("function").map(|f| text(f, src)).unwrap_or("");
+            if CONVEX_FUNCTIONS.contains(&callee) {
+                let config = unwrap_expr(n.child_by_field_name("arguments")?.named_child(0)?);
+                for pair in named_children(config) {
+                    if pair.kind() != "pair" || pair.child_by_field_name("key").map(|k| property_name(k, src)).as_deref() != Some("args") {
+                        continue;
+                    }
+                    let value = unwrap_expr(pair.child_by_field_name("value")?);
+                    if value.kind() == "object" {
+                        // `src` belongs to the file of `node`; find that file to return a 't str.
+                        let file = files.iter().find(|f| std::ptr::eq(f.text.as_str(), src))?;
+                        return Some((value, file.text.as_str()));
+                    }
+                    if value.kind() == "identifier" {
+                        let name = text(value, src);
+                        for f in files {
+                            let mut found = None;
+                            walk(f.tree_root(), &mut |d| {
+                                if found.is_none()
+                                    && d.kind() == "variable_declarator"
+                                    && d.child_by_field_name("name").map(|x| text(x, &f.text)) == Some(name)
+                                {
+                                    found = d.child_by_field_name("value").map(unwrap_expr).filter(|v| v.kind() == "object");
+                                }
+                            });
+                            if let Some(obj) = found {
+                                return Some((obj, f.text.as_str()));
+                            }
+                        }
+                    }
+                    return None;
+                }
+                return None;
+            }
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+const CONVEX_FUNCTIONS: [&str; 6] = ["mutation", "internalMutation", "action", "internalAction", "query", "internalQuery"];
+
+/// The validator node for `args.<field>`, if `value` is that member expression.
+pub(crate) fn convex_arg_validator<'t>(value: Node<'t>, src: &str, files: &'t [SourceFile]) -> Option<(Node<'t>, &'t str)> {
+    let value = unwrap_expr(value);
+    if value.kind() != "member_expression" || value.child_by_field_name("object").map(|o| text(o, src)) != Some("args") {
+        return None;
+    }
+    let field = text(value.child_by_field_name("property")?, src);
+    let (obj, osrc) = convex_args_object(value, src, files)?;
+    for fp in named_children(obj) {
+        if fp.kind() == "pair" && fp.child_by_field_name("key").map(|k| property_name(k, osrc)).as_deref() == Some(field) {
+            return Some((unwrap_expr(fp.child_by_field_name("value")?), osrc));
+        }
+    }
+    None
+}
+
+pub(crate) fn convex_arg_type(value: Node, src: &str, files: &[SourceFile]) -> Option<ArgType> {
+    let (v, vsrc) = convex_arg_validator(value, src, files)?;
+    if v.kind() == "identifier" {
+        return Some(ArgType::Named(text(v, vsrc).to_string()));
+    }
+    convex_union_values(v, vsrc).map(|vals| ArgType::Values(vals.into_iter().collect()))
+}
+
+/// `v.id("books")` -> "books".
+pub(crate) fn convex_id_table(v: Node, src: &str) -> Option<String> {
+    let v = unwrap_expr(v);
+    if v.kind() == "call_expression" && v.child_by_field_name("function").map(|f| text(f, src)) == Some("v.id") {
+        return string_value(v.child_by_field_name("arguments")?.named_child(0)?, src);
+    }
+    None
+}
+
+/// The recognizer write context whose document is the object holding `write_node`.
+fn context_for<'a>(write_node: Node, file_idx: usize, facts: &'a Facts) -> Option<&'a WriteContext> {
+    if write_node.kind() != "pair" {
+        return None;
+    }
+    // The object, or the same object wrapped in parentheses or `as`.
+    // An object inside an array or another object is a different value, not the document.
+    let mut cur = write_node.parent();
+    while let Some(n) = cur.filter(|n| matches!(n.kind(), "object" | "parenthesized_expression" | "as_expression" | "satisfies_expression")) {
+        if let Some(ctx) = facts.write_context(file_idx, (n.start_byte(), n.end_byte())) {
+            return Some(ctx);
+        }
+        if n.kind() == "object" && n.id() != write_node.parent().map(|p| p.id()).unwrap_or(0) {
+            return None;
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+/// Classify a write: by the recognizer context when there is one, else by syntax.
+/// `owners` are the types or tables that hold the field.
+fn write_kind(write_node: Node, ctx: Option<&WriteContext>, src: &str, owners: &[String]) -> WriteKind {
+    if let Some(ctx) = ctx {
+        return ctx.kind;
+    }
+    if write_node.kind() == "assignment_expression" {
+        return WriteKind::Update;
+    }
+    let Some(obj) = write_node.parent() else { return WriteKind::Produce };
+    // `{ ...status, state: "syncing" }` copies the old value and changes one field.
+    // Only when the spread looks like the same kind of value (`...status` for
+    // `SyncStatus`), not a bag of defaults such as `...EMPTY_COUNTS`, and only
+    // when the spread comes first so the field overrides the old value.
+    let siblings = named_children(obj);
+    let pos = siblings.iter().position(|c| c.id() == write_node.id()).unwrap_or(0);
+    let same_kind_spread = siblings[..pos].iter().any(|c| {
+        if c.kind() != "spread_element" {
+            return false;
+        }
+        let Some(inner) = c.named_child(0) else { return false };
+        let name = text(inner, src).rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        !name.is_empty()
+            && owners.iter().any(|o| {
+                let o = o.to_ascii_lowercase();
+                o.contains(&name) || (name.len() > 3 && name.contains(&o))
+            })
+    });
+    if same_kind_spread {
+        return WriteKind::Update;
+    }
+    if is_initializer(write_node) {
+        return WriteKind::Create;
+    }
+    WriteKind::Produce
+}
+
+/// One write of a field, before it is attributed to domains.
+struct RawWrite<'t> {
+    node: Node<'t>,
+    field: String,
+    value: Node<'t>,
+}
+
+/// A write attributed to a domain, with what it writes.
+struct Attributed<'t> {
+    raw: usize,
+    domain: usize,
+    to: Vec<String>,
+    kind: WriteKind,
+    ambiguous: bool,
+    node: Node<'t>,
+}
+
+fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
+    let src = file.text.as_str();
+    let mut out = Vec::new();
+    walk(file.tree_root(), &mut |node| {
+        let (field, value) = match node.kind() {
+            "pair" => {
+                let (Some(k), Some(v)) = (node.child_by_field_name("key"), node.child_by_field_name("value")) else { return };
+                if node.parent().map(|p| p.kind()) != Some("object") {
+                    return;
+                }
+                (property_name(k, src), v)
+            }
+            "assignment_expression" => {
+                let (Some(l), Some(r)) = (node.child_by_field_name("left"), node.child_by_field_name("right")) else { return };
+                if l.kind() != "member_expression" {
+                    return;
+                }
+                let Some(p) = l.child_by_field_name("property") else { return };
+                (text(p, src).to_string(), r)
+            }
+            _ => return,
+        };
+        if enclosing_table(node, src).is_some() {
+            return; // schema definitions, not writes
+        }
+        out.push(RawWrite { node, field, value });
+    });
+    out
+}
+
+/// Where a write sits unconditionally: the statement block and the index of the
+/// statement that contains it, if nothing conditional lies in between.
+fn unconditional_anchor(node: Node) -> Option<(usize, usize)> {
+    let mut child = node;
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "statement_block" | "program" => {
+                let index = children(n).iter().position(|c| c.id() == child.id())?;
+                return Some((n.id(), index));
+            }
+            "if_statement" | "ternary_expression" | "switch_statement" | "for_statement" | "for_in_statement" | "while_statement"
+            | "do_statement" | "try_statement" | "catch_clause" | "binary_expression" => return None,
+            k if is_function_kind(k) => return None,
+            _ => {}
+        }
+        child = n;
+        cur = n.parent();
+    }
+    None
+}
+
+/// `useEffect`, `React.useCallback`, ...: the callee's last name is `use` + a capital.
+fn is_hook(callee: Node, src: &str) -> bool {
+    let name = text(callee, src).rsplit('.').next().unwrap_or("");
+    name.strip_prefix("use").and_then(|r| r.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+}
+
+fn is_function_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration" | "function_expression" | "function" | "arrow_function" | "method_definition" | "generator_function_declaration"
+    )
+}
+
+/// The (block, index) positions on the way from `node` up to its function, also
+/// crossing into the code around inline callbacks (`.then(() => ...)`, IIFEs),
+/// which run after the statements before them.
+fn enclosing_positions(node: Node, src: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut child = node;
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if matches!(n.kind(), "statement_block" | "program")
+            && let Some(index) = children(n).iter().position(|c| c.id() == child.id())
+        {
+            out.push((n.id(), index));
+        }
+        if is_function_kind(n.kind()) {
+            // Keep going only through callbacks used inline: an argument or an IIFE.
+            let mut p = n.parent();
+            while let Some(x) = p.filter(|x| x.kind() == "parenthesized_expression") {
+                p = x.parent();
+            }
+            match p.map(|x| x.kind()) {
+                Some("arguments") => {
+                    // Hook callbacks (`useEffect(() => ...)`) run later, at a time of
+                    // their own, not after the statements around the hook call.
+                    let callee = p.and_then(|a| a.parent()).and_then(|c| c.child_by_field_name("function"));
+                    if callee.map(|c| is_hook(c, src)).unwrap_or(false) {
+                        break;
+                    }
+                }
+                Some("call_expression") => {}
+                _ => break,
+            }
+        }
+        child = n;
+        cur = n.parent();
+    }
+    out
+}
+
+pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut [Domain]) {
+    for (file_idx, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        let entries = facts.entries_for(file_idx);
+        let raws = raw_writes(file);
+        let mut attributed: Vec<Attributed> = Vec::new();
+
+        for (ri, raw) in raws.iter().enumerate() {
+            let values = eval_values(raw.value, file, 0);
+            let ctx = context_for(raw.node, file_idx, facts);
+            let database = ctx.map(|c| c.store == Store::Database).unwrap_or(false);
+            let table = ctx.filter(|c| c.store == Store::Database).and_then(|c| context_table(c, file, files));
+            let arg_type = if values.is_none() { convex_arg_type(raw.value, src, files) } else { None };
+            // Which domains this write could belong to, and the values it writes.
+            let mut candidates: Vec<(usize, Vec<String>)> = Vec::new();
+            for (di, d) in domains.iter().enumerate() {
+                if d.explicit || !d.holders.iter().any(|h| h.field == raw.field) {
+                    continue;
+                }
+                // Database writes belong to database domains, not to look-alike TS types.
+                if database && d.realm == Realm::Typescript {
+                    continue;
+                }
+                // A write to a known table only touches that table's holders.
+                if d.realm == Realm::Convex
+                    && let Some(t) = &table
+                    && !d.holders.iter().any(|h| &h.owner == t && h.field == raw.field)
+                {
+                    continue;
+                }
+                let domain_set: BTreeSet<String> = d.values.iter().cloned().collect();
+                let to: Vec<String> = match &values {
+                    Some(v) if v.is_subset(&domain_set) => v.iter().cloned().collect(),
+                    Some(_) => continue,
+                    // Dynamic values only count in a database write, and only when the
+                    // table or the argument's validator ties them to this domain.
+                    None if d.realm == Realm::Convex && database => {
+                        let by_arg = match &arg_type {
+                            Some(ArgType::Named(n)) => *n == d.name,
+                            Some(ArgType::Values(v)) => *v == domain_set,
+                            None => false,
+                        };
+                        if !(by_arg || table.is_some()) {
+                            continue;
+                        }
+                        vec!["*".into()]
+                    }
+                    None => continue,
+                };
+                if d.realm == Realm::Convex && !database && raw.node.kind() == "pair" {
+                    // A literal in an object that is not written to the database is a
+                    // value shape, not a state change.
+                    continue;
+                }
+                candidates.push((di, to));
+            }
+            // Without types we can't tell `Opening.state` from `UpdateStatus.state` when
+            // both allow "failed". Prefer a domain declared in the same file. (SCIP
+            // types replace this guess when an index is available.)
+            if candidates.len() > 1 {
+                let local: Vec<(usize, Vec<String>)> =
+                    candidates.iter().filter(|(di, _)| domains[*di].holders.iter().any(|h| h.location.file == file.rel)).cloned().collect();
+                if !local.is_empty() {
+                    candidates = local;
+                }
+            }
+            let ambiguous = candidates.len() > 1;
+            for (di, to) in candidates {
+                let owners: Vec<String> = domains[di].holders.iter().map(|h| h.owner.clone()).collect();
+                let kind = write_kind(raw.node, ctx, src, &owners);
+                attributed.push(Attributed { raw: ri, domain: di, to, kind, ambiguous, node: raw.node });
+            }
+        }
+
+        // Anchors for the sequence rule: unconditional literal writes, by position.
+        let mut anchors: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
+        for a in &attributed {
+            // Only updates: an initial value (`useState(x)`) is not the prior state of
+            // code that runs later, such as an effect.
+            if a.kind != WriteKind::Update || a.to.iter().any(|v| v == "*") {
+                continue;
+            }
+            if let Some((block, index)) = unconditional_anchor(a.node) {
+                anchors.entry((a.domain, block, index)).or_default().extend(a.to.iter().cloned());
+            }
+        }
+
+        for a in &attributed {
+            let raw = &raws[a.raw];
+            let d = &mut domains[a.domain];
+            let initial = a.kind == WriteKind::Create;
+
+            let mut allowed: Option<BTreeSet<String>> = None;
+            let mut excludes_self_loop = false;
+            let mut guards = Vec::new();
+            for (cond, positive) in dominating_conditions(raw.node) {
+                let c = constraint_from(cond, &raw.field, positive, &d.values, src);
+                let shown = one_line(text(cond, src).trim_start_matches('(').trim_end_matches(')'), 90);
+                let about_state = c.allowed.is_some() || c.dynamic_eq.is_some();
+                guards.push(Guard { text: if positive { shown } else { format!("not ({shown})") }, about_state, location: loc(file, cond) });
+                if let Some(a) = c.allowed {
+                    allowed = Some(match allowed {
+                        Some(prev) => &prev & &a,
+                        None => a,
+                    });
+                }
+                // `if (x.status === args.status) return` before a dynamic write: no self loop.
+                if c.dynamic_eq == Some(false) {
+                    excludes_self_loop = true;
+                }
+            }
+            let mut from_source = if initial {
+                FromSource::None
+            } else if allowed.is_some() {
+                FromSource::Guard
+            } else {
+                FromSource::Unknown
+            };
+
+            // Sequence rule: an earlier unconditional write of this state in the same
+            // flow is the prior state (`set(syncing)` ... later `set(idle)`).
+            if !initial && allowed.is_none() && a.kind == WriteKind::Update {
+                for (block, index) in enclosing_positions(raw.node, src) {
+                    let earlier = anchors.range((a.domain, block, 0)..(a.domain, block, index)).next_back();
+                    if let Some((_, values)) = earlier {
+                        allowed = Some(values.iter().cloned().collect());
+                        from_source = FromSource::Sequence;
+                        break;
+                    }
+                }
+            }
+
+            let from: Vec<String> = if initial {
+                vec![]
+            } else {
+                match allowed {
+                    Some(a) => a.into_iter().collect(),
+                    None => vec!["*".into()],
+                }
+            };
+            let confidence = if a.to == ["*"] || a.ambiguous {
+                Confidence::Low
+            } else if from == ["*"] || from_source == FromSource::Sequence {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            if initial {
+                for t in &a.to {
+                    if !d.initial.contains(t) {
+                        d.initial.push(t.clone());
+                    }
+                }
+            }
+            let ctx = context_for(raw.node, file_idx, facts);
+            d.transitions.push(Transition {
+                from,
+                to: a.to.clone(),
+                initial,
+                trigger: trigger_name(raw.node, src, &entries),
+                kind: a.kind,
+                from_source,
+                guards,
+                excludes_self_loop,
+                event: None,
+                write: loc(file, raw.node),
+                code: one_line(text(raw.node, src), 100),
+                confidence,
+                rule: ctx.map(|c| c.rule.clone()),
+            });
+        }
+    }
+}

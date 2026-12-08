@@ -1,0 +1,307 @@
+use marco_graph::{Confidence, FromSource, Graph, MachineKind, StateMachine, WriteKind};
+use serde_json::json;
+
+use crate::index_sources;
+
+fn machine<'a>(g: &'a Graph, name: &str) -> &'a StateMachine {
+    g.state_machines.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no machine {name}"))
+}
+
+fn values(m: &StateMachine) -> Vec<&str> {
+    m.states.iter().map(|s| s.value.as_str()).collect()
+}
+
+fn initial(m: &StateMachine) -> Vec<&str> {
+    m.states.iter().filter(|s| s.initial).map(|s| s.value.as_str()).collect()
+}
+
+fn updates(m: &StateMachine) -> Vec<&marco_graph::Transition> {
+    m.transitions.iter().filter(|t| t.kind == WriteKind::Update).collect()
+}
+
+#[test]
+fn convex_guard_narrows_prior_state() {
+    let schema = r#"
+        export const tables = { conflicts: defineTable({ status: v.union(v.literal("pending"), v.literal("kept"), v.literal("accepted")) }) };
+    "#;
+    let code = r#"
+        export const open = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("conflicts", { status: "pending" }); } });
+        export const resolve = mutation({ args: { id: v.id("conflicts"), keep: v.boolean() }, handler: async (ctx, args) => {
+            const c = await ctx.db.get(args.id);
+            if (!c || c.status !== "pending") throw new Error("gone");
+            await ctx.db.patch(c._id, { status: args.keep ? "kept" : "accepted" });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("conflicts.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "conflicts.status");
+    assert!(m.lifecycle);
+    assert_eq!(initial(m), vec!["pending"]);
+    let update = updates(m)[0];
+    assert_eq!(update.from, vec!["pending"]);
+    assert_eq!(update.to, vec!["accepted", "kept"]);
+    assert_eq!(update.from_source, FromSource::Guard);
+    assert_eq!(update.trigger, "mutation:resolve > handler");
+    assert_eq!(update.provenance.confidence, Confidence::High);
+    assert_eq!(update.provenance.rule.as_deref(), Some("convex/patch"));
+    let sh = &m.shapes[0];
+    assert_eq!(sh.owner, "conflicts");
+    assert_eq!(sh.examples["*"], json!({ "status": "pending" }));
+    assert_eq!(sh.schema["properties"]["status"]["enum"], json!(["pending", "kept", "accepted"]));
+    // "kept" and "accepted" are written; every state is reachable.
+    assert!(m.states.iter().all(|s| !s.never_written));
+    assert!(m.states.iter().find(|s| s.value == "kept").unwrap().terminal_candidate);
+}
+
+#[test]
+fn dynamic_write_typed_by_args_validator_excludes_self_loop() {
+    let code = r#"
+        const readingStatus = v.union(v.literal("unread"), v.literal("reading"), v.literal("finished"));
+        export const tables = { books: defineTable({ status: readingStatus }) };
+        export const setStatus = mutation({ args: { id: v.id("books"), status: readingStatus }, handler: async (ctx, args) => {
+            const book = await ctx.db.get(args.id);
+            if (book.status === args.status) return;
+            await ctx.db.patch(book._id, { status: args.status });
+        } });
+    "#;
+    let g = index_sources(&[("library.ts", code)], &["convex"]).unwrap();
+    let t = &machine(&g, "readingStatus").transitions[0];
+    assert_eq!((t.from.clone(), t.to.clone()), (vec!["*".to_string()], vec!["*".to_string()]));
+    assert!(t.excludes_self_loop);
+}
+
+#[test]
+fn discriminated_union_with_react_state() {
+    let code = r#"
+        type Load = { status: "idle" | "loading" } | { status: "done"; data: string } | { status: "failed"; error: string };
+        export function View() {
+            const [s, setS] = useState<Load>({ status: "idle" });
+            useEffect(() => {
+                setS({ status: "loading" });
+                fetchIt().then((data) => setS({ status: "done", data }), (error) => setS({ status: "failed", error }));
+            }, []);
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("view.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "Load.status");
+    assert_eq!(values(m), vec!["idle", "loading", "done", "failed"]);
+    assert_eq!(initial(m), vec!["idle"]);
+    assert_eq!(updates(m).len(), 3);
+    assert!(m.lifecycle);
+    // The callbacks run after `setS(loading)`, so it is their prior state.
+    for t in updates(m).iter().filter(|t| t.to != ["loading"]) {
+        assert_eq!(t.from, vec!["loading"], "{:?}", t.to);
+        assert_eq!(t.from_source, FromSource::Sequence);
+    }
+    let sh = &m.shapes[0];
+    assert_eq!(sh.examples["idle"], json!({ "status": "idle" }));
+    assert_eq!(sh.examples["done"], json!({ "status": "done", "data": "text" }));
+    assert_eq!(sh.examples["failed"], json!({ "status": "failed", "error": "text" }));
+}
+
+#[test]
+fn nested_unions_list_every_shape_and_recursion_stops() {
+    let code = r#"
+        type Outcome = { kind: "ok"; count: number } | { kind: "error"; message: string };
+        type Node = { name: string; children: Node[] };
+        interface Job { state: "queued" | "running" | "done"; last?: Outcome; tree: Node }
+        export function run(job: Job) { job.state = "running"; }
+    "#;
+    let g = index_sources(&[("job.ts", code)], &[]).unwrap();
+    let sh = &machine(&g, "Job.state").shapes[0];
+    let alt = &sh.alternatives[0];
+    assert_eq!(alt.path, "last");
+    assert_eq!(alt.discriminator.as_deref(), Some("kind"));
+    let labels: Vec<&str> = alt.variants.iter().map(|v| v.label.as_str()).collect();
+    assert_eq!(labels, vec!["ok", "error"]);
+    assert_eq!(sh.examples["*"]["tree"]["children"][0], json!("<Node, recursive>"));
+}
+
+#[test]
+fn creation_only_fields_are_value_kinds() {
+    let code = r#"
+        type Change = { kind: "book" | "note"; id: string };
+        export function make(): Change[] { return [{ kind: "book", id: "1" }, { kind: "note", id: "2" }]; }
+    "#;
+    let g = index_sources(&[("change.ts", code)], &[]).unwrap();
+    assert!(!machine(&g, "Change.kind").lifecycle);
+}
+
+#[test]
+fn earlier_write_gives_the_prior_state() {
+    let code = r#"
+        type SyncState = { status: "idle" | "syncing" | "error" };
+        export const useSync = create<SyncState>()((set) => ({
+            status: "idle",
+            sync: async () => {
+                set({ status: "syncing" });
+                try {
+                    await run();
+                    set({ status: "idle" });
+                } catch (e) {
+                    set({ status: "error" });
+                }
+            },
+        }));
+    "#;
+    let g = index_sources(&[("sync.ts", code)], &["zustand"]).unwrap();
+    let m = machine(&g, "SyncState.status");
+    assert_eq!(initial(m), vec!["idle"]);
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(by_to("syncing").from, vec!["*"]);
+    for v in ["idle", "error"] {
+        let t = by_to(v);
+        assert_eq!(t.from, vec!["syncing"], "{v}");
+        assert_eq!(t.from_source, FromSource::Sequence);
+        assert_eq!(t.provenance.confidence, Confidence::Medium);
+        assert_eq!(t.trigger, "useSync > sync");
+    }
+}
+
+#[test]
+fn conditional_earlier_write_is_not_a_prior_state() {
+    let code = r#"
+        type S = { status: "idle" | "busy" | "done" };
+        export function step(s: S, go: boolean) {
+            if (go) { s.status = "busy"; }
+            s.status = "done";
+        }
+    "#;
+    let g = index_sources(&[("s.ts", code)], &[]).unwrap();
+    let m = machine(&g, "S.status");
+    let done = updates(m).into_iter().find(|t| t.to == ["done"]).unwrap();
+    assert_eq!(done.from, vec!["*"]);
+}
+
+#[test]
+fn redux_cases_name_the_action() {
+    let code = r#"
+        type BooksState = { status: "idle" | "loading" | "failed" };
+        const slice = createSlice({ name: "books", initialState: { status: "idle" } as BooksState, reducers: {}, extraReducers: (builder) => {
+            builder.addCase(fetchBooks.pending, (state) => { state.status = "loading"; })
+                   .addCase(fetchBooks.rejected, (state) => { state.status = "failed"; });
+        } });
+    "#;
+    let g = index_sources(&[("books.ts", code)], &["@reduxjs/toolkit"]).unwrap();
+    let m = machine(&g, "BooksState.status");
+    let triggers: Vec<&str> = updates(m).iter().map(|t| t.trigger.rsplit(" > ").next().unwrap()).collect();
+    assert_eq!(triggers, vec!["fetchBooks.pending", "fetchBooks.rejected"]);
+}
+
+#[test]
+fn xstate_machines_are_read_from_config() {
+    let code = r#"
+        export const fetcher = createMachine({
+            id: "fetcher",
+            initial: "idle",
+            states: {
+                idle: { on: { FETCH: "loading" } },
+                loading: { invoke: { src: "load", onDone: { target: "done" }, onError: "failed" } },
+                failed: { on: { RETRY: { target: "loading" } }, after: { 5000: "idle" } },
+                done: { type: "final" },
+            },
+        });
+    "#;
+    let g = index_sources(&[("fetcher.ts", code)], &["xstate"]).unwrap();
+    let m = machine(&g, "fetcher");
+    assert_eq!(m.kind, MachineKind::Explicit);
+    assert!(m.lifecycle);
+    assert_eq!(values(m), vec!["idle", "loading", "failed", "done"]);
+    assert_eq!(initial(m), vec!["idle"]);
+    let edges: Vec<(String, String, String)> = updates(m).iter().map(|t| (t.from[0].clone(), t.event.clone().unwrap(), t.to[0].clone())).collect();
+    let expect = [
+        ("idle", "FETCH", "loading"),
+        ("loading", "onDone", "done"),
+        ("loading", "onError", "failed"),
+        ("failed", "RETRY", "loading"),
+        ("failed", "after 5000", "idle"),
+    ];
+    assert_eq!(edges, expect.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).to_vec());
+    assert!(m.states.iter().find(|s| s.value == "done").unwrap().terminal_candidate);
+}
+
+#[test]
+fn recognizers_only_run_for_their_packages() {
+    // Without xstate in package.json, `createMachine` is someone else's function.
+    let code = r#"export const m = createMachine({ initial: "a", states: { a: { on: { GO: "b" } }, b: {} } });"#;
+    let g = index_sources(&[("m.ts", code)], &["react"]).unwrap();
+    assert!(!g.workspace.recognizers.contains(&"xstate".to_string()));
+    assert!(g.state_machines.is_empty());
+    // Setters apply in any framework, or none.
+    assert!(g.workspace.recognizers.contains(&"setters".to_string()));
+}
+
+#[test]
+fn objects_inside_a_written_array_are_not_updates() {
+    let code = r#"
+        type Message = { role: "reader" | "companion"; text: string };
+        export function Chat() {
+            const [messages, setMessages] = useState<Message[]>([]);
+            setMessages([...messages, { role: "reader", text: "hi" }]);
+            setMessages((existing) => [...existing, { role: "companion", text: "hello" }]);
+        }
+    "#;
+    let g = index_sources(&[("chat.tsx", code)], &["react"]).unwrap();
+    assert!(!machine(&g, "Message.role").lifecycle);
+}
+
+#[test]
+fn local_setter_with_sequence() {
+    // A hand-written `set` in a plain module, as in a status tracker.
+    let code = r#"
+        type SyncStatus = { state: "off" | "idle" | "syncing" };
+        export function tracker(configured: () => boolean) {
+            let status: SyncStatus = { state: configured() ? "idle" : "off" };
+            const set = (next: SyncStatus) => { status = next; };
+            return {
+                run() {
+                    set({ ...status, state: "syncing" });
+                    (async () => {
+                        try { await work(); set({ state: configured() ? "idle" : "off" }); }
+                        catch (e) { set({ state: "idle" }); }
+                    })();
+                },
+            };
+        }
+    "#;
+    let g = index_sources(&[("tracker.ts", code)], &[]).unwrap();
+    let m = machine(&g, "SyncStatus.state");
+    assert!(m.lifecycle);
+    let after: Vec<&marco_graph::Transition> = updates(m).into_iter().filter(|t| t.to != ["syncing"]).collect();
+    assert_eq!(after.len(), 2);
+    for t in after {
+        assert_eq!(t.from, vec!["syncing"], "{:?}", t.to);
+    }
+}
+
+#[test]
+fn mermaid_export() {
+    let code = r#"
+        type S = { status: "idle" | "busy" };
+        export function start(s: S) { if (s.status === "idle") { s.status = "busy"; } }
+    "#;
+    let g = index_sources(&[("s.ts", code)], &[]).unwrap();
+    let d = crate::export::mermaid(machine(&g, "S.status")).unwrap();
+    assert_eq!(d, "stateDiagram-v2\n    state \"idle\" as idle\n    state \"busy\" as busy\n    idle --> busy: start\n");
+}
+
+#[test]
+fn effects_do_not_follow_the_initial_value() {
+    let code = r#"
+        type LibraryState = { status: "signed-out" | "opening" | "open" };
+        export function Provider({ authed }: { authed: boolean }) {
+            const [state, setState] = useState<LibraryState>({ status: "signed-out" });
+            useEffect(() => {
+                if (!authed) { setState({ status: "signed-out" }); return; }
+                setState({ status: "opening" });
+                connect().then(() => setState({ status: "open" }));
+            }, [authed]);
+        }
+    "#;
+    let g = index_sources(&[("p.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "LibraryState.status");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap();
+    assert_eq!(by_to("signed-out").from, vec!["*"]);
+    assert_eq!(by_to("opening").from, vec!["*"]);
+    assert_eq!(by_to("open").from, vec!["opening"]);
+}

@@ -1,0 +1,21 @@
+id: redux-toolkit
+description: Redux Toolkit reducers; extraReducers cases name the action that triggers them.
+detect:
+  npm: ['@reduxjs/toolkit']
+rules:
+  - id: add-case
+    rule:
+      pattern: $BUILDER.addCase($ACTION, $REDUCER)
+    emit:
+      entry: { name: '$ACTION', scope: REDUCER }
+examples:
+  - code: |
+      createSlice({
+        name: "books",
+        initialState,
+        reducers: { reset: (state) => { state.status = "idle"; } },
+        extraReducers: (builder) => {
+          builder.addCase(fetchBooks.pending, (state) => { state.status = "loading"; });
+        },
+      });
+    match: [add-case]
