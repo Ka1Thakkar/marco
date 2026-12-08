@@ -213,6 +213,8 @@ pub enum WriteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FromSource {
+    /// Every visible caller checks the prior state (up to two calls deep).
+    Caller,
     /// A guard on the state dominates the write.
     Guard,
     /// An earlier write in the same flow set the prior state.
@@ -255,6 +257,9 @@ pub struct Transition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Guard {
+    /// Function containing a caller guard; absent for guards at the write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     /// The condition as written, negated with `not (...)` when the write runs only if it is false.
     pub text: String,
     /// The condition narrows the state itself.

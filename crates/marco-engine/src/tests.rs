@@ -493,3 +493,191 @@ fn http_generic_calls_and_tsx() {
     assert!(routes.contains(&"GET /books"));
     assert!(routes.contains(&"GET /books/{book.id}/{?}"));
 }
+
+fn caller_write(body: &str) -> marco_graph::Transition {
+    let code = format!(r#"type Order = {{ status: "placed" | "pending" | "paid" }}; {body}"#);
+    let g = index_sources(&[("orders.ts", &code)], &[]).unwrap();
+    machine(&g, "Order.status").transitions.iter().find(|t| t.to == ["paid"]).unwrap().clone()
+}
+
+#[test]
+fn caller_guard_maps_parameter_and_keeps_provenance() {
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        export function pay(order: Order) { if (order.status !== "placed") throw Error(); markPaid(order); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    assert_eq!(t.from_source, FromSource::Caller);
+    assert_eq!(t.guards[0].caller.as_deref(), Some("pay"));
+    assert_eq!(t.guards[0].location.file, "orders.ts");
+    assert_eq!(t.guards[0].location.line, 3);
+    assert!(t.guards[0].text.contains("placed"));
+}
+
+#[test]
+fn caller_guards_union_all_callers() {
+    let t = caller_write(
+        r#"
+        const markPaid = (o: Order) => { o.status = "paid"; };
+        function pay(o: Order) { if (o.status === "placed") markPaid(o); }
+        function settle(o: Order) { if (o.status === "pending") markPaid(o); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending", "placed"]);
+    assert_eq!(t.guards.len(), 2);
+}
+
+#[test]
+fn caller_guard_depth_two_and_depth_limit() {
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        function middle(x: Order) { markPaid(x); }
+        function pay(y: Order) { if (y.status === "placed") middle(y); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    assert_eq!(t.guards[0].caller.as_deref(), Some("pay"));
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        function middle(x: Order) { markPaid(x); }
+        function outer(y: Order) { middle(y); }
+        function pay(z: Order) { if (z.status === "placed") outer(z); }
+    "#,
+    );
+    assert_eq!(t.from, ["*"]);
+}
+
+#[test]
+fn caller_guard_unknown_paths_do_not_narrow() {
+    for body in [
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }
+            function other(o: Order) { markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order, other: Order) { if (other.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function loop(o: Order) { markPaid(o); loop(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function a(o: Order) { markPaid(o); b(o); }
+            function b(o: Order) { a(o); }"#,
+        r#"export function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            const callback = markPaid;
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+    ] {
+        assert_eq!(caller_write(body).from, ["*"], "{body}");
+    }
+}
+
+#[test]
+fn caller_imported_helper_remains_open_to_external_callers() {
+    let g = index_sources(
+        &[
+            ("helpers.ts", r#"type Order = { status: "placed" | "paid" }; export function markPaid(o: Order) { o.status = "paid"; }"#),
+            (
+                "routes/pay.ts",
+                r#"import { markPaid as finish } from "../helpers";
+            export function pay(o) { if (o.status !== "placed") return; finish(o); }"#,
+            ),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(machine(&g, "Order.status").transitions[0].from, ["*"]);
+}
+
+#[test]
+fn caller_object_method_and_this() {
+    let t = caller_write(
+        r#"
+        const service = {
+            markPaid(o: Order) { o.status = "paid"; },
+            pay(x: Order) { if (x.status === "placed") this.markPaid(x); }
+        };
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    let t = caller_write(
+        r#"
+        const service = { markPaid(o: Order) { o.status = "paid"; } };
+        function pay(x: Order) { if (x.status === "placed") service.markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_shared_module_store() {
+    let t = caller_write(
+        r#"
+        const store = { status: "pending" };
+        function markPaid() { store.status = "paid"; }
+        function pay() { if (store.status === "placed") markPaid(); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_stale_checks_and_shadowing_stay_unknown() {
+    for body in [
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status !== "placed") return; o.status = "pending"; markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status !== "placed") return; mutate(o); markPaid(o); }"#,
+        r#"function markPaid(o: Order) { if (flag) o.status = "pending"; o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") { const o = another; markPaid(o); } }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") { const alias = o; alias.status = "pending"; markPaid(o); } }"#,
+    ] {
+        assert_eq!(caller_write(body).from, ["*"], "{body}");
+    }
+}
+
+#[test]
+fn caller_class_method_same_this() {
+    let t = caller_write(
+        r#"
+        class Checkout {
+            markPaid() { this.status = "paid"; }
+            pay() { if (this.status === "placed") this.markPaid(); }
+        }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_argument_position_and_local_precedence() {
+    let t = caller_write(
+        r#"
+        function markPaid(unrelated: Order, o: Order) { o.status = "paid"; }
+        function pay(x: Order, y: Order) { if (y.status === "placed") markPaid(x, y); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { if (o.status === "pending") o.status = "paid"; }
+        function pay(x: Order) { if (x.status === "placed") markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending"]);
+    assert_eq!(t.from_source, FromSource::Guard);
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "pending"; o.status = "paid"; }
+        function pay(x: Order) { if (x.status === "placed") markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending"]);
+    assert_eq!(t.from_source, FromSource::Sequence);
+    assert_eq!(caller_write(r#"function markPaid(o: Order) { o.status = "paid"; }"#).from, ["*"]);
+}
