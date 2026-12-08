@@ -22,6 +22,7 @@ pub struct Ref {
 #[serde(rename_all = "camelCase")]
 pub struct Refs {
     pub branches: Vec<Ref>,
+    pub remotes: Vec<Ref>,
     pub commits: Vec<Ref>,
     /// The branch checked out, if any.
     pub current: Option<String>,
@@ -41,10 +42,20 @@ fn rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
 
 pub fn refs(root: &Path) -> Option<Refs> {
     git(root, &["rev-parse", "--is-inside-work-tree"]).filter(|s| s == "true")?;
-    let branches: Vec<Ref> = git(root, &["for-each-ref", "--sort=-committerdate", "--count=15", "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)", "refs/heads"])
+    let branches: Vec<Ref> = git(root, &["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)", "refs/heads"])
         .map(|t| rows(&t).map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() }).collect())
         .unwrap_or_default();
-    let commits: Vec<Ref> = git(root, &["log", "-15", "--format=%h\t%h\t%cs %s"])
+    // Remote branches, minus `origin/HEAD` and ones that match a local branch.
+    let remotes: Vec<Ref> = git(root, &["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname:short)\t%(objectname:short)\t%(committerdate:short) %(subject)", "refs/remotes"])
+        .map(|t| {
+            rows(&t)
+                .filter(|r| !r[0].ends_with("/HEAD") && r[0].contains('/'))
+                .filter(|r| !branches.iter().any(|b| r[0].split_once('/').is_some_and(|(_, n)| n == b.name)))
+                .map(|r| Ref { kind: "branch", id: r[0].into(), name: r[0].into(), detail: r[2].into() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let commits: Vec<Ref> = git(root, &["log", "-200", "--format=%h\t%h\t%cs %s"])
         .map(|t| rows(&t).map(|r| Ref { kind: "commit", id: r[0].into(), name: r[0].into(), detail: r[2].into() }).collect())
         .unwrap_or_default();
     let current = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -55,7 +66,7 @@ pub fn refs(root: &Path) -> Option<Refs> {
         (Some(d), Some(c)) if d != c => d.clone(),
         _ => "HEAD".into(),
     };
-    Some(Refs { branches, commits, current, default_base })
+    Some(Refs { branches, remotes, commits, current, default_base })
 }
 
 pub struct RefInfo {

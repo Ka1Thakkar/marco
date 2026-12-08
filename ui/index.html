@@ -45,7 +45,9 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .tok-f { color: var(--tf); font-weight: 500; } .tok-t { color: var(--tt); } .tok-p { color: var(--tp); } .tok-o { color: var(--to); }
 
 /* shell */
-.studio { display: grid; grid-template-rows: 40px minmax(0, 1fr); height: 100vh; }
+/* 100% rather than 100vh: WebKit keeps a stale vh after the window goes fullscreen. */
+#root { height: 100%; }
+.studio { display: grid; grid-template-rows: 40px minmax(0, 1fr); height: 100%; }
 .top { display: flex; align-items: stretch; gap: 0; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
 .top > * { display: flex; align-items: center; }
 .logo { gap: 8px; padding: 0 14px; font-weight: 600; letter-spacing: -.01em; border-right: 1px solid var(--line); }
@@ -53,7 +55,7 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .ds { padding: 0 6px; border-right: 1px solid var(--line); }
 .ds-btn { background: transparent; color: var(--ink); border: 0; font: inherit; padding: 4px 8px; border-radius: var(--r); display: inline-flex; gap: 6px; align-items: center; }
 .ds-btn:hover { background: var(--hover); } .ds-btn .caret { color: var(--faint); font-size: 10px; }
-.boot { height: 100vh; display: grid; place-items: center; text-align: center; color: var(--muted); }
+.boot { height: 100%; display: grid; place-items: center; text-align: center; color: var(--muted); }
 .boot .in { display: grid; gap: 14px; justify-items: center; max-width: 420px; padding: 16px; }
 .boot svg { width: 44px; height: 44px; } .boot h1 { margin: 0; font-size: 20px; color: var(--ink); font-weight: 600; }
 .boot .err { color: var(--rem); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; text-align: left; }
@@ -82,6 +84,10 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .toggles button.on { color: var(--ink); }
 .toggles svg.i { width: 16px; height: 16px; }
 .menu { position: absolute; top: 34px; left: 8px; z-index: 60; background: var(--raise); border: 1px solid var(--line); border-radius: var(--r); width: 320px; box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 4px 0; font-family: var(--ui); }
+.refmenu { display: flex; flex-direction: column; max-height: min(560px, calc(100vh - 60px)); width: 380px; }
+.refmenu .reflist { overflow-y: auto; min-height: 0; }
+.refmenu [hidden] { display: none !important; }
+.refq { margin: 6px 8px 4px; padding: 5px 8px; background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r); color: var(--ink); font: inherit; font-family: var(--ui); }
 .menu h6 { margin: 8px 12px 2px; font-size: 11.5px; font-weight: 500; color: var(--muted); }
 .menu button { color: var(--ink); display: flex; justify-content: space-between; gap: 8px; width: 100%; border: 0; background: none; padding: 5px 12px; text-align: left; font-family: var(--mono); font-size: 12px; }
 .menu button:hover { background: var(--hover); } .menu button[disabled] { color: var(--faint); cursor: default; } .menu button[disabled]:hover { background: none; }
@@ -1036,15 +1042,16 @@ function render() {
       <div class="toggles"><button class="${P.left ? "on" : ""}" data-toggle="left" title="Explorer (1)">${icon.left}</button><button class="${P.bottom ? "on" : ""}" data-toggle="bottom" title="Source (2)">${icon.bottom}</button><button class="${P.right ? "on" : ""}" data-toggle="right" title="Inspector (3)">${icon.right}</button><span class="gear"><button class="${ST.settings ? "on" : ""}" data-settings title="Appearance">${ic.palette}</button>${ST.settings ? settingsHTML() : ""}</span></div>
     </div>
     <div class="body" style="grid-template-columns:${cols}">
-      <aside class="pane">${P.left ? explorerHTML() : ""}</aside><div class="handle v" data-resize="left" style="${P.left ? "" : "display:none"}"></div>
+      <aside class="pane">${P.left ? explorerHTML() : ""}</aside><div class="handle v" data-resize="left" style="${P.left ? "" : "visibility:hidden"}"></div>
       <div class="center" style="grid-template-rows:${rows}">
         <div class="canvas"><svg class="world" id="world"><defs>${markers()}</defs><g id="cam" transform="translate(${cam.x},${cam.y}) scale(${cam.k})">${clusters.map(clusterSVG).join("")}</g></svg>
           ${crumbs}<div class="zoom"><button data-zoom="1.25" title="Zoom in">${ic.plus}</button><button data-zoom="0.8" title="Zoom out">${ic.minus}</button><button data-zoom="machine" title="Fit this machine">${ic.target}</button><button data-zoom="fit" title="Fit everything">${ic.fit}</button></div>${walkbarHTML()}</div>
-        <div class="handle h" data-resize="bottom" style="${P.bottom ? "" : "display:none"}"></div><section class="pane">${P.bottom ? sourcePaneHTML() : ""}</section>
+        <div class="handle h" data-resize="bottom" style="${P.bottom ? "" : "visibility:hidden"}"></div><section class="pane">${P.bottom ? sourcePaneHTML() : ""}</section>
       </div>
-      <div class="handle v" data-resize="right" style="${P.right ? "" : "display:none"}"></div><aside class="pane">${P.right ? inspectorHTML() : ""}</aside>
+      <div class="handle v" data-resize="right" style="${P.right ? "" : "visibility:hidden"}"></div><aside class="pane">${P.right ? inspectorHTML() : ""}</aside>
     </div></div>`;
-  document.getElementById("hitline")?.scrollIntoView({ block: "center" });
+  { const h = document.getElementById("hitline"), b = h?.closest(".pbody"); if (b) b.scrollTop += h.getBoundingClientRect().top - b.getBoundingClientRect().top - b.clientHeight / 2; }
+  if (ST.menu) document.getElementById("refq")?.focus({ preventScroll: true });
   if (ST.focusSearch) { const q = document.getElementById("q"); q.focus(); q.setSelectionRange(q.value.length, q.value.length); ST.focusSearch = false; }
   if (needFit) { needFit = false; requestAnimationFrame(() => { Object.assign(cam, camFor(worldBox(machine()), 1.1)); applyCam(); }); }
 }
@@ -1101,9 +1108,9 @@ function exportTheme() {
 function refMenu(side) {
   const cur = dataset().compare?.[side + "Ref"], R = ST.refs || { branches: [], commits: [] };
   const item = (r) => { const on = cur && (r.name === cur.name || r.id === cur.name); return `<button data-ref="${esc(r.id)}" data-side="${side}"><span class="${on ? "cur" : ""}">${esc(r.name)}</span><small>${esc(r.detail)}${on ? ", selected" : ""}</small></button>`; };
-  const groups = [["Branches", R.branches], ["Commits", R.commits]];
+  const groups = [["Branches", R.branches], ["Remote branches", R.remotes || []], ["Commits", R.commits]];
   if (side === "head") groups.unshift(["Local", [{ id: "WORKTREE", name: "Working tree", detail: "the folder on disk" }]]);
-  return `<div class="menu" style="left:${side === "base" ? 8 : 150}px">${groups.filter(([, xs]) => xs.length).map(([g, xs]) => `<h6>${g}</h6>${xs.map(item).join("")}`).join("")}<div class="note">Each ref is extracted with git archive and indexed by this build of marco.</div></div>`;
+  return `<div class="menu refmenu" style="left:${side === "base" ? 8 : 150}px"><input class="refq" id="refq" placeholder="Filter branches and commits" autocomplete="off" spellcheck="false"><div class="reflist">${groups.filter(([, xs]) => xs.length).map(([g, xs]) => `<h6>${g}</h6>${xs.map(item).join("")}`).join("")}<div class="none" hidden>No branch or commit matches.</div></div><div class="note">Each ref is extracted with git archive and indexed by this build of marco.</div></div>`;
 }
 
 // ---------------- events ----------------
@@ -1111,6 +1118,7 @@ function reset(keepMachine) { layoutCache.clear(); buildModel(); packClusters();
 function pick(name) { ST.machine = name; ST.state = ST.edge = null; ST.walk = null; ST.focusChange = null; ST.query = ""; render(); flyTo(worldBox(machine()), 1.1); }
 root.addEventListener("click", (ev) => {
   if (dragged) return;
+  if (ev.target.closest(".refq")) return;
   if (ST.settings && !ev.target.closest(".gear")) { ST.settings = false; render(); }
   const el = ev.target.closest("[data-settings],[data-accent],[data-ref],[data-openws],[data-themeid],[data-themeimport],[data-themeexport],[data-scheme],[data-flow],[data-btab],[data-toggle],[data-mode],[data-pick],[data-state],[data-edge],[data-ltab],[data-file],[data-src],[data-jump],[data-walk],[data-step],[data-choose],[data-goto],[data-zoom],[data-cw],[data-change],[data-scenario],[data-srcview],[data-menu],[data-cl]");
   if (!el) { if (ST.menu) { ST.menu = null; render(); } return; }
@@ -1163,9 +1171,19 @@ root.addEventListener("click", (ev) => {
 });
 root.addEventListener("change", (e) => { if (e.target.id === "themefile" && e.target.files[0]) e.target.files[0].text().then(importTheme); });
 function setAccent(c) { if (c) ST.accents[ST.themeId] = c; else delete ST.accents[ST.themeId]; store.set("accents", ST.accents); applyTheme(); }
+function filterRefs(q) {
+  const m = document.querySelector(".refmenu"); if (!m) return;
+  q = q.trim().toLowerCase(); let any = false;
+  for (const b of m.querySelectorAll("button[data-ref]")) { const hit = !q || b.textContent.toLowerCase().includes(q); b.hidden = !hit; any ||= hit; }
+  for (const h of m.querySelectorAll("h6")) { let n = h.nextElementSibling, vis = false; while (n && n.tagName === "BUTTON") { vis ||= !n.hidden; n = n.nextElementSibling; } h.hidden = !vis; }
+  m.querySelector(".none").hidden = any;
+}
+root.addEventListener("input", (e) => { if (e.target.id === "refq") filterRefs(e.target.value); });
 root.addEventListener("input", (e) => { if (e.target.id === "q") { ST.query = e.target.value; ST.focusSearch = true; render(); } });
 addEventListener("keydown", (e) => {
-  if (e.target.matches?.("input,textarea,select,[contenteditable]")) { if (e.key === "Escape") { ST.query = ""; e.target.blur(); render(); } if (e.key === "Enter") { const r = document.querySelector(".results button"); if (r) pick(r.dataset.pick); } return; }
+  if (e.target.id === "refq") { if (e.key === "Enter") document.querySelector(".refmenu button[data-ref]:not([hidden])")?.click(); if (e.key === "Escape") { ST.menu = null; render(); } return; }
+  if (e.target.matches?.("input,textarea,select,[contenteditable]")) { if (e.key === "Escape") { ST.query = ""; e.target.blur(); render(); }
+    if (e.key === "Enter") { const r = document.querySelector(".results button"); if (r) pick(r.dataset.pick); } return; }
   const k = e.key;
   if (k === "1") { ST.panes.left = !ST.panes.left; store.set("panes", ST.panes); render(); }
   if (k === "2") { ST.panes.bottom = !ST.panes.bottom; store.set("panes", ST.panes); render(); }
