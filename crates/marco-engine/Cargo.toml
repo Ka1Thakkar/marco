@@ -12,6 +12,8 @@ ast-grep-core.workspace = true
 ast-grep-language.workspace = true
 ignore.workspace = true
 marco-graph = { path = "../marco-graph" }
+protobuf = "3"
+scip = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 tree-sitter.workspace = true

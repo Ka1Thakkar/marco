@@ -540,6 +540,8 @@ struct Attributed<'t> {
 enum Basis {
     /// No other machine has this field with these values.
     Only,
+    /// The TypeScript compiler resolves this property to the owner declaration.
+    Type(String),
     /// A type written next to the value names this machine's owner.
     DeclaredType(String),
     /// Several machines fit; this one is declared in the same file.
@@ -555,6 +557,7 @@ enum Basis {
 impl Basis {
     fn confidence(&self, to_known: bool) -> Confidence {
         match self {
+            Basis::Type(_) => Confidence::High,
             Basis::Ambiguous(_) => Confidence::Low,
             _ if !to_known => Confidence::Medium,
             Basis::Only | Basis::DeclaredType(_) => Confidence::High,
@@ -564,6 +567,7 @@ impl Basis {
 
     fn reason(&self, to_known: bool) -> String {
         let r = match self {
+            Basis::Type(owner) => format!("TypeScript types this value as {owner}"),
             Basis::Only => "the only state machine with this field and value".to_string(),
             Basis::DeclaredType(t) => format!("the value is declared as {t}"),
             Basis::SameFile => "other machines also fit; this one is declared in the same file".to_string(),
@@ -737,7 +741,7 @@ fn enclosing_positions(node: Node, src: &str) -> Vec<(usize, usize)> {
     out
 }
 
-pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut [Domain]) {
+pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut [Domain], types: &crate::types::TypeIndex) {
     for (file_idx, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let entries = facts.entries_for(file_idx);
@@ -802,7 +806,21 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
             // when an index is available.)
             let owns = |di: usize, f: &dyn Fn(&crate::model::Holder) -> bool| domains[di].holders.iter().any(|h| h.field == raw.field && f(h));
             let mut basis = Basis::Only;
+            let typed: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| types.matches(file, raw.node, h, files))).cloned().collect();
+            if !typed.is_empty() {
+                let owner = domains[typed[0].0]
+                    .holders
+                    .iter()
+                    .find(|h| h.field == raw.field && types.matches(file, raw.node, h, files))
+                    .unwrap()
+                    .owner
+                    .clone();
+                candidates = typed;
+                basis = Basis::Type(owner);
+            }
+
             if candidates.len() > 1
+                && !matches!(basis, Basis::Type(_))
                 && let Some(names) = declared_types(raw.node, src)
             {
                 let typed: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| names.contains(&h.owner))).cloned().collect();
@@ -812,14 +830,14 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                     basis = Basis::DeclaredType(owner);
                 }
             }
-            if candidates.len() > 1 {
+            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
                 let local: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| h.location.file == file.rel)).cloned().collect();
                 if !local.is_empty() {
                     candidates = local;
                     basis = Basis::SameFile;
                 }
             }
-            if candidates.len() > 1 {
+            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
                 let imported: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| imports.contains(&h.owner))).cloned().collect();
                 if !imported.is_empty() {
                     let owner =
@@ -828,7 +846,7 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                     basis = Basis::Imported(owner);
                 }
             }
-            if candidates.len() > 1 {
+            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
                 let near: Vec<_> =
                     candidates.iter().filter(|(di, _)| owns(*di, &|h| folder(&h.location.file) == folder(&file.rel))).cloned().collect();
                 if !near.is_empty() {

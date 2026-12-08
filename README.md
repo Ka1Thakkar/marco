@@ -21,6 +21,14 @@ cargo run -p marco -- index FOLDER -o graph.json
 cargo run -p marco -- export FOLDER --format mermaid
 ```
 
+Indexing is offline by default. `--types` (or `MARCO_TYPES=1`) also attributes
+writes using TypeScript's own types: it runs `@sourcegraph/scip-typescript`
+0.4.0 through npx, which downloads it on first use, and caches the result under
+`$TMPDIR/marco-scip`, keyed by Git HEAD, source contents and configuration. A
+first run takes minutes on a mid-sized repo; cached runs cost nothing extra. If
+the indexer fails or times out (300 seconds), marco prints one line and falls
+back to syntax attribution.
+
 To build an installable app locally, install the Tauri CLI once and bundle:
 
 ```sh
