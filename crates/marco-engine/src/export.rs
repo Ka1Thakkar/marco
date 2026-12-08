@@ -127,6 +127,25 @@ pub fn markdown(g: &Graph, all: bool) -> String {
             out.push('\n');
         }
     }
+    let calls: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect();
+    if !calls.is_empty() {
+        out.push_str("## HTTP calls\n\n| Caller | Route | Location | Confidence |\n|---|---|---|---|\n");
+        for e in calls {
+            let caller = g.node(&e.from).map(|n| n.name.as_str()).unwrap_or(&e.from);
+            let route = g.node(&e.to).map(|n| n.name.as_str()).unwrap_or(&e.to);
+            if let Some(l) = e.locations.first() {
+                out.push_str(&format!(
+                    "| `{}` | `{}` | `{}:{}` | {} |\n",
+                    caller.replace('|', "\\|"),
+                    route.replace('|', "\\|"),
+                    l.file,
+                    l.line,
+                    confidence_name(e.provenance.confidence)
+                ));
+            }
+        }
+        out.push('\n');
+    }
     out
 }
 

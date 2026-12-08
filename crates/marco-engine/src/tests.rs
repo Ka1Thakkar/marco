@@ -409,3 +409,87 @@ fn confidence_follows_how_the_machine_was_chosen() {
     assert_eq!(p.confidence, Confidence::High);
     assert_eq!(p.reason.as_deref(), Some("the only state machine with this field and value"));
 }
+
+#[test]
+fn http_clients_resolve_routes_and_keep_callsite_provenance() {
+    let code = include_str!("../tests/fixtures/http-clients/client.ts");
+    let g = index_sources(&[("client.ts", code)], &["axios"]).unwrap();
+    let calls: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect();
+    assert_eq!(calls.len(), 12);
+    for call in &calls {
+        assert_eq!(g.node(&call.from).unwrap().kind, marco_graph::NodeKind::Function);
+        assert_eq!(g.node(&call.from).unwrap().name, "books");
+        assert_eq!(g.node(&call.to).unwrap().kind, marco_graph::NodeKind::Endpoint);
+        assert_eq!(call.locations[0].file, "client.ts");
+        assert!(call.attrs["rawUrl"].is_string());
+    }
+    let route = |key: &str| calls.iter().find(|c| g.node(&c.to).unwrap().name == key).unwrap();
+    assert_eq!(route("GET /api/books").provenance.confidence, Confidence::High);
+    assert_eq!(route("PATCH /api/books/{id}").provenance.confidence, Confidence::Medium);
+    assert_eq!(route("GET {?}").provenance.confidence, Confidence::Low);
+    assert_eq!(route("GET https://example.com/v1/books/{id}").provenance.rule.as_deref(), Some("http/axios"));
+    assert!(crate::export::markdown(&g, false).contains("## HTTP calls"));
+}
+
+#[test]
+fn http_resolution_is_lexical_and_bounded() {
+    let code = r#"
+      import http from 'axios';
+      const url = '/outer';
+      const a = b; const b = a;
+      function first() { const url = '/inner'; fetch(url); }
+      function second(url: string) { fetch(url); }
+      function third() { fetch(url); http.get(a); }
+      function shadow(fetch: any, http: any) { fetch('/fake'); http.get('/fake'); }
+      const client = http.create({ baseURL: 'https://api.example/' });
+      client.get('/x'); client.get('https://other.example/x');
+      axios.create({}); other.get('/fake');
+    "#;
+    let g = index_sources(&[("client.ts", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 6);
+    for name in ["GET /inner", "GET /outer", "GET {?}", "GET https://api.example/x", "GET https://other.example/x"] {
+        assert!(routes.contains(&name), "missing {name}: {routes:?}");
+    }
+}
+
+#[test]
+fn http_config_constants_overrides_and_javascript() {
+    let code = r#"
+      import axios from 'axios';
+      const root = '/api';
+      const method = 'put';
+      const config = { url: root + '/books', method };
+      const api = axios.create({ baseURL: 'https://example.com', method: 'post' });
+      axios(config);
+      api.request({ url: '/books' });
+      api.get('/books', { baseURL: 'https://override.com/' });
+      fetch('/books', { baseURL: 'ignored' });
+      fetch('/books', { ...options });
+      fetch('/books', { method: getMethod() });
+      const shadow = fetch => fetch('/fake');
+    "#;
+    let g = index_sources(&[("client.jsx", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 6, "{routes:?}");
+    for name in ["PUT /api/books", "POST https://example.com/books", "GET https://override.com/books", "GET /books", "{?} /books"] {
+        assert!(routes.contains(&name), "missing {name}: {routes:?}");
+    }
+}
+
+#[test]
+fn http_generic_calls_and_tsx() {
+    let code = r#"
+      import axios from 'axios';
+      export const App = () => {
+        axios.get<Book[]>('/books');
+        fetch(`/books/${book.id}/${compute()}`);
+        return <div />;
+      };
+    "#;
+    let g = index_sources(&[("app.tsx", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    assert!(routes.contains(&"GET /books"));
+    assert!(routes.contains(&"GET /books/{book.id}/{?}"));
+}

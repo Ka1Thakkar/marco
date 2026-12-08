@@ -17,7 +17,8 @@ use crate::source::SourceFile;
 use crate::syntax::one_line;
 
 /// The built-in recognizers.
-pub(crate) const BUILTIN: [(&str, &str); 6] = [
+pub(crate) const BUILTIN: [(&str, &str); 7] = [
+    ("http", include_str!("../recognizers/http.yml")),
     ("convex", include_str!("../recognizers/convex.yml")),
     ("react", include_str!("../recognizers/react.yml")),
     ("zustand", include_str!("../recognizers/zustand.yml")),
@@ -73,9 +74,17 @@ pub(crate) enum Emit {
         store: Store,
     },
     /// A named entry point; writes inside `scope` (default: the match) are triggered by it.
-    Entry { name: String, scope: Option<String> },
+    Entry {
+        name: String,
+        scope: Option<String>,
+    },
     /// A machine declared in code; `config` is its configuration object.
-    Machine { config: String },
+    Machine {
+        config: String,
+    },
+    Http {
+        client: String,
+    },
 }
 
 /// A recognizer's own test: code and the rule ids that must match it, exactly.
@@ -121,6 +130,7 @@ pub(crate) struct Facts {
     writes: HashMap<(usize, Range), WriteContext>,
     entries: HashMap<usize, BTreeMap<Range, String>>,
     pub machines: Vec<MachineDecl>,
+    pub http: Vec<(usize, Range, String)>,
     pub recognizers_run: Vec<String>,
 }
 
@@ -263,6 +273,9 @@ pub(crate) fn run(recognizers: &[Compiled], files: &[SourceFile]) -> Facts {
                             None => range_of(&m),
                         };
                         facts.entries.entry(fi).or_default().entry(scope).or_insert_with(|| fill(name, &m));
+                    }
+                    Emit::Http { client } => {
+                        facts.http.push((fi, range_of(&m), client.clone()));
                     }
                     Emit::Machine { config } => {
                         let Some(c) = capture(env, config) else { continue };

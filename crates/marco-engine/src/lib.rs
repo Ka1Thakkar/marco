@@ -6,6 +6,7 @@ mod build;
 mod domains;
 mod explicit;
 pub mod export;
+mod http;
 mod model;
 mod recognize;
 mod shape;
@@ -47,5 +48,7 @@ fn analyze(root: String, ws: Workspace) -> Result<Graph> {
     shape::attach_shapes(&ws.files, &mut domains);
     domains.extend(explicit::explicit_machines(&ws.files, &facts));
     build::sort_domains(&mut domains);
-    Ok(build::graph(root, ws.files.len(), facts.recognizers_run.clone(), &domains))
+    let mut graph = build::graph(root, ws.files.len(), facts.recognizers_run.clone(), &domains);
+    http::append(&mut graph, &ws.files, &facts);
+    Ok(graph)
 }
