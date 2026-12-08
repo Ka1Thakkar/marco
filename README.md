@@ -4,7 +4,7 @@ An open-source tool that maps any codebase, or a folder of microservices, into s
 
 Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and every service answers "Polo!".
 
-Status: early. The engine indexes TypeScript (Convex, React, Redux, Zustand, XState) and infers state machines; Java and Python come next.
+Status: early. The engine indexes TypeScript (Convex, React, Redux, Zustand, XState) and infers state machines; Java, Python and Rust come next, and every popular language before 1.0.
 
 ## Download
 
