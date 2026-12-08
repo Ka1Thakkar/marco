@@ -1,0 +1,133 @@
+repo: leaflogue
+commit: c9c34ba3e9b5d106e0285a61afc640db0bd8f081
+notes: "Hand reviewed source baseline. Sets describe all possible literal values at a write; [] has no previous holder, [\"*\"] is an unconstrained previous state. State-preserving read projections are excluded for persisted table machines. Locations are review evidence, not matching keys. Trigger labels follow marco function/entry naming. Unresolved alias/IPC boundaries are noted per machine."
+machines:
+  - name: "readingStatus"
+    states: ["unread", "reading", "finished", "paused"]
+    initial: ["unread", "reading", "finished", "paused"]
+    notes: "Convex tables.ts readingStatus validator holds books.status and readingStatusEvents.status. Inserts may restore any status from sync; createBook defaults unread. Only persisted writes count; mapBook and response projections are not state changes. Equal-state guard on setBookReadingStatus excludes self loops but does not narrow the from set. Wildcard means unconstrained prior state, not the enumerated domain."
+    transitions:
+      - from: ["*"]
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "applySyncedBook"
+        write: {"file": "convex/library.ts", "line": 198}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "applySyncedBook"
+        write: {"file": "convex/library.ts", "line": 202}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "mergeStatusEvents"
+        write: {"file": "convex/library.ts", "line": 248}
+      - from: []
+        to: ["unread"]
+        trigger: "internalMutation:createBook > handler"
+        write: {"file": "convex/library.ts", "line": 606}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:setBookReadingStatus > handler"
+        write: {"file": "convex/library.ts", "line": 993}
+      - from: ["*"]
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:setBookReadingStatus > handler"
+        write: {"file": "convex/library.ts", "line": 1000}
+      - from: []
+        to: ["unread", "reading", "finished", "paused"]
+        trigger: "internalMutation:mergeBooks > handler"
+        write: {"file": "convex/library.ts", "line": 1127}
+  - name: "notes.origin"
+    states: ["reader", "import", "ai"]
+    initial: ["reader", "import", "ai"]
+    notes: "Persisted Convex notes provenance. createHighlight noteOrigin accepts reader/import; createNote accepts all three and defaults reader. Editing makes any prior origin reader; replay can restore any origin. Read projections are excluded. Validators: convex/tables.ts and convex/libraryContracts.ts."
+    transitions:
+      - from: []
+        to: ["reader", "import"]
+        trigger: "internalMutation:createHighlight > handler"
+        write: {"file": "convex/library.ts", "line": 693}
+      - from: []
+        to: ["reader", "import", "ai"]
+        trigger: "internalMutation:createNote > handler"
+        write: {"file": "convex/library.ts", "line": 771}
+      - from: ["*"]
+        to: ["reader"]
+        trigger: "internalMutation:updateNote > handler"
+        write: {"file": "convex/library.ts", "line": 802}
+      - from: ["*"]
+        to: ["reader", "import", "ai"]
+        trigger: "applySyncedNote"
+        write: {"file": "convex/library.ts", "line": 1274}
+      - from: []
+        to: ["reader", "import", "ai"]
+        trigger: "applySyncedNote"
+        write: {"file": "convex/library.ts", "line": 1277}
+  - name: "libraryMembers.role"
+    states: ["owner", "editor", "viewer"]
+    initial: ["owner", "editor", "viewer"]
+    notes: "convex/tables.ts and convex/access.ts. Provision accepts all roles, default owner; host ownership upgrades editor/viewer. Deletion removes the holder, not a domain state."
+    transitions:
+      - from: ["*"]
+        to: ["owner", "editor", "viewer"]
+        trigger: "internalMutation:provisionLibrary > handler"
+        write: {"file": "convex/access.ts", "line": 35}
+      - from: []
+        to: ["owner", "editor", "viewer"]
+        trigger: "internalMutation:provisionLibrary > handler"
+        write: {"file": "convex/access.ts", "line": 36}
+      - from: ["editor", "viewer"]
+        to: ["owner"]
+        trigger: "internalMutation:provisionHostOwner > handler"
+        write: {"file": "convex/access.ts", "line": 68}
+      - from: []
+        to: ["owner"]
+        trigger: "internalMutation:provisionHostOwner > handler"
+        write: {"file": "convex/access.ts", "line": 70}
+  - name: "SyncStatus.state"
+    states: ["off", "idle", "syncing"]
+    initial: ["off", "idle", "syncing"]
+    notes: "Contract packages/contracts/src/index.ts:1573; renderer useSyncStatus receives snapshots at renderer/src/sync-status.ts:9-11. Authoritative writes below are in main/sync-status.ts. Renderer has no initialized SyncStatus until IPC resolves (undefined is outside this string domain). run may start even if unconfigured; completion/failure re-read configuration. configurationChanged cannot run during inFlight; main initial state is idle/off; the first renderer snapshot may already be syncing."
+    transitions:
+      - from: []
+        to: ["idle", "off"]
+        trigger: "createSyncStatusTracker"
+        write: {"file": "apps/desktop/src/main/sync-status.ts", "line": 22}
+      - from: ["*"]
+        to: ["syncing"]
+        trigger: "createSyncStatusTracker > run"
+        write: {"file": "apps/desktop/src/main/sync-status.ts", "line": 35}
+      - from: ["syncing"]
+        to: ["idle", "off"]
+        trigger: "createSyncStatusTracker > run"
+        write: {"file": "apps/desktop/src/main/sync-status.ts", "line": 39}
+      - from: ["syncing"]
+        to: ["idle", "off"]
+        trigger: "createSyncStatusTracker > run"
+        write: {"file": "apps/desktop/src/main/sync-status.ts", "line": 42}
+      - from: ["idle", "off"]
+        to: ["idle", "off"]
+        trigger: "createSyncStatusTracker > configurationChanged"
+        write: {"file": "apps/desktop/src/main/sync-status.ts", "line": 53}
+      - from: []
+        to: ["off", "idle", "syncing"]
+        trigger: "useSyncStatus > stop"
+        write: {"file": "apps/desktop/src/renderer/src/sync-status.ts", "line": 9}
+      - from: ["*"]
+        to: ["off", "idle", "syncing"]
+        trigger: "useSyncStatus > stop"
+        write: {"file": "apps/desktop/src/renderer/src/sync-status.ts", "line": 9}
+  - name: "SyncOperation"
+    states: ["upsert", "tombstone"]
+    initial: ["upsert", "tombstone"]
+    notes: "packages/contracts/src/index.ts:659 declares SyncOperation; storage #resolveOutgoingChange constructs immutable operation discriminators at 500-550. Thus initial writes, not a lifecycle flip. Dynamic read of an outbox row is the full domain. SQL synced_writers retirement changes a different holder; it is not part of this contract-value machine. Equivalent from/to pairs deduplicate across entity types; listed writes retain trigger/location evidence."
+    transitions:
+      - from: []
+        to: ["tombstone"]
+        trigger: "#resolveOutgoingChange"
+        write: {"file": "packages/storage/src/index.ts", "line": 500}
+      - from: []
+        to: ["upsert"]
+        trigger: "#resolveOutgoingChange"
+        write: {"file": "packages/storage/src/index.ts", "line": 501}
+      - from: []
+        to: ["upsert", "tombstone"]
+        trigger: "mapOutboxEntry"
+        write: {"file": "packages/storage/src/index.ts", "line": 3804}

@@ -2311,6 +2311,8 @@ dependencies = [
  "clap",
  "marco-engine",
  "marco-graph",
+ "serde",
+ "serde-saphyr",
  "serde_json",
 ]
 

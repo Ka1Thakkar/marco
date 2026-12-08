@@ -1,5 +1,7 @@
 //! The `marco` command: index a codebase, export its state machines, print the graph schema.
 
+mod evaluation;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -48,6 +50,8 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Score inferred machines against a commit-pinned golden YAML.
+    Eval(evaluation::Args),
     /// Print the JSON Schema of the graph format.
     Schema {
         #[arg(short, long)]
@@ -115,6 +119,7 @@ fn main() -> Result<()> {
             };
             write_out(output.as_deref(), &text)?;
         }
+        Command::Eval(args) => evaluation::run(args)?,
         Command::Schema { output } => {
             write_out(output.as_deref(), &(serde_json::to_string_pretty(&marco_graph::json_schema())? + "\n"))?;
         }
