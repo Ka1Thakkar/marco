@@ -530,8 +530,69 @@ struct Attributed<'t> {
     domain: usize,
     to: Vec<String>,
     kind: WriteKind,
-    ambiguous: bool,
+    basis: Basis,
     node: Node<'t>,
+}
+
+/// How a write was matched to its machine. This, not whether the prior state is
+/// known, sets the transition's confidence.
+#[derive(Debug, Clone)]
+enum Basis {
+    /// No other machine has this field with these values.
+    Only,
+    /// A type written next to the value names this machine's owner.
+    DeclaredType(String),
+    /// Several machines fit; this one is declared in the same file.
+    SameFile,
+    /// Several machines fit; this file imports this one's owner.
+    Imported(String),
+    /// Several machines fit; this one is declared in the same folder.
+    SameFolder,
+    /// Several machines still fit; the write is listed under each.
+    Ambiguous(Vec<String>),
+}
+
+impl Basis {
+    fn confidence(&self, to_known: bool) -> Confidence {
+        match self {
+            Basis::Ambiguous(_) => Confidence::Low,
+            _ if !to_known => Confidence::Medium,
+            Basis::Only | Basis::DeclaredType(_) => Confidence::High,
+            Basis::SameFile | Basis::Imported(_) | Basis::SameFolder => Confidence::Medium,
+        }
+    }
+
+    fn reason(&self, to_known: bool) -> String {
+        let r = match self {
+            Basis::Only => "the only state machine with this field and value".to_string(),
+            Basis::DeclaredType(t) => format!("the value is declared as {t}"),
+            Basis::SameFile => "other machines also fit; this one is declared in the same file".to_string(),
+            Basis::Imported(t) => format!("other machines also fit; this file imports {t}"),
+            Basis::SameFolder => "other machines also fit; this one is declared in the same folder".to_string(),
+            Basis::Ambiguous(names) => format!("could belong to any of {}", names.join(", ")),
+        };
+        if to_known { r } else { format!("{r}; the value written is not known here") }
+    }
+}
+
+/// Names a file imports: `import { Book as B } from "./x"` gives `Book` and `B`.
+fn imported_names(file: &SourceFile) -> BTreeSet<String> {
+    let src = file.text.as_str();
+    let mut out = BTreeSet::new();
+    walk(file.tree_root(), &mut |n| {
+        if n.kind() == "import_statement" || n.kind() == "import_clause" {
+            walk(n, &mut |m| {
+                if matches!(m.kind(), "identifier" | "type_identifier") {
+                    out.insert(text(m, src).to_string());
+                }
+            });
+        }
+    });
+    out
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
 fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
@@ -681,6 +742,7 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
         let src = file.text.as_str();
         let entries = facts.entries_for(file_idx);
         let raws = raw_writes(file);
+        let imports = imported_names(file);
         let mut attributed: Vec<Attributed> = Vec::new();
 
         for (ri, raw) in raws.iter().enumerate() {
@@ -733,32 +795,54 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                 candidates.push((di, to));
             }
             // Several domains can allow the same value (`Opening.state` and
-            // `UpdateStatus.state` both allow "failed"). A type written next to the
-            // object decides: a function's return type, a typed variable, `as` or
-            // `satisfies`.
+            // `UpdateStatus.state` both allow "failed"). Narrow with the strongest
+            // evidence first: a type written next to the object (a function's return
+            // type, a typed variable, `as` or `satisfies`), then the same file, an
+            // import of the owner, the same folder. (SCIP types replace these guesses
+            // when an index is available.)
+            let owns = |di: usize, f: &dyn Fn(&crate::model::Holder) -> bool| domains[di].holders.iter().any(|h| h.field == raw.field && f(h));
+            let mut basis = Basis::Only;
             if candidates.len() > 1
                 && let Some(names) = declared_types(raw.node, src)
             {
-                let typed: Vec<(usize, Vec<String>)> =
-                    candidates.iter().filter(|(di, _)| domains[*di].holders.iter().any(|h| names.contains(&h.owner))).cloned().collect();
+                let typed: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| names.contains(&h.owner))).cloned().collect();
                 if !typed.is_empty() {
+                    let owner = domains[typed[0].0].holders.iter().find(|h| names.contains(&h.owner)).map(|h| h.owner.clone()).unwrap_or_default();
                     candidates = typed;
+                    basis = Basis::DeclaredType(owner);
                 }
             }
-            // Otherwise prefer a domain declared in the same file. (SCIP types replace
-            // this guess when an index is available.)
             if candidates.len() > 1 {
-                let local: Vec<(usize, Vec<String>)> =
-                    candidates.iter().filter(|(di, _)| domains[*di].holders.iter().any(|h| h.location.file == file.rel)).cloned().collect();
+                let local: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| h.location.file == file.rel)).cloned().collect();
                 if !local.is_empty() {
                     candidates = local;
+                    basis = Basis::SameFile;
                 }
             }
-            let ambiguous = candidates.len() > 1;
+            if candidates.len() > 1 {
+                let imported: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| imports.contains(&h.owner))).cloned().collect();
+                if !imported.is_empty() {
+                    let owner =
+                        domains[imported[0].0].holders.iter().find(|h| imports.contains(&h.owner)).map(|h| h.owner.clone()).unwrap_or_default();
+                    candidates = imported;
+                    basis = Basis::Imported(owner);
+                }
+            }
+            if candidates.len() > 1 {
+                let near: Vec<_> =
+                    candidates.iter().filter(|(di, _)| owns(*di, &|h| folder(&h.location.file) == folder(&file.rel))).cloned().collect();
+                if !near.is_empty() {
+                    candidates = near;
+                    basis = Basis::SameFolder;
+                }
+            }
+            if candidates.len() > 1 {
+                basis = Basis::Ambiguous(candidates.iter().map(|(di, _)| domains[*di].name.clone()).collect());
+            }
             for (di, to) in candidates {
                 let owners: Vec<String> = domains[di].holders.iter().map(|h| h.owner.clone()).collect();
                 let kind = write_kind(raw.node, ctx, src, &owners);
-                attributed.push(Attributed { raw: ri, domain: di, to, kind, ambiguous, node: raw.node });
+                attributed.push(Attributed { raw: ri, domain: di, to, kind, basis: basis.clone(), node: raw.node });
             }
         }
 
@@ -846,13 +930,9 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                     None => vec!["*".into()],
                 }
             };
-            let confidence = if a.to == ["*"] || a.ambiguous {
-                Confidence::Low
-            } else if from == ["*"] || from_source == FromSource::Sequence {
-                Confidence::Medium
-            } else {
-                Confidence::High
-            };
+            let to_known = a.to != ["*"];
+            let confidence = a.basis.confidence(to_known);
+            let reason = a.basis.reason(to_known);
             if initial {
                 for t in &a.to {
                     if !d.initial.contains(t) {
@@ -874,6 +954,7 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
                 write: loc(file, raw.node),
                 code: one_line(text(raw.node, src), 100),
                 confidence,
+                reason: Some(reason),
                 rule: ctx.map(|c| c.rule.clone()),
             });
         }

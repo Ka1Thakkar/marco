@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::model::{Domain, Realm};
 
 fn provenance(source: Source, rule: Option<String>, confidence: Confidence) -> Provenance {
-    Provenance { source, rule, confidence }
+    Provenance { source, rule, confidence, reason: None }
 }
 
 /// Lifecycles first, then by name hint, number of updates and id.
@@ -121,7 +121,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 event: t.event.clone(),
                 write: t.write.clone(),
                 code: t.code.clone(),
-                provenance: provenance(source, t.rule.clone(), t.confidence),
+                provenance: Provenance { reason: t.reason.clone(), ..provenance(source, t.rule.clone(), t.confidence) },
             });
             // The code that writes the state, as a function node with a writes edge.
             if !d.explicit {
@@ -158,6 +158,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 State { value: v.clone(), initial: d.initial.contains(v), terminal_candidate: reached && !leaves, never_written: never.contains(v) }
             })
             .collect();
+        let (m_confidence, m_reason) = machine_confidence(d.explicit, &transitions);
         machines.push(StateMachine {
             id: machine_id,
             name: d.name.clone(),
@@ -168,7 +169,10 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
             states,
             transitions,
             shapes: d.shapes.clone(),
-            provenance: provenance(if d.explicit { Source::Recognizer } else { Source::Inference }, None, Confidence::Medium),
+            provenance: Provenance {
+                reason: Some(m_reason),
+                ..provenance(if d.explicit { Source::Recognizer } else { Source::Inference }, None, m_confidence)
+            },
         });
     }
 
@@ -188,4 +192,26 @@ fn edge_name(kind: EdgeKind) -> &'static str {
         EdgeKind::Writes => "writes",
         _ => "edge",
     }
+}
+
+/// A machine is as certain as the writes that make it up: high when most of them
+/// are certainly its own, low when none are.
+fn machine_confidence(explicit: bool, transitions: &[Transition]) -> (Confidence, String) {
+    if explicit {
+        return (Confidence::High, "declared as a state machine".into());
+    }
+    let n = transitions.len();
+    let high = transitions.iter().filter(|t| t.provenance.confidence == Confidence::High).count();
+    let low = transitions.iter().filter(|t| t.provenance.confidence == Confidence::Low).count();
+    let reason = format!("{high} of {n} writes are certainly this machine's");
+    let c = if n == 0 {
+        Confidence::Medium
+    } else if high * 2 >= n {
+        Confidence::High
+    } else if low == n {
+        Confidence::Low
+    } else {
+        Confidence::Medium
+    };
+    (c, if n == 0 { "no writes found".into() } else { reason })
 }

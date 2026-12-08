@@ -153,7 +153,9 @@ fn earlier_write_gives_the_prior_state() {
         let t = by_to(v);
         assert_eq!(t.from, vec!["syncing"], "{v}");
         assert_eq!(t.from_source, FromSource::Sequence);
-        assert_eq!(t.provenance.confidence, Confidence::Medium);
+        // Knowing or not knowing the prior state does not change confidence; only
+        // which machine the write belongs to does.
+        assert_eq!(t.provenance.confidence, Confidence::High);
         assert_eq!(t.trigger, "useSync > sync");
     }
 }
@@ -371,4 +373,39 @@ fn declared_return_type_picks_the_domain() {
     let writes_in = |name: &str| machine(&g, name).transitions.iter().filter(|t| t.write.file == "service.ts").count();
     assert_eq!(writes_in("UpdateStatus.state"), 4);
     assert_eq!(writes_in("Opening.state"), 1);
+}
+
+#[test]
+fn confidence_follows_how_the_machine_was_chosen() {
+    // Book and Shelf both allow "reading", in other folders. An import decides one
+    // write; nothing decides the other, which stays listed under both.
+    let book = r#"export type Book = { status: "unread" | "reading" | "done" };"#;
+    let shelf = r#"export type Shelf = { status: "reading" | "archived" };"#;
+    let reader = r#"
+        import { Book } from "../types/book";
+        export function open(b: any) { b.status = "reading"; }
+    "#;
+    let other = r#"export function tidy(x: any) { x.status = "reading"; }"#;
+    let only = r#"export function finish(b: any) { b.status = "done"; }"#;
+    let g = index_sources(
+        &[("types/book.ts", book), ("models/shelf.ts", shelf), ("app/reader.ts", reader), ("app/other.ts", other), ("app/only.ts", only)],
+        &[],
+    )
+    .unwrap();
+    let write = |m: &str, file: &str| {
+        machine(&g, m).transitions.iter().find(|t| t.write.file == file).unwrap_or_else(|| panic!("no write in {file} for {m}")).provenance.clone()
+    };
+    let p = write("Book.status", "app/reader.ts");
+    assert_eq!(p.confidence, Confidence::Medium);
+    assert!(p.reason.as_deref().unwrap().contains("imports Book"), "{p:?}");
+    assert!(!machine(&g, "Shelf.status").transitions.iter().any(|t| t.write.file == "app/reader.ts"));
+    for m in ["Book.status", "Shelf.status"] {
+        let p = write(m, "app/other.ts");
+        assert_eq!(p.confidence, Confidence::Low);
+        assert!(p.reason.as_deref().unwrap().starts_with("could belong to any of"), "{p:?}");
+    }
+    // A prior state that is not known ("from any state") does not lower confidence.
+    let p = write("Book.status", "app/only.ts");
+    assert_eq!(p.confidence, Confidence::High);
+    assert_eq!(p.reason.as_deref(), Some("the only state machine with this field and value"));
 }

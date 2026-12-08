@@ -105,6 +105,7 @@ fn machine(file: &SourceFile, config: Node, rule: &str) -> Option<Domain> {
         write: loc(file, node),
         code: one_line(text(node.parent().unwrap_or(node), src), 100),
         confidence: Confidence::High,
+        reason: Some("declared in a state machine definition".into()),
         rule: Some(rule.to_string()),
     };
     if let Some(initial) = get(config, "initial", src)

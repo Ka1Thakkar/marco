@@ -38,10 +38,10 @@ stateDiagram-v2
 | Kind | From | To | Trigger | State guards | Write | Confidence |
 |---|---|---|---|---|---|---|
 | create | (initial) | idle | (module scope) |  | `src/books-slice.ts:8` | high |
-| update | * | idle | booksSlice > cleared |  | `src/books-slice.ts:17` | medium |
-| update | * | loading | booksSlice > extraReducers > fetchBooks.pending |  | `src/books-slice.ts:24` | medium |
-| update | * | ready | booksSlice > extraReducers > fetchBooks.fulfilled |  | `src/books-slice.ts:27` | medium |
-| update | * | failed | booksSlice > extraReducers > fetchBooks.rejected |  | `src/books-slice.ts:31` | medium |
+| update | * | idle | booksSlice > cleared |  | `src/books-slice.ts:17` | high |
+| update | * | loading | booksSlice > extraReducers > fetchBooks.pending |  | `src/books-slice.ts:24` | high |
+| update | * | ready | booksSlice > extraReducers > fetchBooks.fulfilled |  | `src/books-slice.ts:27` | high |
+| update | * | failed | booksSlice > extraReducers > fetchBooks.rejected |  | `src/books-slice.ts:31` | high |
 
 ## door (XState machine)
 

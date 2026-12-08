@@ -49,6 +49,8 @@ pub(crate) struct Transition {
     pub write: Location,
     pub code: String,
     pub confidence: Confidence,
+    /// Why the write was matched to this machine.
+    pub reason: Option<String>,
     /// Recognizer rule that classified the write, if any.
     pub rule: Option<String>,
 }

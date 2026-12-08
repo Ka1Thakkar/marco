@@ -186,6 +186,13 @@
         },
         "confidence": {
           "$ref": "#/$defs/Confidence"
+        },
+        "reason": {
+          "description": "Why the confidence is what it is, in a sentence.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

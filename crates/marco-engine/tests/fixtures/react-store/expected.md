@@ -71,10 +71,10 @@ stateDiagram-v2
 | Kind | From | To | Trigger | State guards | Write | Confidence |
 |---|---|---|---|---|---|---|
 | create | (initial) | empty | SearchBox |  | `src/Search.tsx:11` | high |
-| update | * | empty | SearchBox | +1 other condition | `src/Search.tsx:14` | medium |
-| update | * | searching | SearchBox | +1 other condition | `src/Search.tsx:17` | medium |
-| update | searching (earlier write) | found | SearchBox |  | `src/Search.tsx:19` | medium |
-| update | searching (earlier write) | failed | SearchBox |  | `src/Search.tsx:20` | medium |
+| update | * | empty | SearchBox | +1 other condition | `src/Search.tsx:14` | high |
+| update | * | searching | SearchBox | +1 other condition | `src/Search.tsx:17` | high |
+| update | searching (earlier write) | found | SearchBox |  | `src/Search.tsx:19` | high |
+| update | searching (earlier write) | failed | SearchBox |  | `src/Search.tsx:20` | high |
 
 ## UploadState.phase (TypeScript union)
 
@@ -111,8 +111,8 @@ stateDiagram-v2
 | Kind | From | To | Trigger | State guards | Write | Confidence |
 |---|---|---|---|---|---|---|
 | create | (initial) | idle | useUpload |  | `src/upload.ts:10` | high |
-| update | * | uploading | useUpload > start |  | `src/upload.ts:13` | medium |
-| update | uploading (earlier write) | done | useUpload > start |  | `src/upload.ts:16` | medium |
-| update | uploading (earlier write) | failed | useUpload > start |  | `src/upload.ts:18` | medium |
-| update | * | idle | useUpload > reset |  | `src/upload.ts:21` | medium |
+| update | * | uploading | useUpload > start |  | `src/upload.ts:13` | high |
+| update | uploading (earlier write) | done | useUpload > start |  | `src/upload.ts:16` | high |
+| update | uploading (earlier write) | failed | useUpload > start |  | `src/upload.ts:18` | high |
+| update | * | idle | useUpload > reset |  | `src/upload.ts:21` | high |
 
