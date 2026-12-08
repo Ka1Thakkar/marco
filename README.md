@@ -4,7 +4,18 @@ An open-source tool that maps any codebase, or a folder of microservices, into s
 
 Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and every service answers "Polo!".
 
-Status: research and planning.
+Status: early. The engine indexes TypeScript (Convex, React, Redux, Zustand, XState) and infers state machines; Java and Python come next.
+
+## Running
+
+```sh
+# Desktop app: opens FOLDER, or asks for one.
+cargo run -p marco-app -- FOLDER
+
+# Command line: index a folder, or export Markdown, Mermaid or JSON.
+cargo run -p marco -- index FOLDER -o graph.json
+cargo run -p marco -- export FOLDER --format mermaid
+```
 
 ## License
 

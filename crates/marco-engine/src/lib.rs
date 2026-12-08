@@ -9,6 +9,7 @@ pub mod export;
 mod model;
 mod recognize;
 mod shape;
+pub mod snippet;
 mod source;
 mod syntax;
 mod writes;

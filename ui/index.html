@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>marco</title>
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <style>
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --text: #1d2125; --muted: #5f6b76; --line: #dde1e5;
@@ -105,12 +105,17 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margi
   aside { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); }
   .head, .grid { padding-left: 16px; padding-right: 16px; }
 }
+.brand .open { margin-left: auto; }
+button.open { font: inherit; font-size: 12.5px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+button.open:hover { border-color: var(--accent); }
+button.open.big { font-size: 14px; padding: 8px 16px; }
+.welcome { display: grid; gap: 12px; justify-items: center; }
 </style>
 </head>
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><img src="/icon.svg" alt="">marco</div>
+    <div class="brand"><img src="icon.svg" alt="">marco<button class="open" id="open" title="Open a folder">Open…</button></div>
     <div class="ws" id="ws"></div>
     <div class="filters">
       <input type="search" id="q" placeholder="Filter machines" aria-label="Filter machines">
@@ -118,11 +123,20 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margi
     </div>
     <nav class="list" id="list"></nav>
   </aside>
-  <main id="main"><div class="empty">Loading the graph…</div></main>
+  <main id="main"><div class="empty">Loading…</div></main>
 </div>
 <script>
 "use strict";
 const $ = (s, el = document) => el.querySelector(s);
+// The desktop shell (crates/marco-app) provides these through Tauri.
+const tauri = window.__TAURI__;
+const api = {
+  graph: () => tauri.core.invoke("graph"),
+  open: (path) => tauri.core.invoke("open_workspace", { path }),
+  source: (file, line) => tauri.core.invoke("source", { file, line }),
+  pickFolder: () => tauri.dialog.open({ directory: true, multiple: false, title: "Open a folder to index" }),
+  openUrl: (url) => tauri.opener.openUrl(url),
+};
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 let graph = null;
 const ui = { machine: null, state: null, edge: null, transition: null, showAll: false, query: "" };
@@ -403,9 +417,7 @@ async function showSource(file, line) {
   if (!box) return;
   box.innerHTML = `<h2>${esc(file)}:${line}</h2><div class="body muted small">Loading…</div>`;
   try {
-    const r = await fetch(`/api/source?file=${encodeURIComponent(file)}&line=${line}`);
-    if (!r.ok) throw new Error("not found");
-    const s = await r.json();
+    const s = await api.source(file, line);
     const rows = s.lines.map((l, i) => {
       const n = s.start + i;
       return `<div class="${n === s.line ? "hit" : ""}"><span class="ln">${n}</span><span>${esc(l)}</span></div>`;
@@ -482,7 +494,7 @@ document.addEventListener("click", (ev) => {
 $("#q").addEventListener("input", (e) => { ui.query = e.target.value; renderList(); });
 $("#all").addEventListener("change", (e) => { ui.showAll = e.target.checked; renderList(); });
 
-fetch("/api/graph").then((r) => r.json()).then((g) => {
+function showGraph(g) {
   graph = g;
   const w = g.workspace;
   $("#ws").textContent = `${w.root} · ${w.files} files · ${w.recognizers.join(", ") || "no recognizers"}`;
@@ -491,7 +503,30 @@ fetch("/api/graph").then((r) => r.json()).then((g) => {
   if (!current) { ui.machine = (g.stateMachines.find((m) => m.lifecycle) || g.stateMachines[0])?.id || null; ui.state = null; }
   if (current && !current.lifecycle) { ui.showAll = true; $("#all").checked = true; }
   render();
-}).catch((e) => { $("#main").innerHTML = `<div class="empty">Could not load the graph: ${esc(e.message)}</div>`; });
+}
+function showWelcome() {
+  $("#ws").textContent = "";
+  $("#main").innerHTML = `<div class="empty welcome"><p>Open a folder to see its state machines.</p><button class="open big" data-open>Open folder…</button></div>`;
+}
+function showError(e) { $("#main").innerHTML = `<div class="empty">Could not index the folder: ${esc(String(e))}</div>`; }
+async function openFolder() {
+  const path = await api.pickFolder();
+  if (!path) return;
+  $("#main").innerHTML = `<div class="empty">Indexing ${esc(path)}…</div>`;
+  try { ui.machine = null; ui.state = null; ui.transition = null; showGraph(await api.open(path)); } catch (e) { showError(e); }
+}
+$("#open").addEventListener("click", openFolder);
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-open]")) return openFolder();
+  // Editor links (vscode://) leave the app through the opener plugin.
+  const a = e.target.closest("a[href^='vscode:']");
+  if (a) { e.preventDefault(); api.openUrl(a.getAttribute("href")); }
+});
+if (!tauri) $("#main").innerHTML = `<div class="empty">This page runs inside the marco desktop app: <code>cargo run -p marco-app -- FOLDER</code>.</div>`;
+else {
+  $("#main").innerHTML = `<div class="empty">Indexing…</div>`;
+  api.graph().then((g) => (g ? showGraph(g) : showWelcome())).catch(showError);
+}
 </script>
 </body>
 </html>

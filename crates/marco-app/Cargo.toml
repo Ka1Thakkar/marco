@@ -1,0 +1,22 @@
+[package]
+name = "marco-app"
+description = "marco desktop app: a Tauri shell around the engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "marco-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+marco-engine = { path = "../marco-engine" }
+marco-graph = { path = "../marco-graph" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
