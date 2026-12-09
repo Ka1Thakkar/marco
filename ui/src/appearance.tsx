@@ -5,6 +5,7 @@ import {
   applyAppearance,
   CORE,
   OPTIONAL,
+  resolveTokens,
   themeProblems,
   THEMES,
   type Theme,
@@ -114,9 +115,13 @@ export function AppearancePanel() {
           <button
             key={t.id}
             data-themeid={t.id}
+            className={s.themeId === t.id ? "on" : ""}
+            aria-pressed={s.themeId === t.id}
             onClick={() => patch({ themeId: t.id })}
           >
-            {t.name}
+            <Swatch theme={t} />
+            <span>{t.name}</span>
+            <small>{THEMES.includes(t) ? "" : "imported"}</small>
           </button>
         ))}
       </div>
@@ -165,5 +170,27 @@ export function AppearancePanel() {
       </div>
       {s.themeProblem && <div className="prob">{s.themeProblem}</div>}
     </div>
+  );
+}
+
+/** A light and a dark preview: paper, ink, highlighter and four syntax colours. */
+function Swatch({ theme }: { theme: Theme }) {
+  return (
+    <span className="sw">
+      {(["light", "dark"] as const).map((mode) => {
+        const t = resolveTokens(theme[mode]);
+        return (
+          <span key={mode} style={{ background: t.paper }}>
+            <i style={{ background: t.ink, width: "70%" }} />
+            <i style={{ background: t.highlighter, width: "40%" }} />
+            <em>
+              {["keyword", "string", "number", "type"].map((k) => (
+                <b key={k} style={{ background: t[k] }} />
+              ))}
+            </em>
+          </span>
+        );
+      })}
+    </span>
   );
 }
