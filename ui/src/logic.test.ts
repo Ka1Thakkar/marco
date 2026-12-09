@@ -128,3 +128,25 @@ it("bounds large source diffs and rejects malformed optional theme colors", () =
       .length,
   ).toBeGreaterThan(0);
 });
+it("marks a write as changed when only the code that makes it was edited", () => {
+  const transition = {
+    initial: true,
+    from: [],
+    to: ["draft"],
+    trigger: "create",
+    write: { file: "a.ts", line: 1 },
+    guards: [],
+    provenance: { confidence: "high" },
+  };
+  const graph = (hash: string) => ({
+    nodes: [{ id: "fn:a.ts:create", attrs: { hash } }],
+    stateMachines: [{ name: "book", states: [{ value: "draft" }], transitions: [transition] }],
+  });
+  const model = (b: string, h: string) =>
+    buildModel({ ...graph(h), compare: { base: graph(b), head: "self" } } as unknown as Graph, "compare");
+  const edited = model("1", "2").machines[0].transitions[0];
+  expect(edited.diff).toBe("chg");
+  expect(edited.edited).toBe(true);
+  expect(model("1", "2").changes[0].text).toContain("create edited");
+  expect(model("1", "1").machines[0].transitions[0].diff).toBeFalsy();
+});

@@ -53,6 +53,8 @@ export interface Transition {
   diff?: Diff;
   was?: Transition;
   moved?: boolean;
+  /** In compare mode: the same move, but the code that makes it was edited. */
+  edited?: boolean;
 }
 export interface State {
   value: string;

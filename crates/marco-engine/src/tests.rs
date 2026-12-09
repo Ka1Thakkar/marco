@@ -1195,3 +1195,17 @@ fn ipc_tauri_and_trpc_link_across_processes() {
     assert!(serves.iter().any(|(from, _)| *from == "endpoint:trpc:books.finish"), "{serves:?}");
     assert!(!g.nodes.iter().any(|n| n.id == "endpoint:tauri:helper"));
 }
+
+#[test]
+fn functions_carry_a_fingerprint_of_their_code() {
+    let types = r#"export type Order = { status: "open" | "paid" };"#;
+    let hash = |code: String| {
+        let g = index_sources(&[("types.ts", types), ("orders.ts", &code)], &[]).unwrap();
+        g.nodes.iter().find(|n| n.id == "fn:orders.ts:pay").and_then(|n| n.attrs.get("hash")).cloned()
+    };
+    let src = |body: &str| format!("import type {{ Order }} from \"./types\";\nfunction pay(o: Order) {{ {body} }}\n");
+    let one = hash(src(r#"if (o.status === "open") { o.status = "paid"; }"#)).expect("a writer has a hash");
+    assert_eq!(hash(src(r#"if (o.status === "open") {   o.status  =  "paid"; }"#)), Some(one.clone()), "whitespace does not count");
+    assert_eq!(hash(format!("\n\n{}", src(r#"if (o.status === "open") { o.status = "paid"; }"#))), Some(one.clone()), "moving does not count");
+    assert_ne!(hash(src(r#"if (o.status === "open") { audit(o); o.status = "paid"; }"#)), Some(one), "an edit does");
+}

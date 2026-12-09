@@ -83,7 +83,7 @@ export function Inspector({ machine }: { machine: Machine }) {
             )}
             {t.was && (
               <div className="was">
-                was {t.was.from.join(", ")} in {t.was.trigger}
+                {t.edited ? `${t.trigger} was edited; open the diff to see how` : `was ${t.was.from.join(", ")} in ${t.was.trigger}`}
               </div>
             )}
             <div className="meta">

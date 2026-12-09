@@ -88,6 +88,14 @@ it("marks what a change added and removed, matching edges by kind and ends", () 
   expect(added.nodes.find((n) => n.id === "fn:convex/books.ts:mutation:finish > handler")?.diff).toBe("chg");
   expect(added.nodes.find((n) => n.id === "domain:convex:books.status")?.diff).toBe("chg");
   expect(added.nodes.find((n) => n.id === "fn:ui.tsx:Card")?.diff).toBe(null);
+  // A function in both whose code was edited is changed.
+  const hashed = (h: string) => {
+    const g = graph();
+    g.nodes = g.nodes.map((n) => (n.id === "fn:ui.tsx:Card" ? { ...n, attrs: { hash: h } } : n));
+    return flowOf(g, "domain:convex:books.status");
+  };
+  expect(flowDiff(hashed("a"), hashed("b")).nodes.find((n) => n.id === "fn:ui.tsx:Card")?.diff).toBe("chg");
+  expect(flowDiff(hashed("a"), hashed("a")).nodes.find((n) => n.id === "fn:ui.tsx:Card")?.diff).toBe(null);
   // An edge in both whose confidence changed is changed.
   const unsure = flowOf(graph(), "domain:convex:books.status");
   unsure.edges[0] = { ...unsure.edges[0], confidence: "low" };

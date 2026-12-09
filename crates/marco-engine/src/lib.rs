@@ -115,5 +115,6 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("flow");
     ui::append(&mut graph, &ws.files, &facts, &calls, &domains);
     lap("ui");
+    flow::fingerprint(&mut graph, &ws.files);
     Ok(graph)
 }

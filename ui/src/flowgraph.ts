@@ -17,6 +17,8 @@ export interface FlowNode {
   kind: string;
   layer: Layer;
   location?: Location;
+  /** Fingerprint of the code, for functions: a change means the body was edited. */
+  hash?: string;
   diff?: Diff;
 }
 export interface FlowEdge {
@@ -130,6 +132,7 @@ export function flowOf(graph: Graph, domain: string, limit = 80): Flow {
         kind,
         layer: layerOf(id, kind),
         location: n?.locations[0],
+        hash: n?.attrs?.hash === undefined ? undefined : String(n.attrs.hash),
       };
     }),
     edges,
@@ -155,11 +158,16 @@ export function flowDiff(base: Flow, head: Flow): Flow {
     }),
     ...base.edges.filter((e) => !headEdges.has(e.key)).map((e) => ({ ...e, diff: "rem" as Diff })),
   ];
-  // A node in both changed when something it connects to was added or removed.
+  // A node in both changed when its code was edited, or something it connects
+  // to was added or removed.
+  const edited = (n: FlowNode) => {
+    const was = baseNodes.get(n.id)?.hash;
+    return was !== undefined && n.hash !== undefined && was !== n.hash;
+  };
   const touched = new Set(edges.filter((e) => e.diff === "add" || e.diff === "rem").flatMap((e) => [e.from, e.to]));
   return {
     nodes: [
-      ...head.nodes.map((n) => ({ ...n, diff: !baseNodes.has(n.id) ? ("add" as Diff) : touched.has(n.id) ? ("chg" as Diff) : null })),
+      ...head.nodes.map((n) => ({ ...n, diff: !baseNodes.has(n.id) ? ("add" as Diff) : touched.has(n.id) || edited(n) ? ("chg" as Diff) : null })),
       ...base.nodes.filter((n) => !headNodes.has(n.id)).map((n) => ({ ...n, diff: "rem" as Diff })),
     ],
     edges,

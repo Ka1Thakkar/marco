@@ -277,3 +277,35 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, dom
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
 }
+
+/// Record a fingerprint of each function's code (`hash`), so a comparison can
+/// tell a function whose body changed from one that only moved. Whitespace is
+/// collapsed first; the hash is FNV-1a, stable across runs and builds.
+pub(crate) fn fingerprint(graph: &mut Graph, files: &[SourceFile]) {
+    let by_rel: HashMap<&str, &SourceFile> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+    for n in graph.nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Function | NodeKind::UiComponent)) {
+        let Some(l) = n.locations.first() else { continue };
+        let Some(file) = by_rel.get(l.file.as_str()) else { continue };
+        let point = tree_sitter::Point { row: l.line.saturating_sub(1), column: l.column.saturating_sub(1) };
+        // The function around the location, as `owner` picks it: the innermost.
+        let mut cur = file.tree_root().descendant_for_point_range(point, point);
+        while let Some(n) = cur.filter(|n| !is_function(*n)) {
+            cur = n.parent();
+        }
+        let Some(function) = cur else { continue };
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let mut mix = |c: u8| hash = (hash ^ c as u64).wrapping_mul(0x100000001b3);
+        let mut space = false;
+        for b in text(function, &file.text).bytes() {
+            if b.is_ascii_whitespace() {
+                space = true;
+                continue;
+            }
+            if std::mem::take(&mut space) {
+                mix(b' ');
+            }
+            mix(b);
+        }
+        n.attrs.insert("hash".into(), json!(format!("{hash:016x}")));
+    }
+}

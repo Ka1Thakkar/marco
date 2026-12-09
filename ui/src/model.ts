@@ -147,6 +147,15 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
     new Map<string, Machine>(g.stateMachines.map((m) => [m.name, m]));
   const H = byName(head),
     B = byName(base);
+  // Fingerprints of each function's code, to spot a write whose code was edited.
+  const hashes = (g: Graph) => new Map((g.nodes ?? []).filter((n) => n.attrs?.hash).map((n) => [n.id, String(n.attrs!.hash)]));
+  const hashH = hashes(head),
+    hashB = hashes(base);
+  const edited = (t: Transition, was: Transition) => {
+    const a = hashB.get(`fn:${was.write.file}:${was.trigger}`),
+      b = hashH.get(`fn:${t.write.file}:${t.trigger}`);
+    return a !== undefined && b !== undefined && a !== b;
+  };
   // Identity survives file moves because it is the machine's name (type or table + field).
   // A renamed machine falls back to an identical set of states.
   const sig = (m: Machine) =>
@@ -213,6 +222,10 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
       ) {
         x.diff = "chg";
         x.was = was;
+      } else if (edited(t, was)) {
+        x.diff = "chg";
+        x.was = was;
+        x.edited = true;
       }
       m.transitions.push(x);
     }
@@ -345,6 +358,8 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
           kind: t.diff!,
           text: t.moved
             ? `Write of ${t.to.join(", ")} moved to ${label(t)}`
+            : t.edited
+              ? `${label(t)} edited; it still moves ${t.initial ? "start" : t.from.join(", ")} → ${t.to.join(", ")}`
             : `${t.initial ? "start" : t.from.map((f) => (f === "*" ? "any" : f)).join(", ")} → ${t.to.join(", ")} (${label(t)}) ${t.diff === "add" ? "added" : t.diff === "rem" ? "removed" : "changed"}`,
           target: { t },
           t,
