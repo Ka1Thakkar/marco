@@ -7,9 +7,6 @@ interface Window {
         args?: Record<string, unknown>,
       ): Promise<T>;
     };
-    window: {
-      getCurrentWindow(): { isFullscreen(): Promise<boolean> };
-    };
     dialog: {
       open(options: {
         directory: boolean;

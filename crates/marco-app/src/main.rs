@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use marco_graph::Graph;
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::{Manager, State};
 
 /// Files larger than this are not sent to the page.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
@@ -169,6 +169,22 @@ fn save_shortcuts(overrides: Value) -> Result<(), String> {
     config::save_shortcuts(&path, &overrides)
 }
 
+/// On macOS the toolbar leaves room for the window buttons, except in full
+/// screen, where macOS hides them. The window reports full screen reliably
+/// only from here: the page's own resize events arrive before it changes.
+fn window_buttons(window: tauri::Window) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let full = window.is_fullscreen().unwrap_or(false);
+    if let Some(page) = window.app_handle().get_webview_window(window.label()) {
+        let _ = page.eval(format!(
+            "document.documentElement.classList.toggle('mac-window', {})",
+            !full
+        ));
+    }
+}
+
 fn main() {
     let root = std::env::args_os().nth(1).map(PathBuf::from);
     tauri::Builder::default()
@@ -176,6 +192,12 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .manage(Mutex::new(Workspace { root, dataset: None }))
         .invoke_handler(tauri::generate_handler![workspace, open_workspace, refs, compare, shortcuts, save_shortcuts])
+        .on_page_load(|webview, _| window_buttons(webview.window()))
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(_) = event {
+                window_buttons(window.clone());
+            }
+        })
         .run(tauri::generate_context!())
         .expect("marco failed to start");
 }
