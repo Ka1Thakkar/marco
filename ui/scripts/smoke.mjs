@@ -117,7 +117,7 @@ try {
   await page.locator('[data-flow="scenarios"]').click();
   await page.locator('[data-walk="start"]').click();
   await page.locator("[data-scenario]").first().click();
-  await page.locator(".timeline").waitFor();
+  await page.locator(".scrub input").waitFor();
   await page.keyboard.press("Escape");
   const initialWidth = await page
     .locator(".canvas")
@@ -172,17 +172,27 @@ try {
   assert.equal(await page.locator(".flowview .fn.sel").count(), 1);
   await page.locator(".flowview").screenshot({ path: resolve(screenshots, "flow.png") });
   console.log("Walking a flow route");
-  await page.locator('.flowview [data-fwalk="start"]').click();
+  await page.locator('.flowview [data-walk="start"]').click();
   assert.equal(await page.locator(".flowview .fn.sel").count(), 1, "the walk starts on one node");
-  const first = await page.locator(".flowwalk .what b").textContent();
-  await page.locator('.flowview [data-fstep="1"]').click();
-  assert.notEqual(await page.locator(".flowwalk .what b").textContent(), first, "a step says what happens next");
+  const first = await page.locator(".flowwalk .what").textContent();
+  await page.locator('.flowview [data-step="1"]').click();
+  assert.notEqual(await page.locator(".flowwalk .what").textContent(), first, "a step says what happens next");
   assert.ok((await page.locator(".flowview .fe.on").count()) >= 1, "the walked call is lit");
-  const at = await page.locator(".flowwalk .what .n").textContent();
+  const at = await page.locator(".flowwalk .count").textContent();
   await page.keyboard.press("]");
-  assert.notEqual(await page.locator(".flowwalk .what .n").textContent(), at, "] steps the flow walk");
-  await page.locator('.flowview [data-fwalk="end"]').click();
-  assert.equal(await page.locator(".flowwalk .timeline").count(), 0);
+  assert.notEqual(await page.locator(".flowwalk .count").textContent(), at, "] steps the flow walk");
+  // Play, then scrub: dragging pauses and lands on the chosen step.
+  await page.locator('.flowview [data-walk="play"]').click();
+  assert.equal(await page.locator('.flowview [data-walk="play"]').getAttribute("aria-label"), "Pause");
+  await page.locator(".flowwalk .scrub input").fill("0");
+  assert.equal(await page.locator('.flowview [data-walk="play"]').getAttribute("aria-label"), "Play", "scrubbing pauses");
+  assert.match(await page.locator(".flowwalk .count").textContent(), /^1\//);
+  await page.locator(".flowwalk .stop").last().click();
+  assert.equal(await page.locator(".flowwalk .stop.cur").count(), 1);
+  await page.locator('.flowview [data-walk="speed"]').click();
+  assert.equal(await page.locator('.flowview [data-walk="speed"]').textContent(), "2×");
+  await page.locator('.flowview [data-walk="end"]').click();
+  assert.equal(await page.locator(".flowwalk .scrub").count(), 0);
   await page.locator('.flowview [data-view="states"]').click();
   await page.locator(".cl").first().waitFor();
   await page.locator(".flowlink").first().click();

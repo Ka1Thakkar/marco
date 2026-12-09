@@ -55,6 +55,8 @@ export interface AppState {
   /** A walk along one flow route: which route, and the current step. */
   flowWalk: { route: number; i: number } | null;
   playing: boolean;
+  /** Playback speed of walks: 0.5, 1 or 2. */
+  speed: number;
   ci: number | null;
 }
 export function initialState(): AppState {
@@ -97,6 +99,7 @@ export function initialState(): AppState {
     walk: null,
     flowWalk: null,
     playing: false,
+    speed: 1,
     ci: null,
   };
 }

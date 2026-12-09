@@ -167,13 +167,6 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .choices button:hover { background: var(--hover); color: var(--acc); }
 .choices button small { color: var(--faint); margin-left: 6px; font-family: var(--ui); font-size: 11.5px; }
 .choices button.add { color: var(--add); } .choices button.rem { color: var(--rem); text-decoration: line-through; }
-.timeline { display: flex; align-items: flex-start; overflow-x: auto; padding: 8px 18px 8px; border-top: 1px solid var(--line2); }
-.timeline .tick { display: flex; flex-direction: column; align-items: center; gap: 4px; border: 0; background: none; padding: 0; min-width: 0; }
-.timeline .tick i { width: 9px; height: 9px; background: var(--panel); border: 1.5px solid var(--nline); display: block; }
-.timeline .tick.done i { background: var(--acc); border-color: var(--acc); }
-.timeline .tick.cur i { background: var(--acc); border-color: var(--acc); outline: 3px solid var(--acc-soft); }
-.timeline .tick span { font: 11px var(--mono); color: var(--muted); white-space: nowrap; } .timeline .tick.cur span { color: var(--acc); }
-.timeline .bar { height: 1.5px; flex: 1; min-width: 28px; background: var(--line); margin-top: 4px; cursor: pointer; } .timeline .bar.done { background: var(--acc); }
 .scn { padding: 6px 10px 0 18px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--line2); }
 
 /* inspector */
@@ -231,7 +224,6 @@ pre.json .note { color: var(--add); }
 .seg button.on, .ptabs button.on { box-shadow: inset 0 -3px var(--mark); }
 a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--acc) 35%, transparent); text-underline-offset: 2px; }
 .crumb.cur { color: var(--ink); background: var(--mark); } [data-scheme-dark] .crumb.cur { color: var(--mark-ink); }
-.timeline .tick.done i, .timeline .tick.cur i { background: var(--mark); border-color: var(--ink); } .timeline .bar.done { background: var(--ink); }
 .src .l.hit { box-shadow: inset 3px 0 var(--mark); }
 .cl rect.frame { stroke-opacity: .8; }
 .st.sel rect.in { stroke: var(--mark-ink); }
@@ -361,7 +353,7 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .views button { border: 0; background: none; padding: 2px 10px; font: 12px var(--ui); color: var(--muted); }
 .views button + button { border-left: 1px solid var(--line); }
 .views button:hover { color: var(--ink); background: var(--hover); }
-.views button.on { color: var(--acc-ink); background: var(--acc); }
+.views button.on { color: var(--mark-ink); background: var(--mark); }
 .crumbs .note { color: var(--faint); font-family: var(--ui); margin-left: 10px; }
 .flowview .empty { position: absolute; z-index: 1; top: 44px; left: 50%; transform: translateX(-50%); max-width: 420px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); color: var(--muted); font-size: 12.5px; }
 .lane rect { fill: var(--panel); fill-opacity: .55; stroke: var(--line); }
@@ -373,7 +365,7 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .fn.endpoint rect { stroke-dasharray: 4 3; }
 .fn.state rect { fill: var(--panel); stroke-width: 1.4; }
 .fn:hover rect { stroke: var(--acc); }
-.fn.sel rect { fill: var(--acc); stroke: var(--acc); } .fn.sel text { fill: var(--acc-ink); }
+.fn.sel rect { fill: var(--mark); stroke: var(--ink); stroke-width: 1.6; } .fn.sel text { fill: var(--mark-ink); font-weight: 500; }
 .fn.add rect { stroke: var(--add); stroke-width: 1.8; } .fn.add text { fill: var(--add); }
 .fn.rem rect { stroke: var(--rem); stroke-dasharray: 3 3; } .fn.rem text { fill: var(--rem); text-decoration: line-through; }
 .fe path { fill: none; stroke: var(--eline); stroke-width: 1.2; }
@@ -382,16 +374,45 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .fe.mirrors path { stroke-dasharray: 6 4; }
 .fe.low path { stroke-opacity: .55; }
 .fe text { fill: var(--muted); font: 10.5px var(--ui); paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; }
-.fe.on path { stroke: var(--acc); stroke-width: 1.8; } .fe.on text { fill: var(--acc); }
+.fe.on path { stroke: var(--ink); stroke-width: 2.2; } .fe.on text { fill: var(--ink); }
 .fe.add path { stroke: var(--add); stroke-width: 1.6; } .fe.add text { fill: var(--add); }
 .fe.rem path { stroke: var(--rem); stroke-dasharray: 4 4; } .fe.rem text { fill: var(--rem); }
 .it .meta .flowlink { margin-left: auto; border: 0; background: none; color: var(--acc); padding: 0 2px; }
 .it .meta .flowlink:hover { text-decoration: underline; }
 
 /* flow walk */
-.fn.walked rect { stroke: var(--acc); stroke-width: 1.8; }
-.fn.dim, .fe.dim { opacity: .25; }
+.fn.walked rect { fill: var(--acc-soft); stroke: var(--ink); stroke-width: 1.4; }
+.fn.dim, .fe.dim { opacity: .3; }
+.fn, .fe { transition: opacity .15s; }
 .flowwalk .routes { max-width: 40%; height: 26px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--ink); font: 12px var(--ui); padding: 0 6px; }
-.flowwalk .timeline { gap: 8px; }
-.flowwalk .timeline .tick { flex: 1 1 0; min-width: 0; }
-.flowwalk .timeline .tick span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+
+/* walk controls, shared by the state and flow walks */
+.walkbar .ctl { gap: 4px; }
+.walkbar .btn.icon { width: 28px; padding: 0; justify-content: center; }
+.walkbar .btn[disabled] { opacity: .35; pointer-events: none; }
+.walkbar .btn.play { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); border-radius: 50%; }
+.walkbar .btn.play:hover { filter: brightness(1.05); background: var(--mark); }
+.walkbar .count { font: 500 12px var(--mono); color: var(--ink); padding: 0 6px 0 8px; white-space: nowrap; }
+.walkbar .count span { color: var(--faint); }
+.walkbar .what.hint { color: var(--muted); }
+.walkbar .speed { font: 12px var(--mono); color: var(--muted); min-width: 34px; justify-content: center; }
+.walkbar .modes { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; margin-left: 6px; }
+.walkbar .modes button { border: 0; background: none; padding: 4px 10px; font: 12px var(--ui); color: var(--muted); }
+.walkbar .modes button + button { border-left: 1px solid var(--line); }
+.walkbar .modes button.on { background: var(--hover); color: var(--ink); }
+.walkbar .routes { max-width: 220px; flex: none; height: 28px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--ink); font: 12px var(--ui); padding: 0 6px; }
+.scrub { position: relative; padding: 2px 16px 8px; border-top: 1px solid var(--line2); }
+.scrub input[type="range"] { display: block; width: 100%; height: 18px; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; cursor: pointer; }
+.scrub input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--acc) calc(var(--at) * 100%), var(--line) 0); }
+.scrub input[type="range"]::-moz-range-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--acc) calc(var(--at) * 100%), var(--line) 0); }
+.scrub input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -5px; border-radius: 50%; background: var(--mark); border: 1.5px solid var(--ink); }
+.scrub input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--mark); border: 1.5px solid var(--ink); }
+.scrub input[type="range"]:focus-visible { outline: none; }
+.scrub input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--acc-soft); }
+.scrub .stops { position: relative; height: 16px; margin: 0 7px; }
+.scrub .stop { position: absolute; top: 0; transform: translateX(-50%); max-width: calc(200% / var(--n) - 4px); border: 0; background: none; padding: 0 2px; font: 11px var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scrub .stop:first-child { transform: none; max-width: calc(100% / var(--n)); }
+.scrub .stop:last-child { transform: translateX(-100%); max-width: calc(100% / var(--n)); }
+.scrub .stop:hover { color: var(--ink); }
+.scrub .stop.done { color: var(--muted); }
+.scrub .stop.cur { color: var(--mark-ink); background: var(--mark); font-weight: 500; max-width: none; z-index: 1; }

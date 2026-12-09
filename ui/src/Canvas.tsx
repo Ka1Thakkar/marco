@@ -47,8 +47,12 @@ export const Canvas = forwardRef<
   return (
     <div className="canvas">
       <div className="crumbs">
-        <button onClick={() => fit()}>Workspace</button> /{" "}
+        <button className="crumb" onClick={() => fit()}>
+          Workspace
+        </button>
+        <span className="sepa">/</span>
         <button
+          className="crumb cur"
           onClick={() =>
             fit(
               s.machine ??

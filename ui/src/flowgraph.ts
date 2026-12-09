@@ -197,15 +197,6 @@ const GUTTER = 120,
   BETWEEN = 46;
 export const FLOW_NODE_H = NODE_H;
 
-/** Only the nodes in `keep`, and the edges between them. */
-export function subflow(flow: Flow, keep: Set<string>): Flow {
-  return {
-    nodes: flow.nodes.filter((n) => keep.has(n.id)),
-    edges: flow.edges.filter((e) => keep.has(e.from) && keep.has(e.to)),
-    truncated: flow.truncated,
-  };
-}
-
 /**
  * One band per layer that has nodes, wrapped onto more lines when it is wider
  * than `maxWidth`. Within a layer, nodes are ordered by the mean position of

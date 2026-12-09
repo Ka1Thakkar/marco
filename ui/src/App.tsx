@@ -23,7 +23,7 @@ import {
   scenarios,
   type WalkStep,
 } from "./walk";
-import { WalkBar } from "./WalkBar";
+import { WalkBar, stepDelay } from "./WalkBar";
 function normalize(g: Graph): Graph {
   return {
     ...g,
@@ -245,7 +245,7 @@ export function App() {
   }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow]);
   useEffect(() => {
     if (!s.playing || s.view === "flow") return;
-    const timer = setInterval(() => step(1), 1100);
+    const timer = setInterval(() => step(1), stepDelay(s.speed));
     return () => clearInterval(timer);
   });
   if (s.error && !s.dataset)

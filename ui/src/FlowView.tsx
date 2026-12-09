@@ -11,12 +11,12 @@ import {
   layoutFlow,
   pathThrough,
   stepText,
-  subflow,
   type Flow,
   type FlowRoute,
 } from "./flowgraph";
 import { Icon } from "./Icon";
 import { useStore } from "./store";
+import { WalkControls, stepDelay } from "./WalkBar";
 import type { Graph, Machine } from "./types";
 
 /** Switch the canvas between the machines and the flow into the picked one. */
@@ -58,9 +58,11 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
   const { s, dispatch } = useStore();
   const { svg, world, zoom, fitBox, handlers } = useCamera(".fn");
   const all = useMemo(() => machineFlow(graph, machine, s.mode), [graph, machine, s.mode]);
-  // A focus (from "Show flow" or a click) narrows the view to the paths through it.
+  // A focus (from "Show flow" or a click) lights the paths through it and fades
+  // the rest; the layout never changes, so nothing moves under the pointer.
+  const flow = all;
   const focus = s.flowFocus && all.nodes.some((n) => n.id === s.flowFocus) ? s.flowFocus : null;
-  const flow = useMemo(() => (focus ? subflow(all, pathThrough(all, focus)) : all), [all, focus]);
+  const lit = useMemo(() => (focus ? pathThrough(all, focus) : null), [all, focus]);
   const L = useMemo(() => layoutFlow(flow), [flow]);
   const focusName = focus ? all.nodes.find((n) => n.id === focus)?.name : null;
   const clearFocus = () => dispatch({ type: "patch", value: { flowFocus: null, flowWalk: null, playing: false } });
@@ -120,9 +122,9 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
   useEffect(fit, [L]);
   useEffect(() => {
     if (!s.playing) return;
-    const timer = setInterval(() => latest.current.stepBy(1), 1100);
+    const timer = setInterval(() => latest.current.stepBy(1), stepDelay(s.speed));
     return () => clearInterval(timer);
-  }, [s.playing]);
+  }, [s.playing, s.speed]);
 
   const only = flow.nodes.length <= 1;
   return (
@@ -177,8 +179,11 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
               b = L.placed.get(e.to);
             if (!a || !b) return null;
             const p = flowPath(a, b);
-            const on = route ? walked.keys.has(e.key) : focus !== null && (e.from === focus || e.to === focus);
-            const off = route !== null && !(walked.on.has(e.from) && walked.on.has(e.to) && route.steps.some((st) => st.type === "edge" && st.key === e.key));
+            const onPath = lit !== null && lit.has(e.from) && lit.has(e.to);
+            const on = route ? walked.keys.has(e.key) : onPath;
+            const off = route
+              ? !route.steps.some((st) => st.type === "edge" && st.key === e.key)
+              : lit !== null && !onPath;
             const marker = s.mode === "compare" && e.diff ? e.diff : on ? "on" : "n";
             return (
               <g
@@ -198,7 +203,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
           {[...L.placed.values()].map(({ node, x, y, w, text }) => (
             <g
               key={node.id}
-              className={`fn ${node.layer} ${s.flowFocus === node.id && !route ? "sel" : ""} ${s.mode === "compare" ? (node.diff ?? "") : ""} ${route ? (current?.type === "node" && current.id === node.id ? "sel" : walked.ids.has(node.id) ? "walked" : walked.on.has(node.id) ? "" : "dim") : ""}`}
+              className={`fn ${node.layer} ${s.flowFocus === node.id && !route ? "sel" : ""} ${s.mode === "compare" ? (node.diff ?? "") : ""} ${route ? (current?.type === "node" && current.id === node.id ? "sel" : walked.ids.has(node.id) ? "walked" : walked.on.has(node.id) ? "" : "dim") : lit && !lit.has(node.id) ? "dim" : ""}`}
               data-node={node.id}
               onClick={() =>
                 dispatch({
@@ -229,10 +234,8 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
           flow={flow}
           routes={routes}
           walk={walk}
-          playing={s.playing}
           start={startWalk}
           go={goTo}
-          play={() => dispatch({ type: "patch", value: { playing: !s.playing } })}
           end={() => dispatch({ type: "patch", value: { flowWalk: null, playing: false } })}
         />
       )}
@@ -245,87 +248,52 @@ function FlowWalkBar({
   flow,
   routes,
   walk,
-  playing,
   start,
   go,
-  play,
   end,
 }: {
   flow: Flow;
   routes: FlowRoute[];
   walk: { route: number; i: number } | null;
-  playing: boolean;
   start: (route: number) => void;
   go: (route: number, i: number) => void;
-  play: () => void;
   end: () => void;
 }) {
   const r = walk?.route ?? 0;
   const route = routes[r];
   const name = (id: string) => flow.nodes.find((n) => n.id === id)?.name ?? id;
+  const picker = routes.length > 1 && (
+    <select className="routes" aria-label="Path to walk" value={r} onChange={(e) => start(Number(e.target.value))}>
+      {routes.map((rt, i) => (
+        <option key={i} value={i}>
+          {rt.title} · {rt.ids.length} steps
+        </option>
+      ))}
+    </select>
+  );
   return (
     <div className="walkbar flowwalk">
-      <div className="ctl">
-        {!walk ? (
-          <button className="btn pri" data-fwalk="start" onClick={() => start(r)}>
+      {!walk ? (
+        <div className="ctl">
+          <button className="btn pri" data-walk="start" onClick={() => start(r)}>
+            <Icon name="play" />
             Walk through
           </button>
-        ) : (
-          <>
-            <button className="btn" data-fstep="-1" onClick={() => go(r, walk.i - 1)} title="Previous" aria-label="Previous">
-              <Icon name="back" />
-            </button>
-            <button className="btn" data-fstep="1" onClick={() => go(r, walk.i + 1)} title="Next" aria-label="Next">
-              <Icon name="next" />
-            </button>
-            <button className="btn" data-fwalk="play" onClick={play}>
-              <Icon name={playing ? "pause" : "play"} />
-              {playing ? "Pause" : "Play"}
-            </button>
-            <button className="btn" data-fwalk="end" onClick={end} title="End" aria-label="End">
-              <Icon name="close" />
-            </button>
-          </>
-        )}
-        <span className="what">
-          {walk ? (
-            <>
-              <span className="n">
-                {walk.i + 1}/{route.steps.length}
-              </span>
-              <b>{stepText(flow, route.steps[walk.i])}</b>
-            </>
-          ) : (
-            `${routes.length === 1 ? "One path" : `${routes.length} paths`} lead${routes.length === 1 ? "s" : ""} to the state`
-          )}
-        </span>
-        {routes.length > 1 && (
-          <select
-            className="routes"
-            aria-label="Path to walk"
-            value={r}
-            onChange={(e) => start(Number(e.target.value))}
-          >
-            {routes.map((rt, i) => (
-              <option key={i} value={i}>
-                {rt.title} ({rt.ids.length} steps)
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-      {walk && (
-        <div className="timeline">
-          {route.ids.map((id) => {
-            const at = route.steps.findIndex((st) => st.type === "node" && st.id === id);
-            return (
-              <button key={id} className={`tick ${at < walk.i ? "done" : at === walk.i ? "cur" : ""}`} onClick={() => go(r, at)}>
-                <i />
-                <span>{name(id)}</span>
-              </button>
-            );
-          })}
+          {picker}
+          <span className="what hint">
+            {routes.length === 1 ? "One path leads" : `${routes.length} paths lead`} to the state. Each step opens its code.
+          </span>
         </div>
+      ) : (
+        <WalkControls
+          ticks={route.steps.map((st) => (st.type === "node" ? { label: name(st.id), stop: true } : { label: stepText(flow, st), stop: false }))}
+          i={walk.i}
+          seek={(i) => go(r, i)}
+          restart={() => go(r, 0)}
+          end={end}
+          caption={<b>{stepText(flow, route.steps[walk.i])}</b>}
+          extra={picker}
+        />
       )}
     </div>
   );
