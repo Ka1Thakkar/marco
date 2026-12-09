@@ -173,6 +173,8 @@ The healthchecks gap is one write. `sendalerts` sets `down` with a queryset filt
 
 On Netflix Dispatch (`dd2837e8`, not a golden), resolving classes through `from … import` and skipping Alembic revision snapshots were needed before `CaseStatus` and `IncidentStatus` appeared. Dispatch moves cases through Pydantic payloads; `CaseUpdate(status=...)` is read as an update, not a create, following the FastAPI `XCreate`/`XUpdate` naming convention.
 
+Python `str` fields named like a state (`status`, `job_state`, …; annotated `str`, a `CharField`, or a `Column(String)`) follow the Java rule: a machine `Class.field` whose states are the literals and string constants written, kept only with two or more values and a write that moves an existing object. Because such a field accepts any word, a write reaches it only when the written object's class is known (`self`, a typed parameter, a local made from the class). Both Python goldens are unchanged by it.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

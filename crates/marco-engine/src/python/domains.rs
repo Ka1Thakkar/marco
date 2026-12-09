@@ -41,6 +41,8 @@ struct Class<'t> {
 enum Kind {
     Enum(usize),
     Choices(usize),
+    /// A `str` field named like a state, on this class: its states are what it is set to.
+    Open(usize),
 }
 
 struct Index<'t> {
@@ -365,6 +367,14 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                     }
                     match named.as_slice() {
                         [m] => Some(*m),
+                        [] if state_name(&field) && is_str(a, src) => {
+                            machines.push(Machine {
+                                kind: Kind::Open(ci),
+                                domain: new_domain(&format!("{}.{field}", c.name), Realm::Lang("python"), vec![], loc(&files[c.fi], a)),
+                                module: module_of(&files[c.fi].rel),
+                            });
+                            Some(machines.len() - 1)
+                        }
                         _ => None,
                     }
                 }
@@ -415,8 +425,27 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         d.transitions.push(t);
     }
 
+    // A `str` field's states are the values it is given and tested against. It
+    // is a state only with two values and a write that moves an existing object.
+    for m in machines.iter_mut().filter(|m| matches!(m.kind, Kind::Open(_))) {
+        let mut values = m.domain.initial.clone();
+        for t in &m.domain.transitions {
+            for v in t.from.iter().chain(&t.to) {
+                if v != "*" && !values.contains(v) {
+                    values.push(v.clone());
+                }
+            }
+        }
+        m.domain.values = values;
+    }
     // Held only; two machines with one name keep apart by module.
-    let kept: Vec<Machine> = machines.into_iter().filter(|m| !m.domain.holders.is_empty()).collect();
+    let kept: Vec<Machine> = machines
+        .into_iter()
+        .filter(|m| !m.domain.holders.is_empty())
+        .filter(|m| {
+            !matches!(m.kind, Kind::Open(_)) || m.domain.values.len() >= 2 && m.domain.transitions.iter().any(|t| t.kind == WriteKind::Update)
+        })
+        .collect();
     let mut count: HashMap<String, usize> = HashMap::new();
     for m in &kept {
         *count.entry(m.domain.name.clone()).or_default() += 1;
@@ -490,6 +519,21 @@ fn state(ix: &Index, m: &Machine, n: Node, fi: usize, class: Option<usize>) -> O
                 return None;
             }
             text(n.child_by_field_name("attribute")?, src).to_string()
+        }
+        // Any word written: a literal or a string constant.
+        Kind::Open(owner) => {
+            let v = match n.kind() {
+                "string" => string(n, src)?,
+                "identifier" => ix.constant(fi, class, text(n, src)).or_else(|| ix.constant(fi, Some(owner), text(n, src)))?,
+                "attribute" => {
+                    let attr = text(n.child_by_field_name("attribute")?, src);
+                    let object = n.child_by_field_name("object")?;
+                    let on = (object.kind() == "identifier").then(|| ix.class(text(object, src), fi)).flatten();
+                    on.and_then(|c| ix.constant(fi, Some(c), attr))?
+                }
+                _ => return None,
+            };
+            return word(&v).then_some(v);
         }
         // `"paused"`, `STATUS_DONE`, `self.STATUS_DONE`, `TaskState.STATUS_DONE`
         Kind::Choices(owner) => match n.kind() {
@@ -667,7 +711,7 @@ impl Writes<'_, '_> {
                     _ => None,
                 };
                 if let Some(v) = values {
-                    return Some(if method == "exclude" { complement(m, &v) } else { v });
+                    return if method == "exclude" { complement(m, &v) } else { Some(v) };
                 }
             }
             cur = function.child_by_field_name("object")?;
@@ -708,6 +752,10 @@ impl Writes<'_, '_> {
             .into_iter()
             .filter(|&h| {
                 let m = &self.machines[self.held[h].machine];
+                // A `str` field takes any word: only its own object's class can name it.
+                if matches!(m.kind, Kind::Open(_)) {
+                    return false;
+                }
                 state(self.ix, m, value, fi, class).is_some()
                     || matches!(value.kind(), "identifier" | "conditional_expression") && {
                         enclosing(value, "function_definition").is_some_and(|f| !self.values(fi, value, m, class, f).is_empty())
@@ -1011,8 +1059,10 @@ impl Writes<'_, '_> {
             match p.kind() {
                 "if_statement" | "elif_clause" if p.child_by_field_name("consequence").is_some_and(|c| c.id() == cur.id()) => {
                     let cond = p.child_by_field_name("condition")?;
-                    if let Some(t) = self.tested(fi, cond, target, m, class).filter(|t| t.then && fresh(cond)) {
-                        return Some((if t.negated { complement(m, &t.values) } else { t.values }, cond));
+                    if let Some(t) = self.tested(fi, cond, target, m, class).filter(|t| t.then && fresh(cond))
+                        && let Some(from) = if t.negated { complement(m, &t.values) } else { Some(t.values) }
+                    {
+                        return Some((from, cond));
                     }
                 }
                 "else_clause" => {
@@ -1020,8 +1070,9 @@ impl Writes<'_, '_> {
                         && named_children(i).iter().filter(|c| c.kind() == "elif_clause").count() == 0
                         && let Some(cond) = i.child_by_field_name("condition")
                         && let Some(t) = self.tested(fi, cond, target, m, class).filter(|t| t.otherwise && fresh(cond))
+                        && let Some(from) = if t.negated { Some(t.values) } else { complement(m, &t.values) }
                     {
-                        return Some((if t.negated { t.values } else { complement(m, &t.values) }, cond));
+                        return Some((from, cond));
                     }
                 }
                 "block" => {
@@ -1034,8 +1085,10 @@ impl Writes<'_, '_> {
                             continue;
                         }
                         let Some(cond) = s.child_by_field_name("condition") else { continue };
-                        if let Some(t) = self.tested(fi, cond, target, m, class).filter(|t| t.otherwise && fresh(cond)) {
-                            return Some((if t.negated { t.values } else { complement(m, &t.values) }, cond));
+                        if let Some(t) = self.tested(fi, cond, target, m, class).filter(|t| t.otherwise && fresh(cond))
+                            && let Some(from) = if t.negated { Some(t.values) } else { complement(m, &t.values) }
+                        {
+                            return Some((from, cond));
                         }
                     }
                 }
@@ -1127,7 +1180,78 @@ fn union(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
     a
 }
 
-/// Every state of the machine but these.
-fn complement(m: &Machine, values: &[String]) -> Vec<String> {
-    m.domain.values.iter().filter(|v| !values.contains(v)).cloned().collect()
+/// Every state of the machine but these; unknown while a `str` field's states are still being read.
+fn complement(m: &Machine, values: &[String]) -> Option<Vec<String>> {
+    if matches!(m.kind, Kind::Open(_)) {
+        return None;
+    }
+    Some(m.domain.values.iter().filter(|v| !values.contains(v)).cloned().collect())
+}
+
+/// A value that can name a state: a word, not a sentence or a path.
+fn word(v: &str) -> bool {
+    v.len() <= 40 && v.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// A field name that says it holds a state.
+fn state_name(name: &str) -> bool {
+    matches!(name, "status" | "state" | "stage" | "phase") || ["_status", "_state", "_stage", "_phase"].iter().any(|s| name.ends_with(s))
+}
+
+/// A field declared as text: `x: str`, `Optional[str]`, `str | None`,
+/// `Mapped[str]`, `CharField(...)`, `Column(String)` or `Column("name", String(16))`.
+fn is_str(a: Node, src: &str) -> bool {
+    if let Some(t) = a.child_by_field_name("type") {
+        return str_type(&text(t, src).chars().filter(|c| !c.is_whitespace()).collect::<String>());
+    }
+    let Some(call) = a.child_by_field_name("right").filter(|r| r.kind() == "call") else { return false };
+    let function = call.child_by_field_name("function").map(|f| last(text(f, src)).to_string()).unwrap_or_default();
+    match function.as_str() {
+        "CharField" | "TextField" => true,
+        // The type is the first positional argument after an optional column name.
+        "Column" | "mapped_column" => call
+            .child_by_field_name("arguments")
+            .and_then(|args| named_children(args).into_iter().find(|x| !matches!(x.kind(), "keyword_argument" | "string")))
+            .is_some_and(|ty| {
+                let name = text(ty, src).split('(').next().unwrap_or("");
+                matches!(last(name), "String" | "Text" | "Unicode" | "UnicodeText" | "VARCHAR")
+            }),
+        _ => false,
+    }
+}
+
+/// Is an annotation a single string, under `Mapped[...]`, `Optional[...]`, `Final[...]` or `| None`?
+fn str_type(t: &str) -> bool {
+    let t = t.trim_matches('"').trim_matches('\'');
+    for wrapper in ["Mapped[", "Optional[", "Final[", "Annotated["] {
+        if let Some(inner) = t.strip_prefix(wrapper).and_then(|x| x.strip_suffix(']')) {
+            // `Annotated[str, ...]`: the type is the first part.
+            let inner = if wrapper == "Annotated[" { top_level(inner, ',').into_iter().next().unwrap_or("") } else { inner };
+            return str_type(inner);
+        }
+    }
+    let parts: Vec<&str> = match t.strip_prefix("Union[").and_then(|x| x.strip_suffix(']')) {
+        Some(inner) => top_level(inner, ','),
+        None => top_level(t, '|'),
+    };
+    let parts: Vec<&str> = parts.into_iter().filter(|p| *p != "None").collect();
+    matches!(parts.as_slice(), ["str"])
+}
+
+/// Split on a separator outside brackets.
+fn top_level(s: &str, sep: char) -> Vec<&str> {
+    let (mut depth, mut start, mut out) = (0i32, 0, Vec::new());
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            c if c == sep && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
 }

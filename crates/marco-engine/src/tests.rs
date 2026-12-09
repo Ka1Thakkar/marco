@@ -1920,3 +1920,75 @@ def lookalike(job: Job):
     assert!(t.iter().all(|x| x.0 != "unrelated"), "a known class without the field takes no write: {t:?}");
     assert!(t.iter().all(|x| x.0 != "lookalike"), "b.Status is another enum: {t:?}");
 }
+
+#[test]
+fn python_str_fields_written_from_a_closed_set_are_states() {
+    let src = r#"
+from sqlalchemy import Column, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+DONE = "done"
+
+class Run(Base):
+    status = Column(String, default="queued")
+    job_state: Mapped[str] = mapped_column(String(16))
+    label = Column(String)
+
+class Result:
+    status: str = "ok"
+
+class Address:
+    state: str
+
+class Named(Base):
+    status = Column("status", String(16), default="new")
+    phase: Optional[str] = None
+
+class Bag:
+    status: list[str]
+
+def advance(n: Named):
+    n.status = "open"
+    n.phase = "a"
+
+def close(n: Named, b: Bag, obj, ok):
+    n.status = "shut"
+    n.phase = "b"
+    b.status = "one"
+    b.status = "two"
+    obj.status = "running" if ok else "done"
+
+def start(run: Run):
+    if run.status != "queued":
+        raise ValueError()
+    run.status = "running"
+
+def finish(run: Run, ok):
+    run.status = DONE if ok else "failed"
+    run.label = "x"
+
+def report():
+    r = Result()
+    r.status = "partial"
+    return r
+
+def move(a: Address):
+    a.state = "CA"
+"#;
+    let g = index_sources(&[("app/runs.py", src)], &[]).unwrap();
+    let m = machine(&g, "Run.status");
+    assert_eq!(values(m), ["queued", "running", "done", "failed"], "the default, then the values written in order");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = m.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("start", v(&["queued"]), v(&["running"]))), "{t:?}");
+    assert!(t.contains(&("finish", v(&["*"]), v(&["done", "failed"]))), "a module constant and a literal: {t:?}");
+    let names: Vec<&str> = g.state_machines.iter().map(|m| m.name.as_str()).collect();
+    assert!(!names.contains(&"Run.label"), "not named like a state");
+    assert!(!names.contains(&"Run.job_state"), "never written");
+    assert!(!names.contains(&"Result.status"), "only set when made: a label, not a state");
+    assert!(!names.contains(&"Address.state"), "one value is not a set of states");
+    assert_eq!(values(machine(&g, "Named.status")), ["new", "open", "shut"], "a named Column with a sized String");
+    assert_eq!(values(machine(&g, "Named.phase")), ["a", "b"], "Optional[str]");
+    assert!(!names.contains(&"Bag.status"), "a list of strings is not a state");
+    assert!(m.transitions.iter().all(|t| t.trigger != "close"), "an object of unknown class takes no write on a str field");
+}
