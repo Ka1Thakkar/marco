@@ -58,7 +58,11 @@ impl TypeIndex {
             "pair" => write.child_by_field_name("key"),
             _ => None,
         };
-        let Some(property) = property else { return false };
+        property.is_some_and(|p| self.property_matches(file, p, holder, files))
+    }
+
+    /// Whether the compiler resolves this property name to the holder's declaration.
+    pub(crate) fn property_matches(&self, file: &SourceFile, property: Node, holder: &Holder, files: &[SourceFile]) -> bool {
         let Some(symbols) = self.occurrences.get(&(file.rel.clone(), property.start_byte())) else { return false };
         let Some(decl_file) = files.iter().find(|f| f.rel == holder.location.file) else { return false };
         // Holder locations use tree-sitter's one-based UTF-8 byte coordinates.

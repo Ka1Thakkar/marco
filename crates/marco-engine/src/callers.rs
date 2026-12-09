@@ -310,6 +310,14 @@ impl<'a> CallIndex<'a> {
         index
     }
 
+    /// Every resolved call: (caller file, call node, callee file, callee function node).
+    pub(crate) fn resolved(&self) -> impl Iterator<Item = (usize, Node<'a>, usize, Node<'a>)> + '_ {
+        self.calls.iter().map(|c| {
+            let f = &self.functions[c.target];
+            (c.file, c.node, f.file, f.node)
+        })
+    }
+
     fn resolve(&self, file: usize, callee: Node) -> Option<usize> {
         let src = &self.files[file].text;
         let (name, receiver) = match callee.kind() {

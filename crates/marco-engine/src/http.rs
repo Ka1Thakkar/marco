@@ -183,22 +183,6 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
     Some(args(init).first().copied())
 }
 
-fn owner(call: Node<'_>, file: &SourceFile) -> (String, String, marco_graph::Location, NodeKind) {
-    let mut p = call.parent();
-    while let Some(n) = p {
-        if is_function(n) {
-            let name = n
-                .child_by_field_name("name")
-                .or_else(|| n.parent().and_then(|p| p.child_by_field_name("name").or_else(|| p.child_by_field_name("key"))))
-                .map(|n| text(n, &file.text).to_string())
-                .unwrap_or_else(|| "anonymous".into());
-            return (format!("fn:{}:{}@{}", file.rel, name, n.start_byte()), name, loc(file, n), NodeKind::Function);
-        }
-        p = n.parent();
-    }
-    (format!("file:{}", file.rel), file.rel.clone(), loc(file, file.tree_root()), NodeKind::File)
-}
-
 pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.
@@ -301,7 +285,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
         let route = format!("{method} {url}");
         let endpoint = format!("endpoint:http:{route}");
         let location = loc(file, call);
-        let (from, name, definition, kind) = owner(call, file);
+        let (from, name, definition, kind) = crate::flow::owner(call, file, &facts.entries_for(*fi));
         for (id, name, kind, location, attrs) in [
             (from.clone(), name, kind, definition, BTreeMap::new()),
             (

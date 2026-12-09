@@ -684,3 +684,35 @@ fn caller_guard_argument_position_and_local_precedence() {
     assert_eq!(t.from_source, FromSource::Sequence);
     assert_eq!(caller_write(r#"function markPaid(o: Order) { o.status = "paid"; }"#).from, ["*"]);
 }
+
+#[test]
+fn flow_reads_and_calls_lead_to_state() {
+    let types = r#"
+        export type Order = { status: "open" | "paid" | "shipped" };
+    "#;
+    let code = r#"
+        import type { Order } from "./types";
+        function ship(o: Order) { if (o.status === "paid") { o.status = "shipped"; } }
+        function badge(o: Order) { switch (o.status) { case "open": return "a"; case "paid": return "b"; } }
+        function isDone(o: Order) { return ["paid", "shipped"].includes(o.status); }
+        export function checkout(o: Order) { ship(o); log(o); }
+        function log(o: Order) { console.log(o); }
+    "#;
+    let g = index_sources(&[("types.ts", types), ("orders.ts", code)], &[]).unwrap();
+    let edges = |kind: marco_graph::EdgeKind| -> Vec<(String, String)> {
+        let mut v: Vec<_> = g.edges.iter().filter(|e| e.kind == kind).map(|e| (e.from.clone(), e.to.clone())).collect();
+        v.sort();
+        v
+    };
+    let domain = &machine(&g, "Order.status").domain;
+    let reads = edges(marco_graph::EdgeKind::Reads);
+    for f in ["badge", "isDone", "ship"] {
+        assert!(reads.contains(&(format!("fn:orders.ts:{f}"), domain.clone())), "{f} reads: {reads:?}");
+    }
+    let read = g.edges.iter().find(|e| e.from == "fn:orders.ts:badge").unwrap();
+    assert_eq!(read.attrs["values"], json!(["open", "paid"]));
+    // checkout -> ship leads to a write; checkout -> log leads nowhere and is left out.
+    assert_eq!(edges(marco_graph::EdgeKind::Calls), vec![("fn:orders.ts:checkout".to_string(), "fn:orders.ts:ship".to_string())]);
+    // The writer is the same node the transition's writes edge points from.
+    assert!(g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Writes && e.from == "fn:orders.ts:ship"));
+}

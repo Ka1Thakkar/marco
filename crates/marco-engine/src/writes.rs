@@ -537,7 +537,7 @@ struct Attributed<'t> {
 /// How a write was matched to its machine. This, not whether the prior state is
 /// known, sets the transition's confidence.
 #[derive(Debug, Clone)]
-enum Basis {
+pub(crate) enum Basis {
     /// No other machine has this field with these values.
     Only,
     /// The TypeScript compiler resolves this property to the owner declaration.
@@ -555,7 +555,7 @@ enum Basis {
 }
 
 impl Basis {
-    fn confidence(&self) -> Confidence {
+    pub(crate) fn confidence(&self) -> Confidence {
         match self {
             Basis::Type(_) => Confidence::High,
             Basis::Ambiguous(_) => Confidence::Low,
@@ -564,7 +564,7 @@ impl Basis {
         }
     }
 
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Basis::Type(owner) => format!("TypeScript types this value as {owner}"),
             Basis::Only => "the only state machine with this field and value".to_string(),
@@ -577,8 +577,71 @@ impl Basis {
     }
 }
 
+/// What is known about where a write or read of `field` happens.
+pub(crate) struct Evidence<'a> {
+    pub file: &'a SourceFile,
+    pub field: &'a str,
+    pub imports: &'a BTreeSet<String>,
+    /// The type tier resolves the property to this holder.
+    pub typed: &'a dyn Fn(&crate::model::Holder) -> bool,
+    /// Type names written next to the value.
+    pub declared: Option<BTreeSet<String>>,
+}
+
+/// Several domains can allow the same value (`Opening.state` and
+/// `UpdateStatus.state` both allow "failed"). Narrow with the strongest
+/// evidence first: compiler types, a type written next to the value, then the
+/// same file, an import of the owner, the same folder.
+pub(crate) fn narrow(domains: &[Domain], mut candidates: Vec<usize>, e: &Evidence) -> (Vec<usize>, Basis) {
+    let owns = |di: usize, f: &dyn Fn(&crate::model::Holder) -> bool| domains[di].holders.iter().any(|h| h.field == e.field && f(h));
+    let owner = |c: &[usize], f: &dyn Fn(&crate::model::Holder) -> bool| {
+        domains[c[0]].holders.iter().find(|h| h.field == e.field && f(h)).map(|h| h.owner.clone()).unwrap_or_default()
+    };
+    let typed: Vec<usize> = candidates.iter().copied().filter(|&di| owns(di, e.typed)).collect();
+    if typed.len() > 1 {
+        let names = typed.iter().map(|&di| domains[di].name.clone()).collect();
+        return (typed, Basis::Ambiguous(names));
+    }
+    if let [_] = typed[..] {
+        let o = owner(&typed, e.typed);
+        return (typed, Basis::Type(o));
+    }
+    let mut basis = Basis::Only;
+    if candidates.len() > 1
+        && let Some(names) = &e.declared
+    {
+        let in_names = |h: &crate::model::Holder| names.contains(&h.owner);
+        let typed: Vec<usize> = candidates.iter().copied().filter(|&di| owns(di, &in_names)).collect();
+        if !typed.is_empty() {
+            basis = Basis::DeclaredType(owner(&typed, &in_names));
+            candidates = typed;
+        }
+    }
+    let local = |h: &crate::model::Holder| h.location.file == e.file.rel;
+    let imported = |h: &crate::model::Holder| e.imports.contains(&h.owner);
+    let near = |h: &crate::model::Holder| folder(&h.location.file) == folder(&e.file.rel);
+    for (test, kind) in [(&local as &dyn Fn(&crate::model::Holder) -> bool, 0), (&imported, 1), (&near, 2)] {
+        if candidates.len() < 2 {
+            break;
+        }
+        let kept: Vec<usize> = candidates.iter().copied().filter(|&di| owns(di, test)).collect();
+        if !kept.is_empty() {
+            basis = match kind {
+                0 => Basis::SameFile,
+                1 => Basis::Imported(owner(&kept, test)),
+                _ => Basis::SameFolder,
+            };
+            candidates = kept;
+        }
+    }
+    if candidates.len() > 1 {
+        basis = Basis::Ambiguous(candidates.iter().map(|&di| domains[di].name.clone()).collect());
+    }
+    (candidates, basis)
+}
+
 /// Names a file imports: `import { Book as B } from "./x"` gives `Book` and `B`.
-fn imported_names(file: &SourceFile) -> BTreeSet<String> {
+pub(crate) fn imported_names(file: &SourceFile) -> BTreeSet<String> {
     let src = file.text.as_str();
     let mut out = BTreeSet::new();
     walk(file.tree_root(), &mut |n| {
@@ -739,8 +802,13 @@ fn enclosing_positions(node: Node, src: &str) -> Vec<(usize, usize)> {
     out
 }
 
-pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut [Domain], types: &crate::types::TypeIndex) {
-    let calls = crate::callers::CallIndex::new(files);
+pub(crate) fn collect_writes(
+    files: &[SourceFile],
+    facts: &Facts,
+    domains: &mut [Domain],
+    types: &crate::types::TypeIndex,
+    calls: &crate::callers::CallIndex,
+) {
     for (file_idx, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let entries = facts.entries_for(file_idx);
@@ -803,59 +871,15 @@ pub(crate) fn collect_writes(files: &[SourceFile], facts: &Facts, domains: &mut 
             // type, a typed variable, `as` or `satisfies`), then the same file, an
             // import of the owner, the same folder. (SCIP types replace these guesses
             // when an index is available.)
-            let owns = |di: usize, f: &dyn Fn(&crate::model::Holder) -> bool| domains[di].holders.iter().any(|h| h.field == raw.field && f(h));
-            let mut basis = Basis::Only;
-            let typed: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| types.matches(file, raw.node, h, files))).cloned().collect();
-            if !typed.is_empty() {
-                let owner = domains[typed[0].0]
-                    .holders
-                    .iter()
-                    .find(|h| h.field == raw.field && types.matches(file, raw.node, h, files))
-                    .unwrap()
-                    .owner
-                    .clone();
-                candidates = typed;
-                basis = Basis::Type(owner);
-            }
-
-            if candidates.len() > 1
-                && !matches!(basis, Basis::Type(_))
-                && let Some(names) = declared_types(raw.node, src)
-            {
-                let typed: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| names.contains(&h.owner))).cloned().collect();
-                if !typed.is_empty() {
-                    let owner = domains[typed[0].0].holders.iter().find(|h| names.contains(&h.owner)).map(|h| h.owner.clone()).unwrap_or_default();
-                    candidates = typed;
-                    basis = Basis::DeclaredType(owner);
-                }
-            }
-            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
-                let local: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| h.location.file == file.rel)).cloned().collect();
-                if !local.is_empty() {
-                    candidates = local;
-                    basis = Basis::SameFile;
-                }
-            }
-            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
-                let imported: Vec<_> = candidates.iter().filter(|(di, _)| owns(*di, &|h| imports.contains(&h.owner))).cloned().collect();
-                if !imported.is_empty() {
-                    let owner =
-                        domains[imported[0].0].holders.iter().find(|h| imports.contains(&h.owner)).map(|h| h.owner.clone()).unwrap_or_default();
-                    candidates = imported;
-                    basis = Basis::Imported(owner);
-                }
-            }
-            if candidates.len() > 1 && !matches!(basis, Basis::Type(_)) {
-                let near: Vec<_> =
-                    candidates.iter().filter(|(di, _)| owns(*di, &|h| folder(&h.location.file) == folder(&file.rel))).cloned().collect();
-                if !near.is_empty() {
-                    candidates = near;
-                    basis = Basis::SameFolder;
-                }
-            }
-            if candidates.len() > 1 {
-                basis = Basis::Ambiguous(candidates.iter().map(|(di, _)| domains[*di].name.clone()).collect());
-            }
+            let evidence = Evidence {
+                file,
+                field: &raw.field,
+                imports: &imports,
+                typed: &|h| types.matches(file, raw.node, h, files),
+                declared: declared_types(raw.node, src),
+            };
+            let (chosen, basis) = narrow(domains, candidates.iter().map(|(di, _)| *di).collect(), &evidence);
+            candidates.retain(|(di, _)| chosen.contains(di));
             for (di, to) in candidates {
                 let owners: Vec<String> = domains[di].holders.iter().map(|h| h.owner.clone()).collect();
                 let kind = write_kind(raw.node, ctx, src, &owners);

@@ -31,6 +31,12 @@ first run takes minutes on a mid-sized repo; cached runs cost nothing extra. If
 the indexer fails or times out (300 seconds), marco prints one line and falls
 back to syntax attribution.
 
+Besides the machines, the graph records how state moves through the code:
+`writes` edges from the functions that change a state, `reads` edges from the
+functions that test it (`x.status === "paid"`, `switch`, `[...].includes`), and
+`calls` edges on any call path that leads to one of those. Reads are matched to
+a machine the same way writes are, and carry the same confidence and reason.
+
 For live UI development, install the Tauri CLI and run from the app directory:
 
 ```sh

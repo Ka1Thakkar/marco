@@ -8,6 +8,7 @@ mod callers;
 mod domains;
 mod explicit;
 pub mod export;
+mod flow;
 mod http;
 mod model;
 mod recognize;
@@ -62,11 +63,13 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let recognizers = recognize::builtin_for(&ws.npm_dependencies, ws.has_package_json)?;
     let facts = recognize::run(&recognizers, &ws.files);
     let mut domains = domains::discover_domains(&ws.files);
-    writes::collect_writes(&ws.files, &facts, &mut domains, types);
+    let calls = callers::CallIndex::new(&ws.files);
+    writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     shape::attach_shapes(&ws.files, &mut domains);
     domains.extend(explicit::explicit_machines(&ws.files, &facts));
     build::sort_domains(&mut domains);
     let mut graph = build::graph(root, ws.files.len(), facts.recognizers_run.clone(), &domains);
     http::append(&mut graph, &ws.files, &facts);
+    flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);
     Ok(graph)
 }
