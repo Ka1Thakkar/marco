@@ -3,6 +3,7 @@ import { invoke } from "./api";
 import { useAppearance } from "./appearance";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
+import { FlowView } from "./FlowView";
 import { Inspector } from "./Inspector";
 import { ShortcutSheet, useKeyboard } from "./keyboard";
 import { layout } from "./layout";
@@ -294,6 +295,9 @@ export function App() {
             gridTemplateRows: `minmax(0,1fr) ${s.panes.bottom ? "4px " + s.sizes.bottom + "px" : "0 0"}`,
           }}
         >
+          {s.view === "flow" ? (
+            <FlowView ref={canvas} graph={s.dataset!} machine={machine} />
+          ) : (
           <Canvas
             ref={canvas}
             machines={model.machines}
@@ -317,6 +321,7 @@ export function App() {
               }}
             />
           </Canvas>
+          )}
           <Handle name="bottom" />
           <Pane name="bottom">
             <SourcePane machine={machine} />

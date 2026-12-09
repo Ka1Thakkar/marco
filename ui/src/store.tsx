@@ -47,6 +47,10 @@ export interface AppState {
   imported: Theme[];
   themeProblem: string | null;
   flow: string;
+  /** What the canvas shows: the machines, or how state flows to the picked machine. */
+  view: "states" | "flow";
+  /** The flow node a transition's "Show flow" points at, highlighted with its path. */
+  flowFocus: string | null;
   walk: { steps: WalkStep[]; i: number } | null;
   playing: boolean;
   ci: number | null;
@@ -86,6 +90,8 @@ export function initialState(): AppState {
     imported: storage.get("imported", []),
     themeProblem: null,
     flow: params.get("flow") ?? storage.get("flow", "choices"),
+    view: params.get("view") === "flow" ? "flow" : "states",
+    flowFocus: null,
     walk: null,
     playing: false,
     ci: null,
@@ -143,6 +149,7 @@ export function reducer(s: AppState, a: Action): AppState {
         machine: a.name,
         state: null,
         edge: null,
+        flowFocus: null,
         query: "",
         walk: null,
         playing: false,

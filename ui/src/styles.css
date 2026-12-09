@@ -355,3 +355,35 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .settings .modes button, .settings .acts .btn { display: inline-flex; align-items: center; gap: 6px; }
 
 @media (max-width: 520px) { .krow { grid-template-columns: minmax(0, 1fr) auto; } .kacts { grid-column: 1 / -1; } .kconf span { flex-wrap: wrap; } }
+
+/* Flow view: one row per layer, nodes as code (square) or state (round). */
+.views { display: inline-flex; margin-left: 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); overflow: hidden; }
+.views button { border: 0; background: none; padding: 2px 10px; font: 12px var(--ui); color: var(--muted); }
+.views button + button { border-left: 1px solid var(--line); }
+.views button:hover { color: var(--ink); background: var(--hover); }
+.views button.on { color: var(--acc-ink); background: var(--acc); }
+.crumbs .note { color: var(--faint); font-family: var(--ui); margin-left: 10px; }
+.flowview .empty { position: absolute; z-index: 1; top: 44px; left: 50%; transform: translateX(-50%); max-width: 420px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); color: var(--muted); font-size: 12.5px; }
+.lane rect { fill: var(--panel); fill-opacity: .55; stroke: var(--line); }
+.lane text { fill: var(--faint); font: 600 10.5px var(--ui); letter-spacing: .06em; text-transform: uppercase; }
+.fn { cursor: pointer; }
+.fn rect { fill: var(--nfill); stroke: var(--nline); stroke-width: 1; }
+.fn text { fill: var(--ink); font: 12px var(--mono); pointer-events: none; }
+.fn.ui rect { stroke-width: 1.6; }
+.fn.endpoint rect { stroke-dasharray: 4 3; }
+.fn.state rect { fill: var(--panel); stroke-width: 1.4; }
+.fn:hover rect { stroke: var(--acc); }
+.fn.sel rect { fill: var(--acc); stroke: var(--acc); } .fn.sel text { fill: var(--acc-ink); }
+.fn.add rect { stroke: var(--add); stroke-width: 1.8; } .fn.add text { fill: var(--add); }
+.fn.rem rect { stroke: var(--rem); stroke-dasharray: 3 3; } .fn.rem text { fill: var(--rem); text-decoration: line-through; }
+.fe path { fill: none; stroke: var(--eline); stroke-width: 1.2; }
+.fe.reads path { stroke-dasharray: 2 3; }
+.fe.writes path { stroke-width: 1.7; }
+.fe.mirrors path { stroke-dasharray: 6 4; }
+.fe.low path { stroke-opacity: .55; }
+.fe text { fill: var(--muted); font: 10.5px var(--ui); paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; }
+.fe.on path { stroke: var(--acc); stroke-width: 1.8; } .fe.on text { fill: var(--acc); }
+.fe.add path { stroke: var(--add); stroke-width: 1.6; } .fe.add text { fill: var(--add); }
+.fe.rem path { stroke: var(--rem); stroke-dasharray: 4 4; } .fe.rem text { fill: var(--rem); }
+.it .meta .flowlink { margin-left: auto; border: 0; background: none; color: var(--acc); padding: 0 2px; }
+.it .meta .flowlink:hover { text-decoration: underline; }

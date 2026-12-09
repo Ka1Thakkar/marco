@@ -4,9 +4,10 @@ import {
   useEffect,
   useImperativeHandle,
   useMemo,
-  useRef,
   type ReactNode,
 } from "react";
+import { useCamera } from "./camera";
+import { ViewSwitch } from "./FlowView";
 import { packClusters } from "./layout";
 import { useStore } from "./store";
 import type { Change, Machine, Transition } from "./types";
@@ -19,69 +20,23 @@ export const Canvas = forwardRef<
   { machines: Machine[]; children: ReactNode; focusChange?: Change }
 >(function Canvas({ machines, children, focusChange }, ref) {
   const { s, dispatch } = useStore();
-  const svg = useRef<SVGSVGElement>(null),
-    world = useRef<SVGGElement>(null);
-  const moved = useRef(false);
-  const camera = useRef({ x: 30, y: 30, k: 0.65 }),
-    frame = useRef(0),
-    drag = useRef<{ x: number; y: number; cx: number; cy: number } | null>(
-      null,
-    );
+  const { svg, world, moved, zoom, fitBox, handlers } = useCamera(".st,.ed");
   const clusters = useMemo(() => packClusters(machines), [machines]);
-  function paint() {
-    cancelAnimationFrame(frame.current);
-    frame.current = requestAnimationFrame(() => {
-      const c = camera.current;
-      world.current?.setAttribute(
-        "transform",
-        `translate(${c.x},${c.y}) scale(${c.k})`,
-      );
-    });
-  }
   function fit(name?: string) {
     const cs = name ? clusters.filter((c) => c.m.name === name) : clusters;
-    const r = svg.current?.getBoundingClientRect();
-    if (!r || !cs.length) return;
+    if (!cs.length) return;
     const x = Math.min(...cs.map((c) => c.x)),
-      y = Math.min(...cs.map((c) => c.y)),
-      w = Math.max(...cs.map((c) => c.x + c.w)) - x,
-      h = Math.max(...cs.map((c) => c.y + c.h)) - y;
-    const k = Math.min(1.3, (r.width - 60) / w, (r.height - 100) / h);
-    camera.current = {
-      k,
-      x: (r.width - w * k) / 2 - x * k,
-      y: (r.height - h * k) / 2 - y * k - 20,
-    };
-    paint();
-  }
-  useImperativeHandle(ref, () => ({
-    zoom(f) {
-      camera.current.k = Math.max(0.12, Math.min(3, camera.current.k * f));
-      paint();
-    },
-    fit,
-  }));
-  // Opening or resizing the left pane moves the canvas's left edge. Pan by the
-  // same amount so the diagram stays put on screen, as it does for the right
-  // and bottom panes, which only move edges the camera is not anchored to.
-  useEffect(() => {
-    const el = svg.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let left = el.getBoundingClientRect().left;
-    const observer = new ResizeObserver(() => {
-      const now = el.getBoundingClientRect().left;
-      if (now !== left) {
-        camera.current.x -= now - left;
-        left = now;
-        paint();
-      }
+      y = Math.min(...cs.map((c) => c.y));
+    fitBox({
+      x,
+      y,
+      w: Math.max(...cs.map((c) => c.x + c.w)) - x,
+      h: Math.max(...cs.map((c) => c.y + c.h)) - y,
     });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  }
+  useImperativeHandle(ref, () => ({ zoom, fit }));
   useEffect(() => {
     fit(s.machine ?? machines.find((m) => m.lifecycle)?.name ?? machines[0]?.name);
-    return () => cancelAnimationFrame(frame.current);
   }, [clusters, s.machine]);
   function select(m: Machine, t: Transition, key: string) {
     dispatch({ type: "transition", machine: m.name, transition: t, edge: key });
@@ -103,49 +58,13 @@ export const Canvas = forwardRef<
             machines.find((m) => m.lifecycle)?.name ??
             machines[0]?.name}
         </button>
+        <ViewSwitch />
       </div>
       <svg
         ref={svg}
         id="world"
         className="world"
-        onPointerDown={(e) => {
-          if ((e.target as Element).closest(".st,.ed")) return;
-          moved.current = false;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          drag.current = {
-            x: e.clientX,
-            y: e.clientY,
-            cx: camera.current.x,
-            cy: camera.current.y,
-          };
-        }}
-        onPointerMove={(e) => {
-          if (!drag.current) return;
-          moved.current ||=
-            Math.abs(e.clientX - drag.current.x) +
-              Math.abs(e.clientY - drag.current.y) >
-            4;
-          camera.current.x = drag.current.cx + e.clientX - drag.current.x;
-          camera.current.y = drag.current.cy + e.clientY - drag.current.y;
-          paint();
-        }}
-        onPointerUp={() => {
-          drag.current = null;
-        }}
-        onWheel={(e) => {
-          const r = e.currentTarget.getBoundingClientRect(),
-            c = camera.current,
-            k = Math.min(3, Math.max(0.12, c.k * Math.exp(-e.deltaY * 0.0015))),
-            q = k / c.k,
-            px = e.clientX - r.left,
-            py = e.clientY - r.top;
-          camera.current = {
-            x: px - (px - c.x) * q,
-            y: py - (py - c.y) * q,
-            k,
-          };
-          paint();
-        }}
+        {...handlers}
       >
         <defs>
           {["n", "on", "add", "rem", "chg"].map((id) => (
@@ -309,7 +228,7 @@ export const Canvas = forwardRef<
         ] as const).map(([action, icon, label]) => <button key={action} data-zoom={action} title={label} aria-label={label} onClick={() => {
           if (action === "fit") fit();
           else if (action === "machine") fit(s.machine ?? machines.find(m => m.lifecycle)?.name ?? machines[0]?.name);
-          else { camera.current.k = Math.max(.12, Math.min(3, camera.current.k * Number(action))); paint(); }
+          else zoom(Number(action));
         }}><Icon name={icon} /></button>)}
       </div>
       {children}

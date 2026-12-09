@@ -1,0 +1,95 @@
+import { expect, it } from "vitest";
+import { flowDiff, flowOf, layoutFlow, pathThrough } from "./flowgraph";
+import type { Graph } from "./types";
+
+const p = { source: "syntax" as const, confidence: "high" as const };
+const node = (id: string, kind: string) => ({ id, kind, name: id.split(":").pop()!, locations: [{ file: "a.ts", line: 1 }], provenance: p });
+const edge = (kind: string, from: string, to: string, attrs?: Record<string, unknown>) => ({
+  id: `${kind}:${from}->${to}:${Math.random()}`,
+  kind,
+  from,
+  to,
+  locations: [{ file: "a.ts", line: 2 }],
+  attrs,
+  provenance: p,
+});
+function graph(extra: Graph["edges"] = []): Graph {
+  return {
+    schemaVersion: "0.2",
+    workspace: { root: ".", files: 1, recognizers: [] },
+    nodes: [
+      node("fn:ui.tsx:Card", "uiComponent"),
+      node("fn:ui.tsx:Card > save", "function"),
+      node("endpoint:convex:books.finish", "endpoint"),
+      node("fn:convex/books.ts:mutation:finish > handler", "function"),
+      node("fn:convex/model.ts:markRead", "function"),
+      node("domain:convex:books.status", "stateDomain"),
+      node("domain:ts:BookStatus", "stateDomain"),
+      node("fn:other.ts:unrelated", "function"),
+    ],
+    edges: [
+      edge("triggers", "fn:ui.tsx:Card", "fn:ui.tsx:Card > save", { event: "onClick" }),
+      edge("requests", "fn:ui.tsx:Card > save", "endpoint:convex:books.finish", { via: "useMutation" }),
+      edge("serves", "endpoint:convex:books.finish", "fn:convex/books.ts:mutation:finish > handler"),
+      edge("calls", "fn:convex/books.ts:mutation:finish > handler", "fn:convex/model.ts:markRead"),
+      edge("writes", "fn:convex/model.ts:markRead", "domain:convex:books.status"),
+      edge("mirrors", "domain:convex:books.status", "domain:ts:BookStatus"),
+      edge("calls", "fn:other.ts:unrelated", "fn:ui.tsx:Card"),
+      ...extra,
+    ],
+    stateMachines: [],
+  };
+}
+
+it("walks back from a state to the UI event that starts it, one row per layer", () => {
+  const f = flowOf(graph(), "domain:convex:books.status");
+  const layer = Object.fromEntries(f.nodes.map((n) => [n.id, n.layer]));
+  expect(layer).toMatchObject({
+    "fn:ui.tsx:Card": "ui",
+    "fn:ui.tsx:Card > save": "client",
+    "endpoint:convex:books.finish": "endpoint",
+    "fn:convex/books.ts:mutation:finish > handler": "server",
+    "fn:convex/model.ts:markRead": "server",
+    "domain:convex:books.status": "state",
+    "domain:ts:BookStatus": "state",
+  });
+  // Callers of the UI are upstream too; the walk has no layer cut-off.
+  expect(layer["fn:other.ts:unrelated"]).toBe("client");
+  expect(f.edges.find((e) => e.kind === "triggers")?.label).toBe("onClick");
+  expect(f.truncated).toBe(false);
+  expect(flowOf(graph(), "domain:convex:books.status", 3).truncated).toBe(true);
+});
+
+it("lays rows out without overlapping nodes", () => {
+  const L = layoutFlow(flowOf(graph(), "domain:convex:books.status"));
+  expect(L.rows.map((r) => r.layer)).toEqual(["ui", "client", "endpoint", "server", "state"]);
+  const placed = [...L.placed.values()];
+  for (const a of placed)
+    for (const b of placed)
+      if (a !== b && a.y === b.y) expect(a.x + a.w <= b.x || b.x + b.w <= a.x).toBe(true);
+  expect(L.width).toBeGreaterThan(0);
+});
+
+it("marks what a change added and removed, matching edges by kind and ends", () => {
+  const base = flowOf(graph(), "domain:convex:books.status");
+  const head = flowOf(
+    graph([edge("calls", "fn:convex/books.ts:mutation:finish > handler", "fn:convex/model.ts:audit"), edge("writes", "fn:convex/model.ts:audit", "domain:convex:books.status")]),
+    "domain:convex:books.status",
+  );
+  // Same edges with new ids (byte offsets move) are not changes.
+  const d = flowDiff(base, flowOf(graph(), "domain:convex:books.status"));
+  expect(d.edges.every((e) => e.diff === null)).toBe(true);
+  const added = flowDiff(base, head);
+  expect(added.nodes.find((n) => n.id === "fn:convex/model.ts:audit")?.diff).toBe("add");
+  expect(added.edges.filter((e) => e.diff === "add")).toHaveLength(2);
+  const removed = flowDiff(head, base);
+  expect(removed.edges.filter((e) => e.diff === "rem")).toHaveLength(2);
+});
+
+it("lights the path through a focused node", () => {
+  const f = flowOf(graph(), "domain:convex:books.status");
+  const lit = pathThrough(f, "endpoint:convex:books.finish");
+  expect(lit.has("fn:ui.tsx:Card")).toBe(true);
+  expect(lit.has("domain:convex:books.status")).toBe(true);
+  expect(lit.has("domain:ts:BookStatus")).toBe(true);
+});

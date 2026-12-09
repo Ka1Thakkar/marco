@@ -102,6 +102,26 @@ export function Inspector({ machine }: { machine: Machine }) {
               <span className={"conf " + t.provenance.confidence}>
                 {t.provenance.confidence} confidence
               </span>
+              {machine.kind === "inferred" && (
+                <button
+                  className="loc flowlink"
+                  title="Show how this write is reached, from the UI to the state"
+                  onClick={() =>
+                    dispatch({
+                      type: "patch",
+                      value: {
+                        view: "flow",
+                        flowFocus: `fn:${t.write.file}:${t.trigger}`,
+                        file: t.write.file,
+                        line: t.write.line,
+                        side: t.side ?? "head",
+                      },
+                    })
+                  }
+                >
+                  Show flow
+                </button>
+              )}
             </div>
             {t.provenance.reason && (
               <div className="why">{t.provenance.reason}</div>
