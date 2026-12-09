@@ -1,0 +1,252 @@
+{
+  "repo": "medusa",
+  "golden_commit": "2c444a06e8fe16b749f1c7303ba93d3df36166c8",
+  "actual_commit": "2c444a06e8fe16b749f1c7303ba93d3df36166c8",
+  "tracked_dirty": false,
+  "notes": "Source: https://github.com/medusajs/medusa, MIT (LICENSE), v1.20.11. Scope: the draft-order and return lifecycle subsystem in packages/medusa/src/models and packages/medusa/src/services (two model/service pairs); not a whole-package inventory. Tests, seeds, migrations, order/payment/fulfillment lifecycles and unchanged status fields passed back to save are excluded. Both DraftOrderStatus and ReturnStatus depend on missing TypeScript enum detection and TypeORM holder/default/write association. Enum names are the expected machine names, not their DTO aliases. Evaluation root: packages/medusa (1340 tracked TS/TSX files under src). Paths are relative to that package root.",
+  "machines": [
+    {
+      "name": "DraftOrderStatus",
+      "found": false,
+      "notes": "models/draft-order.ts:24-38 defines the enum and open default. create omits status and the TypeORM column default supplies open at save. registerCartCompletion has an id-only update predicate, so the prior state is unconstrained even though ordinary callers complete an open draft. update only changes notification preferences; saving an otherwise unchanged status is excluded. Deleting the holder is not an enum state.",
+      "scores": {
+        "states": {
+          "matched": 0,
+          "expected": 2,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 1,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 2,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 2,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "open"
+          ],
+          "trigger": "create",
+          "write": {
+            "file": "src/services/draft-order.ts",
+            "line": 297
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "completed"
+          ],
+          "trigger": "registerCartCompletion",
+          "write": {
+            "file": "src/services/draft-order.ts",
+            "line": 434
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "open"
+          ],
+          "trigger": "create",
+          "write": {
+            "file": "src/services/draft-order.ts",
+            "line": 297
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "completed"
+          ],
+          "trigger": "registerCartCompletion",
+          "write": {
+            "file": "src/services/draft-order.ts",
+            "line": 434
+          }
+        }
+      ],
+      "extra_triggers": []
+    },
+    {
+      "name": "ReturnStatus",
+      "found": false,
+      "notes": "models/return.ts:27-53. create explicitly overwrites any input status with requested. cancel rejects received but permits requested, requires_action and an already canceled return. receive rejects canceled and received, and persists one dynamic returnStatus whose possible values are received/requires_action. The mismatch branch is data-dependent, not a prior-state test. Read-only swap/order checks do not write this holder.",
+      "scores": {
+        "states": {
+          "matched": 0,
+          "expected": 4,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 1,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "requested"
+          ],
+          "trigger": "create",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 443
+          }
+        },
+        {
+          "from": [
+            "requested",
+            "requires_action",
+            "canceled"
+          ],
+          "to": [
+            "canceled"
+          ],
+          "trigger": "cancel",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 197
+          }
+        },
+        {
+          "from": [
+            "requested",
+            "requires_action"
+          ],
+          "to": [
+            "received",
+            "requires_action"
+          ],
+          "trigger": "receive",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 703
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "requested"
+          ],
+          "trigger": "create",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 443
+          }
+        },
+        {
+          "from": [
+            "requested",
+            "requires_action",
+            "canceled"
+          ],
+          "to": [
+            "canceled"
+          ],
+          "trigger": "cancel",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 197
+          }
+        },
+        {
+          "from": [
+            "requested",
+            "requires_action"
+          ],
+          "to": [
+            "received",
+            "requires_action"
+          ],
+          "trigger": "receive",
+          "write": {
+            "file": "src/services/return.ts",
+            "line": 703
+          }
+        }
+      ],
+      "extra_triggers": []
+    }
+  ],
+  "total": {
+    "states": {
+      "matched": 0,
+      "expected": 6,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "initial": {
+      "matched": 0,
+      "expected": 2,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "transitions": {
+      "matched": 0,
+      "expected": 5,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "triggers": {
+      "matched": 0,
+      "expected": 5,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    }
+  },
+  "passed": false
+}

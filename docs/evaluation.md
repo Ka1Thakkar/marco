@@ -2,7 +2,7 @@
 
 The golden files in `eval/golden/` are hand-written expectations from source code,
 not snapshots of marco output. They cover a selected set of machines; they do not
-claim that every machine in either repository has been reviewed. Unlisted machines
+claim that every machine in each repository has been reviewed. Unlisted machines
 are outside this benchmark and do not count as false positives.
 
 ## Running
@@ -111,6 +111,16 @@ Totals per engine change, same goldens and pinned commits. P is precision, R is 
 | Baseline (`b60b7fa`) | 43.75% / 35.00% | 45.45% / 38.46% | 26.67% | 28.57% |
 | Validated dynamic values list the domain's states | 62.50% / 50.00% | 72.73% / 61.54% | 66.67% | 71.43% |
 
+Public corpus baseline at `dc1ab60` (2026-12-09); details, pins and reproduction
+commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).
+
+| Repository | Machines found / expected | Machines P / R | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- | --- | --- |
+| actual | 1 / 2 | 100.00% / 50.00% | 100.00% / 50.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| medusa | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| trigger | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| opencode | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08
@@ -154,3 +164,155 @@ Total matched / predicted / expected: states: 14 / 14 / 14; initial: 4 / 4 / 14;
 Default gate: **FAIL** (transition targets not reached).
 
 The state domains are recovered completely in this curated set. Transition misses include closed-contract dynamic values, initial writes, and narrowed prior states. The sync renderer crosses an IPC boundary; its first received value may be any sync state, while the main process initializes to idle/off. The alias-level ReadingStatus domain and the Convex readingStatus validator are scored separately because marco exposes them separately. The goldens note this boundary; their scores must not be read as two independent book lifecycles. Trigger scores are tied to expected transition pairs, so an incorrect pair also loses its trigger match.
+
+## Public corpus baseline, 2026-12-09
+
+Engine revision: `dc1ab60358a086887a337711dd2583a9260ae4f4`. These four
+independent public repositories add eight machines on four stacks. The expectations
+were written from source before inspecting predictions. Engine code is unchanged.
+The Progress table includes the new corpus; existing private baselines
+above use their original engine revisions and should not be compared as a single
+engine-change experiment.
+
+All four commands produce a complete report and exit 1 because the default gates
+fail. Zero precision with expected facts and no predictions is the evaluator's
+convention, not an indication of spurious predictions. Machine precision/recall
+is derived from `found` flags using the same empty-prediction convention: unlisted
+machines are outside the benchmark, so machine precision is 100% if any listed
+machine is found, otherwise 0%. The CLI does not itself print machine P/R.
+
+Full JSON reports, including every missed write and trigger, are checked in under
+`eval/baseline/public/`. Counts below are matched / predicted / expected; transitions
+and triggers use the evaluator's set deduplication, not the number of source lines.
+
+* `actual`: states: 3/3/6; initial: 0/0/4; transitions: 0/0/8; triggers: 0/0/8.
+* `medusa`: states: 0/0/6; initial: 0/0/2; transitions: 0/0/5; triggers: 0/0/5.
+* `trigger`: states: 0/0/6; initial: 0/0/2; transitions: 0/0/8; triggers: 0/0/10.
+* `opencode`: states: 0/0/5; initial: 0/0/2; transitions: 0/0/5; triggers: 0/0/7.
+
+### Repositories and review boundaries
+
+* [Actual Budget](https://github.com/actualbudget/actual), commit
+  `5359007d5bbfee60a99d88be3681a3d8fdffd857`, MIT (`LICENSE.txt`, also
+  `packages/desktop-client/package.json`). React/Redux Toolkit front end;
+  `packages/desktop-client` has 1,203 tracked TS/TSX files. The golden reviews
+  `SavedStatus` (custom report local React state) and
+  `EnableBankingCallback.status` (bank authorization callback progress), including
+  all writes to those holders. The latter needs inline `useState` literal-union
+  detection; its name follows `Owner.field`, using the component as owner. The
+  existing named alias `SavedStatus` is detected, but its React writes are missed.
+  These are real UI lifecycles inside a Redux Toolkit app, not reducer-specific
+  coverage. The separate sessionStorage mirror and nullable sync status are excluded.
+  Evaluation root is the repository root.
+* [Medusa](https://github.com/medusajs/medusa), commit
+  `2c444a06e8fe16b749f1c7303ba93d3df36166c8` (tag `v1.20.11`), MIT (`LICENSE`).
+  Express/TypeORM backend with TypeScript enums. Evaluation root is
+  **`packages/medusa`**, not the entire monorepo; `src` has 1,340 tracked TS/TSX
+  files. The golden reviews the draft-order and return model/service pairs:
+  `DraftOrderStatus` and `ReturnStatus`. Both need TS enum detection. This release
+  keeps the benchmark small and includes a model-default creation, an ORM update,
+  a direct enum assignment, guard exclusions and a dynamic two-value write.
+  Location paths in this golden are relative to the package evaluation root.
+* [Trigger.dev](https://github.com/triggerdotdev/trigger.dev), commit
+  `8dda1708b52e35888c244eb0cc536c9f4a374b1c`, Apache-2.0 (`LICENSE`).
+  Remix/Prisma backend. The large webapp is deliberately narrowed to four files
+  in `apps/webapp/app`: `services/oidc/signingKeyService.server.ts`,
+  `v3/webhookEndpointStatus.ts`, `v3/services/createBackgroundWorker.server.ts`
+  (`syncDeclarativeWebhooks` only), and `mcp/tools/webhooksEndpointWrite.server.ts`.
+  This is a subsystem review, not an inventory of the app folder. It covers every
+  production status write found for `OidcSigningKeyStatus` and
+  `WebhookEndpointStatus`; shared Prisma definitions live at
+  `internal-packages/database/prisma/schema.prisma:868` and `:1176`.
+  Both machines need Prisma enum detection. `DELETING` belongs to the enum but
+  has no production write at this pin; it is retained in the domain without an
+  invented transition. Tests and seed fixtures are excluded. Evaluation root is
+  the repository root, preserving imports across packages.
+* [OpenCode](https://github.com/anomalyco/opencode), commit
+  `ffc000de8e446c63d41a2e352d119d9ff43530d0` (tag `v1.2.0`), MIT (`LICENSE`).
+  Bun runtime with Zod validators; `packages/opencode` has 359 tracked TS/TSX
+  files. The golden reviews PTY `Info.status` (`z.enum`) and session execution
+  `Info.type` (`z.union` of literal-bearing objects). Both need Zod detection.
+  These names follow the existing TS `Owner.field` convention using the inferred
+  type name `Info`; the different fields distinguish the two owners. Namespaces
+  and Zod metadata refs are not additional invented prefixes. Session idle is
+  represented by an absent map entry; stateful setter calls are the evidence,
+  not extra transitions for event copies. PTY exit changes retained object state
+  before deleting its map entry. Unbounded `Todo.status: z.string()` and other
+  message/tool/MCP domains are outside this review. Evaluation root is the
+  repository root.
+
+Goldens describe these selected holders, not every lifecycle in any repository.
+They intentionally include syntax the current engine cannot detect. A zero result
+for a missing domain does not independently measure the quality of subsequent
+write attribution or guard analysis. Future engine work must keep these pins and
+expectations fixed unless source review establishes a correction.
+
+### Reproduce the checkouts and runs
+
+The original clean copies live under the scratchpad path below. Leaflogue and
+Libredex were not modified. Any empty destination can be used instead. Clone
+without a worktree first, fetch the full commit, and detach at that commit; this
+avoids depending on the default branch or on mutable tag names.
+
+```sh
+base=/private/tmp/claude-502/-Users-kavan-thakkar-Development-personal-marco/68f1152d-fd82-4e15-9d55-4c1b33c9af21/scratchpad/evalrepos
+mkdir -p "$base"
+
+clone_pinned() {
+  git clone --filter=blob:none --no-checkout "$1" "$base/$2"
+  git -C "$base/$2" fetch --depth 1 origin "$3"
+  git -C "$base/$2" checkout --detach "$3"
+  git -C "$base/$2" status --porcelain
+}
+
+# Use an empty base, or skip cloning already-existing pinned clean copies.
+clone_pinned https://github.com/actualbudget/actual.git actual 5359007d5bbfee60a99d88be3681a3d8fdffd857
+clone_pinned https://github.com/medusajs/medusa.git medusa 2c444a06e8fe16b749f1c7303ba93d3df36166c8
+clone_pinned https://github.com/triggerdotdev/trigger.dev.git trigger 8dda1708b52e35888c244eb0cc536c9f4a374b1c
+clone_pinned https://github.com/anomalyco/opencode.git opencode ffc000de8e446c63d41a2e352d119d9ff43530d0
+
+cargo run --release -p marco -- eval eval/golden/actual.yml "$base/actual"
+cargo run --release -p marco -- eval eval/golden/medusa.yml "$base/medusa/packages/medusa"
+cargo run --release -p marco -- eval eval/golden/trigger.yml "$base/trigger"
+cargo run --release -p marco -- eval eval/golden/opencode.yml "$base/opencode"
+```
+
+Append `--json > report.json` to retain a machine-readable report. Expected exit
+status is 1 for a threshold failure; malformed YAML, dirty/mismatched revisions,
+and indexing errors are different failures and do not yield a complete report.
+No dependencies need to be installed in the evaluation repositories.
+
+### Five recurring gaps exposed by this corpus
+
+These are overlapping source patterns behind the misses, ordered by the number
+of selected machines they affect; they are not mutually exclusive causal counts.
+Missing domain detection blocks downstream transition and trigger evaluation.
+
+1. **ORM entity/default/write association (four machines).** Neither Prisma's
+   generated models nor TypeORM decorated properties are associated with a closed
+   domain, and ORM `data`/update payloads need state-write semantics. Medusa
+   `packages/medusa/src/services/draft-order.ts:434` writes
+   `DraftOrderStatus.COMPLETED` through `draftOrderRepo.update`; creation at
+   `:297` gets `open` from the model decorator rather than a TS initializer.
+   Trigger's `apps/webapp/app/services/oidc/signingKeyService.server.ts:224`
+   additionally requires reading the update's `where.status` as a prior-state guard.
+2. **TypeScript enum domains (two machines).** Medusa
+   `packages/medusa/src/models/return.ts:27-43` declares `ReturnStatus`, whose
+   values are later assigned through enum members (`services/return.ts:197`).
+   Literal-only alias discovery misses the entire machine, not just that write.
+3. **Prisma schema enum domains (two machines).** Trigger.dev
+   `internal-packages/database/prisma/schema.prisma:868-872` declares
+   `OidcSigningKeyStatus`; the TS client imports its generated types. Looking only
+   for TS literal aliases cannot recover this closed contract.
+4. **Zod domain and inferred-holder association (two machines).** OpenCode
+   `packages/opencode/src/pty/index.ts:57` declares an inline `z.enum`, and
+   `session/status.ts:7-26` declares a union of objects with literal discriminants.
+   Both export `z.infer` types named `Info`. Neither is recovered. The PTY callback
+   assignment at `pty/index.ts:206` is a concrete downstream miss.
+5. **React hook domain/holder/setter association (two machines).** Actual
+   `packages/desktop-client/src/components/reports/reports/CustomReport.tsx:841`
+   calls `setSavedStatus('modified')`. The alias is found but no writes are
+   attributed to it. `components/EnableBankingCallback.tsx:21` additionally puts
+   its complete domain directly in `useState<...>` rather than a named alias;
+   `:69` changes it to success. Trigger chains must retain named callback
+   `EnableBankingCallback > handleCallback` without inventing names for effects.
