@@ -140,6 +140,15 @@ After column defaults become initial states (Prisma `@default`, decorator `defau
 
 Flow slice 2 (links across layers) also changed trigger naming: a `const x = call(...)` names a function only when the call is given one (`mutation({ handler })`), and anonymous route handlers are named by their route (`POST /login`). Named that way, Actual's sync-server response bodies (`res.send({ status: "error" })`) showed up as separate false triggers on a component's `useState`, so a component's local state now changes only through its own setter. Actual's triggers go from 33.33% to 85.71% precision; the other five repositories are unchanged.
 
+Java support (enums with two or more constants, the fields typed by them, and writes guarded by `switch`, `if` or an earlier early-exit) leaves the six TypeScript repositories unchanged. Two Java goldens were added, both scored at 100% on every metric:
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| ftgo (`558dfc5`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| customers-orders (`894f2db`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Spring endpoints are not yet linked as triggers.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

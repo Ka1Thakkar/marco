@@ -1,0 +1,39 @@
+repo: ftgo
+commit: 558dfc53b11d30a5f1d995c0c6d58d5106c28189
+notes: "Source: https://github.com/microservices-patterns/ftgo-application, Apache 2.0 (LICENSE.md). Scope: the Order, Ticket and Delivery aggregates in the order, kitchen and delivery services; saga state, CQRS views and test code are excluded. A constructor's trigger is written 'new Class'. Each prior state is the case of the switch on state around the write. Ticket.accept's write to ACCEPTED is inside a line comment in the source, so it is not a transition. Ticket keeps previousState only from the AWAITING_ACCEPTANCE/ACCEPTED cases of cancel and beginReviseOrder, so the three writes of previousState restore one of those two."
+machines:
+  - name: "OrderState"
+    states: ["APPROVAL_PENDING", "APPROVED", "REJECTED", "CANCEL_PENDING", "CANCELLED", "REVISION_PENDING"]
+    initial: ["APPROVAL_PENDING"]
+    transitions:
+      - {from: [], to: ["APPROVAL_PENDING"], trigger: "new Order", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 68}}
+      - {from: ["APPROVED"], to: ["CANCEL_PENDING"], trigger: "cancel", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 90}}
+      - {from: ["CANCEL_PENDING"], to: ["APPROVED"], trigger: "undoPendingCancel", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 100}}
+      - {from: ["CANCEL_PENDING"], to: ["CANCELLED"], trigger: "noteCancelled", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 110}}
+      - {from: ["APPROVAL_PENDING"], to: ["APPROVED"], trigger: "noteApproved", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 120}}
+      - {from: ["APPROVAL_PENDING"], to: ["REJECTED"], trigger: "noteRejected", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 131}}
+      - {from: ["APPROVED"], to: ["REVISION_PENDING"], trigger: "revise", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 153}}
+      - {from: ["REVISION_PENDING"], to: ["APPROVED"], trigger: "rejectRevision", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 164}}
+      - {from: ["REVISION_PENDING"], to: ["APPROVED"], trigger: "confirmRevision", write: {file: "ftgo-order-service/src/main/java/net/chrisrichardson/ftgo/orderservice/domain/Order.java", line: 182}}
+  - name: "TicketState"
+    states: ["CREATE_PENDING", "AWAITING_ACCEPTANCE", "ACCEPTED", "PREPARING", "READY_FOR_PICKUP", "PICKED_UP", "CANCEL_PENDING", "CANCELLED", "REVISION_PENDING"]
+    initial: ["CREATE_PENDING"]
+    transitions:
+      - {from: [], to: ["CREATE_PENDING"], trigger: "new Ticket", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 56}}
+      - {from: ["CREATE_PENDING"], to: ["AWAITING_ACCEPTANCE"], trigger: "confirmCreate", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 63}}
+      - {from: ["ACCEPTED"], to: ["PREPARING"], trigger: "preparing", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 96}}
+      - {from: ["PREPARING"], to: ["READY_FOR_PICKUP"], trigger: "readyForPickup", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 107}}
+      - {from: ["READY_FOR_PICKUP"], to: ["PICKED_UP"], trigger: "pickedUp", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 118}}
+      - {from: ["AWAITING_ACCEPTANCE", "ACCEPTED"], to: ["CANCEL_PENDING"], trigger: "cancel", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 145}}
+      - {from: ["CANCEL_PENDING"], to: ["CANCELLED"], trigger: "confirmCancel", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 159}}
+      - {from: ["CANCEL_PENDING"], to: ["AWAITING_ACCEPTANCE", "ACCEPTED"], trigger: "undoCancel", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 169}}
+      - {from: ["AWAITING_ACCEPTANCE", "ACCEPTED"], to: ["REVISION_PENDING"], trigger: "beginReviseOrder", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 182}}
+      - {from: ["REVISION_PENDING"], to: ["AWAITING_ACCEPTANCE", "ACCEPTED"], trigger: "undoBeginReviseOrder", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 192}}
+      - {from: ["REVISION_PENDING"], to: ["AWAITING_ACCEPTANCE", "ACCEPTED"], trigger: "confirmReviseTicket", write: {file: "ftgo-kitchen-service/src/main/java/net/chrisrichardson/ftgo/kitchenservice/domain/Ticket.java", line: 202}}
+  - name: "DeliveryState"
+    states: ["CANCELLED", "SCHEDULED", "PENDING"]
+    initial: ["PENDING"]
+    transitions:
+      - {from: [], to: ["PENDING"], trigger: "new Delivery", write: {file: "ftgo-delivery-service/src/main/java/net/chrisrichardson/ftgo/deliveryservice/domain/Delivery.java", line: 55}}
+      - {from: ["*"], to: ["SCHEDULED"], trigger: "schedule", write: {file: "ftgo-delivery-service/src/main/java/net/chrisrichardson/ftgo/deliveryservice/domain/Delivery.java", line: 67}}
+      - {from: ["*"], to: ["CANCELLED"], trigger: "cancel", write: {file: "ftgo-delivery-service/src/main/java/net/chrisrichardson/ftgo/deliveryservice/domain/Delivery.java", line: 72}}

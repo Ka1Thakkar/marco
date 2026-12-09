@@ -1209,3 +1209,79 @@ fn functions_carry_a_fingerprint_of_their_code() {
     assert_eq!(hash(format!("\n\n{}", src(r#"if (o.status === "open") { o.status = "paid"; }"#))), Some(one.clone()), "moving does not count");
     assert_ne!(hash(src(r#"if (o.status === "open") { audit(o); o.status = "paid"; }"#)), Some(one), "an edit does");
 }
+
+#[test]
+fn java_enums_fields_and_guarded_writes() {
+    let state = r#"
+        package shop.api;
+        public enum JobState { QUEUED, RUNNING, PAUSED, DONE, FAILED }
+    "#;
+    let job = r#"
+        package shop.domain;
+        import shop.api.JobState;
+        import static shop.api.JobState.RUNNING;
+        public class Job {
+            private JobState state = JobState.QUEUED;
+            private JobState saved;
+            public Job() { this.state = JobState.QUEUED; }
+            public void start() {
+                switch (state) {
+                    case QUEUED:
+                    case PAUSED:
+                        this.state = RUNNING;
+                        break;
+                    default:
+                        throw new IllegalStateException();
+                }
+            }
+            public void pause() {
+                if (state != RUNNING) throw new IllegalStateException();
+                saved = state;
+                state = JobState.PAUSED;
+            }
+            public void resume() { if (state == JobState.PAUSED) { state = saved; } }
+            public void finish(boolean ok) { if (state.equals(RUNNING)) { this.state = ok ? JobState.DONE : JobState.FAILED; } }
+            public void reset() { this.state = JobState.QUEUED; }
+        }
+    "#;
+    let service = r#"
+        package shop.service;
+        import shop.api.JobState;
+        class Admin { void kill(Job job) { job.setState(JobState.FAILED); } }
+    "#;
+    let copy = r#"
+        package shop.client;
+        public enum JobState { QUEUED, RUNNING }
+    "#;
+    let test = r#"
+        package shop.domain;
+        class JobTest { private JobState state; void t() { state = JobState.DONE; } }
+    "#;
+    let g = index_sources(
+        &[
+            ("api/src/main/java/shop/api/JobState.java", state),
+            ("core/src/main/java/shop/domain/Job.java", job),
+            ("core/src/main/java/shop/service/Admin.java", service),
+            ("client/src/main/java/shop/client/JobState.java", copy),
+            ("core/src/test/java/shop/domain/JobTest.java", test),
+        ],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "JobState");
+    assert_eq!(m.domain, "domain:java:JobState", "the unused client copy does not force a qualified id");
+    assert_eq!(values(m), vec!["QUEUED", "RUNNING", "PAUSED", "DONE", "FAILED"]);
+    assert_eq!(initial(m), vec!["QUEUED"]);
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("start"), vec![(v(&["QUEUED", "PAUSED"]), v(&["RUNNING"]))], "fall-through cases");
+    assert_eq!(t("pause"), vec![(v(&["RUNNING"]), v(&["PAUSED"]))], "an earlier throw guards the write");
+    assert_eq!(t("resume"), vec![(v(&["PAUSED"]), v(&["RUNNING"]))], "restores the state it saved while RUNNING");
+    assert_eq!(t("finish"), vec![(v(&["RUNNING"]), v(&["DONE", "FAILED"]))], "equals() and a ternary");
+    assert_eq!(t("reset"), vec![(v(&["*"]), v(&["QUEUED"]))], "no guard");
+    assert_eq!(t("kill"), vec![(v(&["*"]), v(&["FAILED"]))], "a setter named for the field");
+    assert!(m.transitions.iter().any(|t| t.initial && t.trigger == "new Job"));
+    assert!(!m.transitions.iter().any(|t| t.write.file.contains("/src/test/")), "tests are not the app");
+}

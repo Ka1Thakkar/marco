@@ -281,15 +281,16 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, dom
 /// Record a fingerprint of each function's code (`hash`), so a comparison can
 /// tell a function whose body changed from one that only moved. Whitespace is
 /// collapsed first; the hash is FNV-1a, stable across runs and builds.
-pub(crate) fn fingerprint(graph: &mut Graph, files: &[SourceFile]) {
-    let by_rel: HashMap<&str, &SourceFile> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+pub(crate) fn fingerprint<'a>(graph: &mut Graph, files: impl Iterator<Item = &'a SourceFile>) {
+    let by_rel: HashMap<&str, &SourceFile> = files.map(|f| (f.rel.as_str(), f)).collect();
+    let function = |n: Node| is_function(n) || matches!(n.kind(), "method_declaration" | "constructor_declaration");
     for n in graph.nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Function | NodeKind::UiComponent)) {
         let Some(l) = n.locations.first() else { continue };
         let Some(file) = by_rel.get(l.file.as_str()) else { continue };
         let point = tree_sitter::Point { row: l.line.saturating_sub(1), column: l.column.saturating_sub(1) };
         // The function around the location, as `owner` picks it: the innermost.
         let mut cur = file.tree_root().descendant_for_point_range(point, point);
-        while let Some(n) = cur.filter(|n| !is_function(*n)) {
+        while let Some(n) = cur.filter(|n| !function(*n)) {
             cur = n.parent();
         }
         let Some(function) = cur else { continue };

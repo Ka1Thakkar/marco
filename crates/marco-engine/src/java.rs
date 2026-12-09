@@ -1,0 +1,490 @@
+//! Java: enums as state domains, fields typed with them as holders, and the
+//! writes to those fields as transitions. The prior state comes from the
+//! guard around a write: the `case` of a `switch` on the field, an `if` that
+//! tests it, or an earlier `if (state != X) throw` in the same method.
+use std::collections::HashMap;
+
+use marco_graph::{Confidence, FromSource, WriteKind};
+use tree_sitter::Node;
+
+use crate::domains::new_domain;
+use crate::model::{Domain, Guard, Holder, Realm, Transition};
+use crate::source::SourceFile;
+use crate::syntax::{loc, named_children, one_line, text, walk};
+
+/// Tests and test fixtures live under `src/test`, `src/integrationTest` and the like.
+pub(crate) fn is_test(rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    parts.windows(2).any(|w| w[0] == "src" && w[1].to_ascii_lowercase().contains("test"))
+}
+
+fn is_method(n: Node) -> bool {
+    matches!(n.kind(), "method_declaration" | "constructor_declaration" | "lambda_expression" | "compact_constructor_declaration")
+}
+
+/// A Java enum: where it is declared and what it is called.
+struct Enum {
+    package: String,
+    name: String,
+    domain: usize,
+}
+
+fn package_of(file: &SourceFile) -> String {
+    named_children(file.tree_root())
+        .into_iter()
+        .find(|n| n.kind() == "package_declaration")
+        .and_then(|p| named_children(p).into_iter().find(|c| matches!(c.kind(), "scoped_identifier" | "identifier")))
+        .map(|p| text(p, &file.text).to_string())
+        .unwrap_or_default()
+}
+
+/// Which enum a type name means in a file: one imported by name, one in the
+/// same package, one under a wildcard import, or the only one so named.
+struct Resolver<'a> {
+    enums: &'a [Enum],
+}
+
+impl Resolver<'_> {
+    fn resolve(&self, file: &SourceFile, package: &str, name: &str) -> Option<usize> {
+        let name = name.rsplit('.').next().unwrap_or(name);
+        let named: Vec<&Enum> = self.enums.iter().filter(|e| e.name == name).collect();
+        match named.as_slice() {
+            [] => return None,
+            [only] => return Some(only.domain),
+            _ => {}
+        }
+        let src = file.text.as_str();
+        for imp in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "import_declaration") {
+            let path = text(imp, src).trim_start_matches("import").trim().trim_start_matches("static").trim().trim_end_matches(';').trim();
+            for e in &named {
+                if path == format!("{}.{}", e.package, e.name)
+                    || path.starts_with(&format!("{}.{}.", e.package, e.name))
+                    || path == format!("{}.*", e.package)
+                {
+                    return Some(e.domain);
+                }
+            }
+        }
+        named.iter().find(|e| e.package == package).map(|e| e.domain)
+    }
+}
+
+/// A field of a class that holds a state: the class body it belongs to, its name and domain.
+struct Field {
+    class_body: usize,
+    name: String,
+    domain: usize,
+}
+
+pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
+    let files: Vec<&SourceFile> = files.iter().filter(|f| !is_test(&f.rel)).collect();
+    let mut domains: Vec<Domain> = Vec::new();
+    let mut enums: Vec<Enum> = Vec::new();
+    for file in &files {
+        let package = package_of(file);
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "enum_declaration" {
+                return;
+            }
+            let Some(name) = n.child_by_field_name("name").map(|v| text(v, src).to_string()) else { return };
+            let Some(body) = n.child_by_field_name("body") else { return };
+            let values: Vec<String> = named_children(body)
+                .into_iter()
+                .filter(|c| c.kind() == "enum_constant")
+                .filter_map(|c| c.child_by_field_name("name").map(|v| text(v, src).to_string()))
+                .collect();
+            if values.len() < 2 {
+                return;
+            }
+            enums.push(Enum { package: package.clone(), name: name.clone(), domain: domains.len() });
+            domains.push(new_domain(&name, Realm::Java, values, loc(file, n)));
+        });
+    }
+    if domains.is_empty() {
+        return domains;
+    }
+    let resolver = Resolver { enums: &enums };
+
+    // Holders: fields typed with a state enum.
+    let mut fields: Vec<(usize, Field)> = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
+        let package = package_of(file);
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "field_declaration" {
+                return;
+            }
+            let Some(ty) = n.child_by_field_name("type") else { return };
+            let Some(d) = resolver.resolve(file, &package, text(ty, src)) else { return };
+            let Some(body) = n.parent().filter(|p| matches!(p.kind(), "class_body" | "enum_body_declarations")) else { return };
+            let owner = body.parent().and_then(|c| c.child_by_field_name("name")).map(|v| text(v, src).to_string()).unwrap_or_default();
+            for decl in named_children(n).into_iter().filter(|c| c.kind() == "variable_declarator") {
+                let Some(name) = decl.child_by_field_name("name").map(|v| text(v, src).to_string()) else { continue };
+                let default = decl.child_by_field_name("value").and_then(|v| constant(v, src, &domains[d].values));
+                if let Some(v) = &default
+                    && !domains[d].initial.contains(v)
+                {
+                    domains[d].initial.push(v.clone());
+                }
+                domains[d].holders.push(Holder { owner: owner.clone(), field: name.clone(), location: loc(file, decl), default, local: false });
+                fields.push((fi, Field { class_body: body.id(), name, domain: d }));
+            }
+        });
+    }
+
+    // Writes to those fields.
+    for (fi, file) in files.iter().enumerate() {
+        let mine: Vec<&Field> = fields.iter().filter(|(f, _)| *f == fi).map(|(_, f)| f).collect();
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            let (target, value) = match n.kind() {
+                "assignment_expression" if text(n.child_by_field_name("operator").unwrap_or(n), src) == "=" => {
+                    let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+                    let name = match l.kind() {
+                        "identifier" => text(l, src),
+                        "field_access" if l.child_by_field_name("object").is_some_and(|o| o.kind() == "this") => {
+                            l.child_by_field_name("field").map(|f| text(f, src)).unwrap_or("")
+                        }
+                        _ => return,
+                    };
+                    // The field of the class around the write.
+                    let Some(field) = enclosing_body(n).and_then(|b| mine.iter().find(|f| f.class_body == b.id() && f.name == name)) else { return };
+                    (field.domain, r)
+                }
+                // `order.setState(OrderState.APPROVED)`: a setter named for a holder field.
+                "method_invocation" => {
+                    let Some(name) = n.child_by_field_name("name").map(|v| text(v, src)) else { return };
+                    let Some(field) = name.strip_prefix("set").filter(|f| !f.is_empty()) else { return };
+                    let field = format!("{}{}", field[..1].to_ascii_lowercase(), &field[1..]);
+                    let Some(arg) = n.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next()) else { return };
+                    let Some(v) = constant(arg, src, &[]) else { return };
+                    // The one domain with a holder of that name and that value.
+                    let candidates: Vec<usize> = (0..domains.len())
+                        .filter(|&d| domains[d].values.contains(&v) && domains[d].holders.iter().any(|h| h.field == field))
+                        .collect();
+                    let [d] = candidates.as_slice() else { return };
+                    (*d, arg)
+                }
+                _ => return,
+            };
+            let field_names: Vec<String> = domains[target].holders.iter().map(|h| h.field.clone()).collect();
+            let mut to = values_of(value, src, &domains[target].values);
+            let mut restores = None;
+            if to.is_empty() {
+                // `state = this.previousState`: the states that field was saved in.
+                let saved = field_name(value, src).filter(|f| field_names.iter().any(|x| x == f));
+                let Some((states, field)) = saved
+                    .and_then(|f| enclosing_body(n).and_then(|b| saved_in(b, f, src, file, &field_names, &domains[target].values)).map(|v| (v, f)))
+                else {
+                    return; // dynamic: not resolved
+                };
+                to = states;
+                restores = Some(field.to_string());
+            }
+            let Some(method) = enclosing_method(n) else { return };
+            let creates = method.kind() == "constructor_declaration";
+            let (from, from_source, guards) = if creates {
+                (vec![], FromSource::None, vec![])
+            } else {
+                match guard(n, method, src, file, &field_names, &domains[target].values) {
+                    Some((from, guards)) => (from, FromSource::Guard, guards),
+                    None => (vec!["*".to_string()], FromSource::Unknown, vec![]),
+                }
+            };
+            let trigger = trigger_of(method, src);
+            let statement = statement_of(n);
+            let d = &mut domains[target];
+            if creates {
+                for v in &to {
+                    if !d.initial.contains(v) {
+                        d.initial.push(v.clone());
+                    }
+                }
+            }
+            let reason = match (&restores, from_source) {
+                (Some(f), _) => format!("restores `{f}`, which is only saved while the state is one of these"),
+                (None, from_source) => match from_source {
+                    FromSource::Guard => format!("the write is guarded by a check of `{}`", field_names.join("`/`")),
+                    FromSource::None => "set in the constructor".to_string(),
+                    _ => "no check of the state guards this write".to_string(),
+                },
+            };
+            d.transitions.push(Transition {
+                from,
+                to,
+                initial: creates,
+                trigger,
+                kind: if creates { WriteKind::Create } else { WriteKind::Update },
+                from_source,
+                guards,
+                excludes_self_loop: false,
+                event: None,
+                write: loc(file, n),
+                code: one_line(text(statement, src), 100),
+                confidence: if from_source == FromSource::Unknown { Confidence::Medium } else { Confidence::High },
+                reason: Some(reason),
+                rule: None,
+            });
+        });
+    }
+    // Two held enums with one name keep apart by package; unused copies (an API
+    // client's, a test's) are dropped first so they never force that.
+    let mut held: Vec<(Domain, &Enum)> = domains.into_iter().zip(&enums).filter(|(d, _)| !d.holders.is_empty()).collect();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for (d, _) in &held {
+        *count.entry(d.name.clone()).or_default() += 1;
+    }
+    for (d, e) in &mut held {
+        if count[&d.name] > 1 {
+            d.id = format!("java:{}.{}", e.package, e.name);
+        }
+    }
+    held.into_iter().map(|(d, _)| d).collect()
+}
+
+/// A constant of the domain: `OrderState.APPROVED` or a statically imported `APPROVED`.
+fn constant(n: Node, src: &str, values: &[String]) -> Option<String> {
+    let name = match n.kind() {
+        "field_access" => n.child_by_field_name("field").map(|f| text(f, src))?,
+        "identifier" => text(n, src),
+        _ => return None,
+    };
+    let upperish = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+    (values.is_empty() && upperish || values.iter().any(|v| v == name)).then(|| name.to_string())
+}
+
+/// `previousState` or `this.previousState`: the field a value reads, if any.
+fn field_name<'s>(n: Node, src: &'s str) -> Option<&'s str> {
+    match n.kind() {
+        "identifier" => Some(text(n, src)),
+        "field_access" if n.child_by_field_name("object").is_some_and(|o| o.kind() == "this") => n.child_by_field_name("field").map(|f| text(f, src)),
+        _ => None,
+    }
+}
+
+/// Every state `field` is saved in: each `field = state` in the class must sit
+/// under a guard on the state, and the guards' states are the answer.
+fn saved_in(body: Node, field: &str, src: &str, file: &SourceFile, fields: &[String], values: &[String]) -> Option<Vec<String>> {
+    let others: Vec<String> = fields.iter().filter(|f| *f != field).cloned().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut ok = true;
+    let mut any = false;
+    walk(body, &mut |n| {
+        if n.kind() != "assignment_expression" || n.child_by_field_name("left").and_then(|l| field_name(l, src)) != Some(field) {
+            return;
+        }
+        any = true;
+        let from_state = n.child_by_field_name("right").is_some_and(|r| reads_state(r, src, &others));
+        let guarded = enclosing_method(n).and_then(|m| guard(n, m, src, file, &others, values));
+        match (from_state, guarded) {
+            (true, Some((from, _))) if !from.iter().any(|f| f == "*") => out.extend(from),
+            _ => ok = false,
+        }
+    });
+    out.sort();
+    out.dedup();
+    (ok && any && !out.is_empty()).then_some(out)
+}
+
+/// The states a written value can be: a constant, or either side of `c ? A : B`.
+fn values_of(n: Node, src: &str, values: &[String]) -> Vec<String> {
+    match n.kind() {
+        "parenthesized_expression" => named_children(n).first().map(|c| values_of(*c, src, values)).unwrap_or_default(),
+        "ternary_expression" => {
+            let (Some(a), Some(b)) = (n.child_by_field_name("consequence"), n.child_by_field_name("alternative")) else { return vec![] };
+            let (a, b) = (values_of(a, src, values), values_of(b, src, values));
+            if a.is_empty() || b.is_empty() {
+                return vec![];
+            }
+            let mut out = [a, b].concat();
+            out.sort();
+            out.dedup();
+            out
+        }
+        _ => constant(n, src, values).into_iter().collect(),
+    }
+}
+
+fn enclosing_body(n: Node) -> Option<Node> {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if p.kind() == "class_body" || p.kind() == "enum_body_declarations" {
+            return Some(p);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn enclosing_method(n: Node) -> Option<Node> {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if is_method(p) && p.kind() != "lambda_expression" {
+            return Some(p);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn trigger_of(method: Node, src: &str) -> String {
+    let name = method.child_by_field_name("name").map(|v| text(v, src)).unwrap_or("?");
+    if method.kind() == "constructor_declaration" { format!("new {name}") } else { name.to_string() }
+}
+
+fn statement_of(n: Node) -> Node {
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        if p.kind().ends_with("statement") || p.kind() == "block" || is_method(p) {
+            return if p.kind().ends_with("statement") { p } else { cur };
+        }
+        cur = p;
+    }
+    n
+}
+
+/// Is `n` a read of the state: `state`, `this.state`, `getState()`, `x.getState()`?
+fn reads_state(n: Node, src: &str, fields: &[String]) -> bool {
+    match n.kind() {
+        "parenthesized_expression" => named_children(n).first().is_some_and(|c| reads_state(*c, src, fields)),
+        "identifier" => fields.iter().any(|f| f == text(n, src)),
+        "field_access" => n.child_by_field_name("field").is_some_and(|f| fields.iter().any(|x| x == text(f, src))),
+        "method_invocation" => n.child_by_field_name("name").is_some_and(|m| {
+            let m = text(m, src);
+            fields.iter().any(|f| m.len() == f.len() + 3 && m.starts_with("get") && m[3..].eq_ignore_ascii_case(f))
+        }),
+        _ => false,
+    }
+}
+
+/// The states a condition says the field is in when it holds (`state == A || state == B`),
+/// or, negated, the states it excludes (`state != A && state != B` holds outside A and B).
+fn tested(cond: Node, src: &str, fields: &[String], values: &[String]) -> Option<(Vec<String>, bool)> {
+    let cond = if cond.kind() == "parenthesized_expression" { named_children(cond).first().copied()? } else { cond };
+    match cond.kind() {
+        "binary_expression" => {
+            let op = text(cond.child_by_field_name("operator")?, src);
+            let (l, r) = (cond.child_by_field_name("left")?, cond.child_by_field_name("right")?);
+            match op {
+                "==" | "!=" => {
+                    let v = if reads_state(l, src, fields) {
+                        constant(r, src, values)?
+                    } else if reads_state(r, src, fields) {
+                        constant(l, src, values)?
+                    } else {
+                        return None;
+                    };
+                    Some((vec![v], op == "!="))
+                }
+                "||" | "&&" => {
+                    let (a, an) = tested(l, src, fields, values)?;
+                    let (b, bn) = tested(r, src, fields, values)?;
+                    // `A || B` with both positive, or `!A && !B` with both negated.
+                    let ok = (op == "||" && !an && !bn) || (op == "&&" && an && bn);
+                    ok.then(|| ([a, b].concat(), an))
+                }
+                _ => None,
+            }
+        }
+        "unary_expression" if text(cond, src).starts_with('!') => {
+            let (v, neg) = tested(cond.child_by_field_name("operand")?, src, fields, values)?;
+            Some((v, !neg))
+        }
+        // `state.equals(A)`, `A.equals(state)`
+        "method_invocation" if cond.child_by_field_name("name").is_some_and(|m| text(m, src) == "equals") => {
+            let obj = cond.child_by_field_name("object")?;
+            let arg = named_children(cond.child_by_field_name("arguments")?).into_iter().next()?;
+            let v = if reads_state(obj, src, fields) {
+                constant(arg, src, values)?
+            } else if reads_state(arg, src, fields) {
+                constant(obj, src, values)?
+            } else {
+                return None;
+            };
+            Some((vec![v], false))
+        }
+        _ => None,
+    }
+}
+
+/// Does running this statement always leave the method (`throw`, `return`)?
+fn exits(n: Node) -> bool {
+    match n.kind() {
+        "throw_statement" | "return_statement" => true,
+        "block" => named_children(n).last().is_some_and(|s| exits(*s)),
+        _ => false,
+    }
+}
+
+/// The prior states a guard allows at `write`, and the guards that say so.
+fn guard(write: Node, method: Node, src: &str, file: &SourceFile, fields: &[String], values: &[String]) -> Option<(Vec<String>, Vec<Guard>)> {
+    let g = |n: Node| Guard { caller: None, text: one_line(text(n, src), 80), about_state: true, location: loc(file, n) };
+    let mut cur = write;
+    while let Some(p) = cur.parent() {
+        if p.id() == method.id() {
+            break;
+        }
+        match p.kind() {
+            // `switch (state) { case A: case B: ...write... }` and `case A, B -> ...`
+            "switch_block_statement_group" | "switch_rule" => {
+                let switch = p.parent().and_then(|b| b.parent()).filter(|s| matches!(s.kind(), "switch_expression" | "switch_statement"));
+                if let Some(switch) = switch
+                    && switch.child_by_field_name("condition").is_some_and(|c| reads_state(c, src, fields))
+                {
+                    // Empty groups just before fall through into this one (`case A: case B: ...`).
+                    let mut groups = vec![p];
+                    let mut prev = p.prev_named_sibling();
+                    while let Some(g) =
+                        prev.filter(|g| g.kind() == "switch_block_statement_group" && named_children(*g).iter().all(|c| c.kind() == "switch_label"))
+                    {
+                        groups.push(g);
+                        prev = g.prev_named_sibling();
+                    }
+                    groups.reverse();
+                    let mut from = Vec::new();
+                    for label in groups.iter().flat_map(|g| named_children(*g)).filter(|l| l.kind() == "switch_label") {
+                        if text(label, src).trim_start().starts_with("default") {
+                            return Some((vec!["*".into()], vec![g(label)]));
+                        }
+                        for c in named_children(label) {
+                            if let Some(v) = constant(c, src, values) {
+                                from.push(v);
+                            }
+                        }
+                    }
+                    if !from.is_empty() {
+                        return Some((from, vec![g(switch.child_by_field_name("condition").unwrap_or(switch))]));
+                    }
+                }
+            }
+            // `if (state == A) { ...write... }`, or the `else` of `if (state != A)`.
+            "if_statement" => {
+                if let Some(cond) = p.child_by_field_name("condition")
+                    && let Some((v, negated)) = tested(cond, src, fields, values)
+                {
+                    let in_then = p.child_by_field_name("consequence").is_some_and(|c| c.id() == cur.id());
+                    if in_then != negated {
+                        return Some((v, vec![g(cond)]));
+                    }
+                }
+            }
+            // `if (state != A) throw ...;` earlier in the same block.
+            "block" | "constructor_body" => {
+                for s in named_children(p).into_iter().take_while(|s| s.start_byte() < cur.start_byte()).collect::<Vec<_>>().into_iter().rev() {
+                    if s.kind() != "if_statement" || !s.child_by_field_name("consequence").is_some_and(exits) {
+                        continue;
+                    }
+                    if let Some(cond) = s.child_by_field_name("condition")
+                        && let Some((v, true)) = tested(cond, src, fields, values)
+                    {
+                        return Some((v, vec![g(cond)]));
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = p;
+    }
+    None
+}

@@ -11,6 +11,7 @@ mod explicit;
 pub mod export;
 mod flow;
 mod http;
+mod java;
 mod links;
 mod model;
 mod prisma;
@@ -61,9 +62,10 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     let text = |(rel, text): &&(&str, &str)| source::TextFile { rel: rel.to_string(), text: text.to_string() };
     let schemas = sources.iter().filter(|(rel, _)| rel.ends_with(".prisma")).map(|s| text(&s)).collect();
     let rust = sources.iter().filter(|(rel, _)| rel.ends_with(".rs")).map(|s| text(&s)).collect();
+    let java = sources.iter().filter(|(rel, _)| rel.ends_with(".java")).map(|(rel, text)| SourceFile::parse(rel, text.to_string())).collect();
     let files = sources
         .iter()
-        .filter(|(rel, _)| !rel.ends_with(".prisma") && !rel.ends_with(".rs"))
+        .filter(|(rel, _)| !rel.ends_with(".prisma") && !rel.ends_with(".rs") && !rel.ends_with(".java"))
         .map(|(rel, text)| SourceFile::parse(rel, text.to_string()))
         .collect();
     let ws = Workspace {
@@ -72,6 +74,7 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         has_package_json: !npm.is_empty(),
         schemas,
         rust,
+        java,
     };
     analyze("(memory)".into(), ws, &types::TypeIndex::default())
 }
@@ -94,6 +97,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let _enums = syntax::EnumScope::new(enums);
     let mut domains = domains::discover_domains(&ws.files);
     domains.extend(prisma::domains(&ws.schemas));
+    domains.extend(java::domains(&ws.java));
     lap("domains");
     let calls = callers::CallIndex::new(&ws.files);
     lap("calls");
@@ -106,7 +110,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("shapes");
     domains.extend(explicit::explicit_machines(&ws.files, &facts));
     build::sort_domains(&mut domains);
-    let mut graph = build::graph(root, ws.files.len(), facts.recognizers_run.clone(), &domains);
+    let mut graph = build::graph(root, ws.files.len() + ws.java.len(), facts.recognizers_run.clone(), &domains);
     http::append(&mut graph, &ws.files, &facts);
     links::append(&mut graph, &ws.files, &facts, links);
     links::mirrors(&mut graph, &domains);
@@ -115,6 +119,6 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("flow");
     ui::append(&mut graph, &ws.files, &facts, &calls, &domains);
     lap("ui");
-    flow::fingerprint(&mut graph, &ws.files);
+    flow::fingerprint(&mut graph, ws.files.iter().chain(&ws.java));
     Ok(graph)
 }

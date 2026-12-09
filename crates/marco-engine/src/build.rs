@@ -42,6 +42,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 (_, Realm::Convex) => "convex",
                 (_, Realm::Prisma) => "prisma",
                 (_, Realm::Typescript) => "typescript",
+                (_, Realm::Java) => "java",
             }),
         );
         nodes.insert(
@@ -77,7 +78,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 });
             let (owner_id, owner_kind) = match d.realm {
                 Realm::Convex | Realm::Prisma => (format!("table:{}", h.owner), NodeKind::Datastore),
-                Realm::Typescript => (format!("type:{}", h.owner), NodeKind::Type),
+                Realm::Typescript | Realm::Java => (format!("type:{}", h.owner), NodeKind::Type),
             };
             nodes.entry(owner_id.clone()).or_insert_with(|| Node {
                 id: owner_id.clone(),

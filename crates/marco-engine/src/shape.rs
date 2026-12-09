@@ -526,7 +526,7 @@ pub(crate) fn attach_shapes(files: &[SourceFile], domains: &mut [Domain]) {
                     None => continue,
                 },
                 // Prisma models are not TypeScript; their shape is not read yet.
-                Realm::Prisma => continue,
+                Realm::Prisma | Realm::Java => continue,
                 Realm::Typescript => match index.types.get(&h.owner) {
                     Some(decl) => {
                         seen.insert(h.owner.clone());

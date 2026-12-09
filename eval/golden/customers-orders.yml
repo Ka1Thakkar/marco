@@ -1,0 +1,11 @@
+repo: customers-orders
+commit: 894f2dbbe9aba2be6129748b6bbf5f30356deb07
+notes: "Source: https://github.com/eventuate-tram/eventuate-tram-sagas-examples-customers-and-orders, Apache 2.0 (LICENSE). Scope: the Order aggregate in order-service-domain. The API gateway's and end-to-end tests' copies of OrderState hold no state and are excluded. approve and reject do not check the state; CreateOrderSaga calls them only on a pending order, but that guard lives in the saga, so the prior state is unconstrained in the aggregate."
+machines:
+  - name: "OrderState"
+    states: ["PENDING", "APPROVED", "REJECTED"]
+    initial: ["PENDING"]
+    transitions:
+      - {from: [], to: ["PENDING"], trigger: "new Order", write: {file: "order-service/order-service-domain/src/main/java/io/eventuate/examples/tram/sagas/customersandorders/orders/domain/Order.java", line: 32}}
+      - {from: ["*"], to: ["APPROVED"], trigger: "approve", write: {file: "order-service/order-service-domain/src/main/java/io/eventuate/examples/tram/sagas/customersandorders/orders/domain/Order.java", line: 52}}
+      - {from: ["*"], to: ["REJECTED"], trigger: "reject", write: {file: "order-service/order-service-domain/src/main/java/io/eventuate/examples/tram/sagas/customersandorders/orders/domain/Order.java", line: 56}}

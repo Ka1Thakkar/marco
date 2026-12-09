@@ -22,7 +22,11 @@ impl SourceFile {
     pub fn parse(rel: &str, text: String) -> SourceFile {
         let ext = rel.rsplit('.').next().unwrap_or("");
         // JS and JSX use the TSX grammar: it accepts plain JavaScript and JSX.
-        let lang = if matches!(ext, "ts" | "mts" | "cts") { SupportLang::TypeScript } else { SupportLang::Tsx };
+        let lang = match ext {
+            "ts" | "mts" | "cts" => SupportLang::TypeScript,
+            "java" => SupportLang::Java,
+            _ => SupportLang::Tsx,
+        };
         let grep = lang.ast_grep(&text);
         SourceFile { rel: rel.to_string(), text, lang, grep }
     }
@@ -49,6 +53,8 @@ pub(crate) struct Workspace {
     pub schemas: Vec<TextFile>,
     /// Rust files that may declare Tauri commands.
     pub rust: Vec<TextFile>,
+    /// Java sources, parsed with the Java grammar and read by `java.rs` only.
+    pub java: Vec<SourceFile>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -59,6 +65,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut has_package_json = false;
     let mut schemas = Vec::new();
     let mut rust = Vec::new();
+    let mut java = Vec::new();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
         let path = entry.path();
@@ -85,6 +92,12 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             continue;
         }
+        if ext == "java" && !is_excluded(&rel) && !crate::java::is_test(&rel) && !rel.contains("/build/") && !rel.contains("/target/") {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                java.push(SourceFile::parse(&rel, text));
+            }
+            continue;
+        }
         if !SOURCE_EXTENSIONS.contains(&ext) || is_excluded(&rel) {
             continue;
         }
@@ -97,7 +110,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     rust.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust })
+    java.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, java })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

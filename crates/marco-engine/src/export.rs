@@ -168,6 +168,7 @@ fn machine_section(out: &mut String, g: &Graph, m: &StateMachine) {
         "convex" => "Convex validator",
         "prisma" => "Prisma enum",
         "xstate" => "XState machine",
+        "java" => "Java enum",
         _ => "TypeScript union",
     };
     out.push_str(&format!("## {} ({kind})\n\n", m.name));
