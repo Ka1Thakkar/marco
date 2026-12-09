@@ -1,3 +1,5 @@
+import { Icon } from "./Icon";
+import { keyHint } from "./shortcuts";
 import { useMemo } from "react";
 import { layout } from "./layout";
 import { guardsOf, label } from "./model";
@@ -20,6 +22,7 @@ export function Inspector({ machine }: { machine: Machine }) {
     <>
       <div className="ptabs">
         <button className="on">Inspector</button>
+        <span className="sp" /><button className="x" data-toggle="right" aria-label="Hide right panel" title={"Hide right panel" + keyHint("panes.right", s.kover)} onClick={() => dispatch({ type: "pane", pane: "right" })}><Icon name="close" /></button>
       </div>
       <div className="pbody ins">
         <div className="head">
@@ -49,6 +52,7 @@ export function Inspector({ machine }: { machine: Machine }) {
         {s.state && (
           <>
             <h4>Leaves to</h4>
+            {!L.edges.some((e) => e.from === s.state || e.from === "*") && <div className="none">Nothing leaves this state.</div>}
             {layout(machine)
               .edges.filter((e) => e.from === s.state || e.from === "*")
               .map((e) => (

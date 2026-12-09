@@ -1,7 +1,7 @@
 // Build first. Generate the graph with the CLI, then pass its path as argument 1.
 // Assets are fulfilled in-process so the test needs no HTTP server.
 import { chromium } from "@playwright/test";
-import { readFile } from "node:fs/promises";
+import { readFile, mkdir } from "node:fs/promises";
 import { resolve, extname, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
@@ -152,14 +152,26 @@ try {
     el.style.flex = "";
     el.style.height = "";
   });
+  const modifier = await page.evaluate(() => /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent) ? "Meta" : "Control");
+  const panelKeys = { left: "b", bottom: "j", right: "Alt+b" };
   for (const pane of ["left", "bottom", "right"]) {
-    await page.locator(`.toggles [data-toggle="${pane}"]`).click();
+    await page.keyboard.press(`${modifier}+${panelKeys[pane]}`);
     assert.equal(await page.locator(`[data-pane="${pane}"] > *`).count(), 0);
-    await page.locator(`.toggles [data-toggle="${pane}"]`).click();
+    await page.keyboard.press(`${modifier}+${panelKeys[pane]}`);
   }
+  const screenshots = resolve(ui, "smoke-screenshots");
+  await mkdir(screenshots, { recursive: true });
+  assert.equal(await page.locator(".zoom button svg").count(), 4);
+  await page.locator(".canvas").screenshot({ path: resolve(screenshots, "canvas-controls.png") });
+  await page.locator('[data-pane="left"]').screenshot({ path: resolve(screenshots, "explorer.png") });
   await page.locator("#q").fill("BOOK");
   await page.locator(".results button").first().click();
   assert.equal(await page.locator("#q").inputValue(), "");
+  await page.waitForFunction(() => {
+    const frame = document.querySelector(".cl.on .frame")?.getBoundingClientRect();
+    const canvas = document.querySelector(".canvas")?.getBoundingClientRect();
+    return frame && canvas && frame.left >= canvas.left && frame.right <= canvas.right && frame.top >= canvas.top && frame.bottom <= canvas.bottom;
+  });
   await page.locator('[data-mode="compare"]').click();
   await page.locator('[data-menu="base"]').waitFor();
   await page.locator('[data-menu="base"]').click();
@@ -184,7 +196,9 @@ try {
     ),
     290,
   );
-  await page.locator("[data-settings]").click();
+  await page.keyboard.press(`${modifier}+,`);
+  await page.getByRole("dialog", { name: "Settings" }).waitFor();
+  await page.locator(".ksheet").screenshot({ path: resolve(screenshots, "settings.png") });
   await page.locator('[data-scheme="dark"]').click();
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   await page.locator('[data-themeid="marco"]').click();
@@ -211,13 +225,13 @@ try {
   await page.locator("[data-keys]").click();
   await page.locator(".ksheet").waitFor();
   await page.locator('[data-krec="panes.left"]').click();
-  await page.keyboard.press("2");
+  await page.keyboard.press(`${modifier}+j`);
   await page.locator("[data-kswap]").click();
   await page.waitForFunction(
     () =>
       JSON.parse(localStorage.getItem("test-shortcuts") || "{}")[
         "panes.left"
-      ] === "2",
+      ] === "Mod+J",
   );
   await page.locator("[data-kresetall]").click();
   await page.waitForFunction(
@@ -225,6 +239,14 @@ try {
   );
   await page.keyboard.press("Escape");
   await page.locator(".ksheet").waitFor({ state: "detached" });
+  await page.keyboard.press(`${modifier}+,`);
+  await page.setViewportSize({ width: 320, height: 360 });
+  for (const tab of ["[data-appearance]", "[data-keys]"]) {
+    await page.locator(tab).click();
+    assert.ok(await page.locator(".ksheet").evaluate(el => { const r = el.getBoundingClientRect(); return r.x >= 0 && r.y >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth; }));
+  }
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1280, height: 820 });
   await page.reload();
   await page.locator(".cl").first().waitFor();
   assert.equal(

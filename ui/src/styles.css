@@ -341,3 +341,16 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .source-rem { background: var(--rem-soft); text-decoration: line-through; }
 .write-marker { color: var(--acc); cursor: pointer; padding: 0 4px; }
 .diff-numbers { white-space: pre; min-width: 90px; }
+
+/* Settings shares one bounded, scrolling dialog for appearance and bindings. */
+.ksheet { min-width: 0; }
+.ksheet .settings { position: static; width: auto; max-height: none; overflow: visible; border: 0; box-shadow: none; }
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.settings-tabs [aria-pressed="true"] { background: var(--mark); color: var(--mark-ink); }
+.krow { flex-wrap: wrap; }
+.khead { flex-wrap: wrap; }
+.kbody { min-height: 0; overflow-x: hidden; }
+.settings .themes button { width: 100%; }
+.settings .modes button, .settings .acts .btn { display: inline-flex; align-items: center; gap: 6px; }
+
+@media (max-width: 520px) { .krow { grid-template-columns: minmax(0, 1fr) auto; } .kacts { grid-column: 1 / -1; } .kconf span { flex-wrap: wrap; } }

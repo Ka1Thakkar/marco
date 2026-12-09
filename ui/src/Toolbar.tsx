@@ -1,6 +1,6 @@
-import { PaneIcon, PaletteIcon, Mark } from "./Icon";
+import { PaneIcon, Icon, Mark } from "./Icon";
 import { useState } from "react";
-import { SettingsPanel } from "./appearance";
+import { keyHint } from "./shortcuts";
 import { filterRefs, type Ref } from "./refs";
 import { useStore } from "./store";
 import type { Machine } from "./types";
@@ -119,7 +119,7 @@ export function Search({
       .includes(s.query.toLowerCase()),
   );
   return (
-    <div className="search">
+    <div className="search"><Icon name="search" />
       <input
         id="q"
         placeholder="Go to machine or state"
@@ -224,7 +224,8 @@ export function Toolbar({
           <button
             key={p}
             data-toggle={p}
-            title={"Toggle " + p}
+            aria-label={"Toggle " + p}
+            title={"Toggle " + p + keyHint("panes." + p, s.kover)}
             className={s.panes[p] ? "on" : ""}
             onClick={() => dispatch({ type: "pane", pane: p })}
           >
@@ -233,14 +234,15 @@ export function Toolbar({
         ))}
         <button
           data-settings
-          title="Appearance"
+          aria-label="Settings"
+          title={"Settings" + keyHint("settings.toggle", s.kover)}
           onClick={() =>
             dispatch({ type: "patch", value: { settings: !s.settings } })
           }
         >
-          <PaletteIcon />
+          <Icon name="gear" />
         </button>
-        {s.settings && <SettingsPanel />}
+
       </div>
     </header>
   );

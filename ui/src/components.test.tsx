@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import { ShortcutSheet } from "./keyboard";
+import { ShortcutSheet, useKeyboard } from "./keyboard";
 import { Pane } from "./Pane";
 import { StoreProvider, useStore } from "./store";
+import { bindings, IS_MAC } from "./shortcuts";
 import { RefMenu, Search } from "./Toolbar";
 afterEach(cleanup);
 function Harness() {
@@ -83,7 +84,43 @@ it("shortcut sheet exposes recording and reset controls", () => {
       <ShortcutSheet save={async () => {}} />
     </StoreProvider>,
   );
-  fireEvent.click(screen.getByText("1"));
+  fireEvent.click(screen.getByText("Keyboard shortcuts"));
+  fireEvent.click(screen.getByText("Mod+B"));
   expect(screen.getByText("Press keys…")).toBeTruthy();
   expect(screen.getByText("Reset all")).toBeTruthy();
+});
+
+function KeyboardHarness() {
+  const { s, dispatch } = useStore();
+  useKeyboard((id) => {
+    if (id === "settings.toggle") dispatch({ type: "patch", value: { settings: !s.settings } });
+    if (id.startsWith("panes.")) dispatch({ type: "pane", pane: id.slice(6) as "left" | "bottom" | "right" });
+  }, async () => {});
+  return <>{s.settings && <ShortcutSheet save={async () => {}} />}<output>{JSON.stringify(s.panes)}</output></>;
+}
+it("opens Settings with Mod+, and closes it with Escape or the binding", () => {
+  render(<StoreProvider><KeyboardHarness /></StoreProvider>);
+  const toggle = () => fireEvent.keyDown(document.body, { key: ",", code: "Comma", metaKey: IS_MAC, ctrlKey: !IS_MAC });
+  toggle();
+  expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+  expect(screen.getByText("Mode")).toBeTruthy();
+  fireEvent.click(screen.getByText("Keyboard shortcuts"));
+  expect(screen.getByText("Mod+Alt+B")).toBeTruthy();
+  fireEvent.keyDown(document.body, { key: "Escape", code: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  toggle(); toggle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+it("uses distinct rebindable panel defaults and toggles every panel", () => {
+  expect(bindings()["panes.left"]).toBe("Mod+B");
+  expect(bindings()["panes.bottom"]).toBe("Mod+J");
+  expect(bindings()["panes.right"]).toBe("Mod+Alt+B");
+  expect(bindings()["settings.toggle"]).toBe("Mod+,");
+  render(<StoreProvider><KeyboardHarness /></StoreProvider>);
+  for (const [key, code, altKey, pane] of [["b", "KeyB", false, "left"], ["j", "KeyJ", false, "bottom"], ["b", "KeyB", true, "right"]] as const) {
+    fireEvent.keyDown(document.body, { key, code, altKey, metaKey: IS_MAC, ctrlKey: !IS_MAC });
+    expect(JSON.parse(screen.getByRole("status").textContent!)[pane]).toBe(false);
+    fireEvent.keyDown(document.body, { key, code, altKey, metaKey: IS_MAC, ctrlKey: !IS_MAC });
+    expect(JSON.parse(screen.getByRole("status").textContent!)[pane]).toBe(true);
+  }
 });

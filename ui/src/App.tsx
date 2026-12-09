@@ -186,7 +186,7 @@ export function App() {
     else if (id === "mode.compare") void compare();
     else if (id === "mode.explore") patch({ mode: "explore" });
     else if (id === "search.focus") document.getElementById("q")?.focus();
-    else if (id === "help.shortcuts") patch({ keys: !s.keys });
+    else if (id === "help.shortcuts") patch({ settings: true, keys: true });
     else if (id === "settings.toggle") patch({ settings: !s.settings });
     else if (id === "zoom.in") canvas.current?.zoom(1.25);
     else if (id === "zoom.out") canvas.current?.zoom(0.8);
@@ -327,7 +327,7 @@ export function App() {
           <Inspector machine={machine} />
         </Pane>
       </main>
-      {s.keys && <ShortcutSheet save={save} />}
+      {s.settings && <ShortcutSheet save={save} />}
       <BusyToast text={s.busy ?? s.error} />
     </div>
   );
