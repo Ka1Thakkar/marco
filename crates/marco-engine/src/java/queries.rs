@@ -16,8 +16,8 @@ use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
 use super::constants::Constants;
-use super::domains::{constant, enclosing_method, trigger_of};
-use crate::model::{Domain, Guard, Transition};
+use super::domains::{States, enclosing_method, state, trigger_of, values_of};
+use crate::model::{Domain, Guard, Holder, Transition};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
@@ -29,6 +29,8 @@ enum Val {
     Index(usize),
     /// `'PAID'` or `com.shop.OrderState.PAID`.
     Literal(String),
+    /// `CASE WHEN ... THEN 'FAILED' ELSE 'DONE' END`: one of these literals.
+    Choice(Vec<String>),
     /// `status IN :states`
     InParam(String),
     Other,
@@ -42,6 +44,10 @@ struct Update {
 
 fn val(s: &str) -> Val {
     let s = s.trim().trim_end_matches(')').trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("case ") && lower.ends_with(" end") {
+        return choice(&s[..s.len() - 4], &lower[..s.len() - 4]);
+    }
     if let Some(p) = s.strip_prefix(':') {
         return Val::Param(p.trim().to_string());
     }
@@ -57,6 +63,36 @@ fn val(s: &str) -> Val {
         return Val::Literal(s.rsplit('.').next().unwrap_or(s).to_string());
     }
     Val::Other
+}
+
+/// The results of a `CASE`: each `THEN` and the `ELSE`, all literals, or nothing.
+fn choice(s: &str, lower: &str) -> Val {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = (s, lower);
+    loop {
+        let then = rest.1.find(" then ");
+        let els = rest.1.find(" else ");
+        let (at, len) = match (then, els) {
+            (Some(t), Some(e)) if t < e => (t, 6),
+            (Some(t), None) => (t, 6),
+            (_, Some(e)) => (e, 6),
+            (None, None) => break,
+        };
+        let after = (&rest.0[at + len..], &rest.1[at + len..]);
+        let end = [" when ", " else ", " then "].iter().filter_map(|k| after.1.find(k)).min().unwrap_or(after.0.len());
+        match val(&after.0[..end]) {
+            Val::Literal(v) => out.push(v),
+            _ => return Val::Other,
+        }
+        rest = (&after.0[end..], &after.1[end..]);
+    }
+    // Without an `ELSE`, no branch taken leaves the field NULL: not a state.
+    if out.is_empty() || !lower.contains(" else ") {
+        return Val::Other;
+    }
+    out.sort();
+    out.dedup();
+    Val::Choice(out)
 }
 
 /// `o.status` → `status`
@@ -208,7 +244,7 @@ fn field_type(at: Node, name: &str, src: &str) -> Option<String> {
 
 /// The simple class a call runs on: the class around it for `m()` and
 /// `this.m()`, else the declared type of the field or local it is called on.
-fn receiver_type(files: &[SourceFile], fi: usize, call: Node) -> Option<String> {
+pub(super) fn receiver_type(files: &[SourceFile], fi: usize, call: Node) -> Option<String> {
     let src = files[fi].text.as_str();
     let simple = |t: &str| t.split('<').next().unwrap_or(t).rsplit('.').next().unwrap_or(t).trim().to_string();
     match call.child_by_field_name("object") {
@@ -239,16 +275,19 @@ fn receiver_type(files: &[SourceFile], fi: usize, call: Node) -> Option<String> 
 
 struct Ctx<'a, 't> {
     files: &'t [SourceFile],
+    consts: &'a Constants<'t>,
     /// Method name → calls of it, for following a parameter to its callers.
     calls: &'a HashMap<String, Vec<(usize, Node<'t>)>>,
 }
 
 impl Ctx<'_, '_> {
     /// The states an argument can be, and whether a caller had to be followed.
-    fn values(&self, fi: usize, arg: Node, states: &[String], depth: usize) -> Option<(Vec<String>, bool)> {
+    fn values(&self, fi: usize, arg: Node, states: &States, depth: usize) -> Option<(Vec<String>, bool)> {
         let src = self.files[fi].text.as_str();
-        if let Some(v) = constant(arg, src, states) {
-            return Some((vec![v], false));
+        let of = |n: Node| state(n, fi, self.consts, states);
+        let direct = values_of(arg, &of);
+        if !direct.is_empty() {
+            return Some((direct, false));
         }
         if arg.kind() != "identifier" || depth > 2 {
             return None;
@@ -296,10 +335,10 @@ impl Ctx<'_, '_> {
                 "assignment_expression" if n.child_by_field_name("left").is_some_and(|l| text(l, src) == name) => n.child_by_field_name("right"),
                 _ => return,
             };
-            match value.and_then(|v| constant(v, src, states)) {
-                Some(v) => out.push(v),
-                None if value.is_none() => {} // `Status s;` declared, set later
-                None => ok = false,
+            match value.map(|v| values_of(v, &of)) {
+                Some(vs) if !vs.is_empty() => out.extend(vs),
+                None => {} // `Status s;` declared, set later
+                Some(_) => ok = false,
             }
         });
         out.sort();
@@ -308,20 +347,44 @@ impl Ctx<'_, '_> {
     }
 
     /// `List.of(A, B)` or `EnumSet.of(A, B)`: the states in a collection argument.
-    fn list(&self, fi: usize, arg: Node, states: &[String]) -> Option<Vec<String>> {
-        let src = self.files[fi].text.as_str();
+    fn list(&self, fi: usize, arg: Node, states: &States) -> Option<Vec<String>> {
         if arg.kind() != "method_invocation" {
             return None;
         }
         let items = args(arg);
-        let vs: Vec<String> = items.iter().filter_map(|a| constant(*a, src, states)).collect();
+        let vs: Vec<String> = items.iter().filter_map(|a| state(*a, fi, self.consts, states)).collect();
         (!vs.is_empty() && vs.len() == items.len()).then_some(vs)
     }
 }
 
+/// The names queries use for a holder: its class's `@Table`/`@Entity`
+/// names and its `@Column` name, lowercase.
+pub(super) struct Mapped {
+    pub tables: Vec<String>,
+    pub column: Option<String>,
+}
+
+/// (domain, holder index) → the names its holder is mapped to.
+pub(super) type Names = HashMap<(usize, usize), Mapped>;
+
+/// The entity or table an `UPDATE` names: `UPDATE Order o SET ...` → `Order`.
+fn target(query: &str) -> String {
+    let unquote = |s: &str| s.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']')).to_ascii_lowercase();
+    let name = query.split_whitespace().nth(1).unwrap_or("");
+    unquote(name.rsplit('.').next().unwrap_or(""))
+}
+
 /// Add a transition for each call of a repository `UPDATE` that sets a state field.
-/// `domain_of_type` maps a declared type, in a file, to a domain.
-pub(super) fn add(files: &[SourceFile], consts: &Constants, domains: &mut [Domain], domain_of_type: &dyn Fn(&SourceFile, &str) -> Option<usize>) {
+/// `domain_of_type` maps a declared type, in a file, to a domain; `open`
+/// marks the domains of `String` fields, found by the entity the query names.
+pub(super) fn add(
+    files: &[SourceFile],
+    consts: &Constants,
+    domains: &mut [Domain],
+    open: &[bool],
+    names: &Names,
+    domain_of_type: &dyn Fn(&SourceFile, &str) -> Option<usize>,
+) {
     let methods = methods(files, consts);
     if methods.is_empty() {
         return;
@@ -336,7 +399,7 @@ pub(super) fn add(files: &[SourceFile], consts: &Constants, domains: &mut [Domai
             }
         });
     }
-    let ctx = Ctx { files, calls: &calls };
+    let ctx = Ctx { files, consts, calls: &calls };
     for m in &methods {
         let same_name: Vec<&Method> = methods.iter().filter(|o| o.name == m.name && o.params.len() == m.params.len()).collect();
         let index_of = |v: &Val| match v {
@@ -345,25 +408,53 @@ pub(super) fn add(files: &[SourceFile], consts: &Constants, domains: &mut [Domai
             _ => None,
         };
         let (mf, mnode) = m.at;
+        // The holders on the entity or table the query names.
+        let entity = target(&m.query);
         for (set_field, set_val) in &m.update.sets {
-            // The domain: the declared type of the SET parameter, else the one
-            // domain that holds this field and has the literal state.
-            let domain = match set_val {
-                Val::Literal(v) => {
-                    let found: Vec<usize> = (0..domains.len())
-                        .filter(|&d| domains[d].values.contains(v) && domains[d].holders.iter().any(|h| h.field == *set_field))
-                        .collect();
-                    match found.as_slice() {
-                        [d] => Some(*d),
-                        _ => None,
-                    }
-                }
-                other => index_of(other).and_then(|i| domain_of_type(&files[mf], &m.params[i].1)),
+            let column = set_field.to_ascii_lowercase();
+            let mapped = |d: usize, i: usize| names.get(&(d, i));
+            let is_field = |d: usize, i: usize, h: &Holder| {
+                h.field == *set_field || snake(&h.field) == column || mapped(d, i).and_then(|m| m.column.as_ref()) == Some(&column)
             };
-            let Some(d) = domain.filter(|&d| domains[d].holders.iter().any(|h| h.field == *set_field || snake(&h.field) == *set_field)) else {
+            let owns = |d: usize, i: usize, h: &Holder| {
+                h.owner.to_ascii_lowercase() == entity || snake(&h.owner) == entity || mapped(d, i).is_some_and(|m| m.tables.contains(&entity))
+            };
+            let holds = |d: usize, owned: bool| domains[d].holders.iter().enumerate().any(|(i, h)| is_field(d, i, h) && (!owned || owns(d, i, h)));
+            // The domain: this field's holder on the named entity, else an enum
+            // the SET parameter's type or the literal state names.
+            let owned: Vec<usize> = (0..domains.len()).filter(|&d| holds(d, true)).collect();
+            let literals: &[String] = match set_val {
+                Val::Literal(v) => std::slice::from_ref(v),
+                Val::Choice(vs) => vs.as_slice(),
+                _ => &[],
+            };
+            let param_type = index_of(set_val).map(|i| m.params[i].1.trim());
+            let fits = |d: usize| match param_type {
+                Some(ty) => domain_of_type(&files[mf], ty) == Some(d) || open[d] && matches!(ty, "String" | "java.lang.String"),
+                None => !literals.is_empty() && (open[d] || literals.iter().all(|v| domains[d].values.contains(v))),
+            };
+            let domain = match owned.as_slice() {
+                [d] => Some(*d).filter(|&d| fits(d)),
+                // No single holder on the named entity: an enum the value or parameter type names.
+                _ => match param_type {
+                    Some(ty) => domain_of_type(&files[mf], ty),
+                    None if !literals.is_empty() => {
+                        let found: Vec<usize> = (0..domains.len())
+                            .filter(|&d| !open[d] && literals.iter().all(|v| domains[d].values.contains(v)) && holds(d, false))
+                            .collect();
+                        match found.as_slice() {
+                            [d] => Some(*d),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                },
+            };
+            let Some(d) = domain.filter(|&d| holds(d, false)) else {
                 continue;
             };
-            let states = domains[d].values.clone();
+            let values = domains[d].values.clone();
+            let states = States { values: &values, open: open[d] };
             for (cf, call) in calls.get(&m.name).into_iter().flatten() {
                 let a = args(*call);
                 if a.len() != m.params.len() {
@@ -374,13 +465,16 @@ pub(super) fn add(files: &[SourceFile], consts: &Constants, domains: &mut [Domai
                     continue;
                 }
                 let to = match set_val {
-                    Val::Literal(v) => Some((vec![v.clone()], false)),
+                    Val::Literal(v) if !open[d] || word_like(v) => Some((vec![v.clone()], false)),
+                    Val::Choice(vs) if !open[d] || vs.iter().all(|v| word_like(v)) => Some((vs.clone(), false)),
+                    Val::Literal(_) | Val::Choice(_) => None,
                     other => index_of(other).and_then(|i| ctx.values(*cf, a[i], &states, 0)),
                 };
                 let Some((mut to, followed)) = to else { continue };
                 to.sort();
                 let from = m.update.wheres.iter().find(|(f, _)| f == set_field).and_then(|(_, w)| match w {
-                    Val::Literal(v) => Some(vec![v.clone()]),
+                    Val::Literal(v) if !open[d] || word_like(v) => Some(vec![v.clone()]),
+                    Val::Literal(_) => None,
                     Val::InParam(p) => m.params.iter().position(|(n, _)| n == p).and_then(|i| ctx.list(*cf, a[i], &states)),
                     other => index_of(other).and_then(|i| ctx.values(*cf, a[i], &states, 0)).map(|(v, _)| v),
                 });
@@ -427,6 +521,10 @@ pub(super) fn add(files: &[SourceFile], consts: &Constants, domains: &mut [Domai
     }
 }
 
+fn word_like(v: &str) -> bool {
+    !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn snake(s: &str) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -455,5 +553,12 @@ mod tests {
         assert_eq!(u.sets, vec![("state".into(), Val::Literal("DONE".into()))]);
         assert!(u.wheres.is_empty(), "an OR guards nothing");
         assert!(parse("SELECT o FROM Order o").is_none());
+        let u = parse(
+            "UPDATE Job j SET j.status = CASE WHEN j.failed > 0 THEN 'FAILED' ELSE 'DONE' END, j.at = CURRENT_TIMESTAMP WHERE j.status = 'RUNNING'",
+        )
+        .unwrap();
+        assert!(u.sets.contains(&("status".into(), Val::Choice(vec!["DONE".into(), "FAILED".into()]))));
+        let u = parse("UPDATE Job j SET j.status = CASE WHEN j.failed > 0 THEN 'FAILED' END WHERE j.id = :id").unwrap();
+        assert!(u.sets.contains(&("status".into(), Val::Other)), "no ELSE can leave it NULL");
     }
 }

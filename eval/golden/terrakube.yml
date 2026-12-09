@@ -1,6 +1,6 @@
 repo: terrakube
 commit: 25af7600fdb0b8e316b9e6714769e2483696ef0c
-notes: "Source: https://github.com/terrakube-io/terrakube, Apache 2.0. Scope: the three Java outbox state machines in the api module (run trigger events, repo webhook deliveries, notification outbox); written from source review before looking at marco's output. JobStatus and VcsStatus are left out: each name is declared both as a Java enum and in the TypeScript UI, and a golden name must match one machine. Each machine is created PENDING on a new object (a field initializer and an explicit setStatus), so creates have no prior state. Every later move is a Spring Data @Modifying @Query UPDATE whose expected and new states are passed as arguments (WHERE status = :expectedStatus); the write is the repository call and the trigger is the method making it. recordResult/recordDeliveryResult take the new state as a parameter; its callers pass exactly the three listed end states, so the closed set is expected rather than '*'."
+notes: "Source: https://github.com/terrakube-io/terrakube, Apache 2.0. Scope: the three Java outbox state machines in the api module (run trigger events, repo webhook deliveries, notification outbox); written from source review before looking at marco's output. JobStatus and VcsStatus are left out: each name is declared both as a Java enum and in the TypeScript UI, and a golden name must match one machine. Each machine is created PENDING on a new object (a field initializer and an explicit setStatus), so creates have no prior state. Every later move is a Spring Data @Modifying @Query UPDATE whose expected and new states are passed as arguments (WHERE status = :expectedStatus); the write is the repository call and the trigger is the method making it. recordResult/recordDeliveryResult take the new state as a parameter; its callers pass exactly the three listed end states, so the closed set is expected rather than '*'. Two String fields hold states too: Content.status is set 'pending' on a new configuration version and 'uploaded' by uploadFile after an early-exit check that it is still pending; Workspace.driftStatus is written only by the updateDrift query, with 'drifted' or 'clean' (String constants, chosen by a ternary into a local) and no prior-state test. No migration gives either column a default."
 machines:
   - name: "RunTriggerEventStatus"
     states: ["PENDING", "PROCESSING", "PROCESSED", "FAILED"]
@@ -33,3 +33,14 @@ machines:
       - {from: ["FAILED"], to: ["PENDING"], trigger: "rearmForRetry", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 117}}
       - {from: ["SENDING"], to: ["PENDING"], trigger: "sweepStuckSendingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 129}}
       - {from: ["SENDING"], to: ["FAILED"], trigger: "sweepStuckSendingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 131}}
+  - name: "Content.status"
+    states: ["pending", "uploaded"]
+    initial: ["pending"]
+    transitions:
+      - {from: [], to: ["pending"], trigger: "createConfigurationVersion", write: {file: "api/src/main/java/io/terrakube/api/plugin/state/RemoteTfeService.java", line: 1869}}
+      - {from: ["pending"], to: ["uploaded"], trigger: "uploadFile", write: {file: "api/src/main/java/io/terrakube/api/plugin/state/RemoteTfeService.java", line: 1952}}
+  - name: "Workspace.driftStatus"
+    states: ["clean", "drifted"]
+    initial: []
+    transitions:
+      - {from: ["*"], to: ["clean", "drifted"], trigger: "record", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/drift/DriftCheckService.java", line: 78}}

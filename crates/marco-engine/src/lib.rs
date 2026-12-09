@@ -105,9 +105,8 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let mut domains = domains::discover_domains(&ws.files);
     domains.extend(prisma::domains(&ws.schemas));
     let langs: Vec<(&dyn lang::Language, &lang::LangFiles)> = lang::LANGUAGES.iter().copied().zip(&ws.langs).collect();
-    for (l, files) in &langs {
-        domains.extend(l.domains(files));
-    }
+    // Each adapter reads its own writes: TypeScript writes never land in them.
+    let lang_domains: Vec<_> = langs.iter().flat_map(|(l, files)| l.domains(files)).collect();
     lap("domains");
     let calls = callers::CallIndex::new(&ws.files);
     lap("calls");
@@ -115,6 +114,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("links");
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     defaults::apply(&ws.files, &facts, &mut domains);
+    domains.extend(lang_domains);
     lap("writes");
     shape::attach_shapes(&ws.files, &mut domains);
     lap("shapes");

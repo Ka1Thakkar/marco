@@ -1622,3 +1622,139 @@ fn java_repository_updates_are_transitions() {
     );
     assert_eq!(t("sweep"), vec![(v(&["FAILED", "RUNNING"]), v(&["PENDING"]))], "a literal SET and an IN list");
 }
+
+#[test]
+fn java_string_fields_written_from_a_closed_set_are_states() {
+    let entity = r#"
+        package shop;
+        @Entity class Upload {
+            public static final String RECEIVED = "received";
+            private String status;
+            private String stage = "new";
+            private String label;
+        }
+        class Report { private String status; }
+        class Address { private String state; }
+    "#;
+    let repo = r#"
+        package shop;
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query("UPDATE Upload u SET u.status = :status WHERE u.id = :id")
+            void setStatus(@Param("id") UUID id, @Param("status") String status);
+            @Modifying @Query("UPDATE Upload u SET u.status = CASE WHEN u.errors > 0 THEN 'failed' ELSE 'done' END WHERE u.id = :id AND u.status = 'checking'")
+            int settle(@Param("id") UUID id);
+        }
+    "#;
+    let service = r#"
+        package shop;
+        class Uploads {
+            private final UploadRepository uploads;
+            void open(HttpServletResponse response) {
+                Upload u = new Upload();
+                u.setStatus("pending");
+                u.setLabel("x");
+                response.setStatus(HttpServletResponse.SC_OK);
+            }
+            void receive(Upload u) {
+                if (!"pending".equals(u.getStatus())) { throw new IllegalStateException(); }
+                u.setStatus(Upload.RECEIVED);
+                u.setStage("seen");
+            }
+            void check(UUID id, boolean quick) { uploads.setStatus(id, quick ? "checking" : "queued"); }
+            void finish(UUID id) { uploads.settle(id); }
+            Report report() { Report r = new Report(); r.setStatus("ok"); return r; }
+            Report fail(Report r) { r.setStatus(r.getStatus()); return r; }
+            void move(Address a) { a.setState("CA"); }
+        }
+    "#;
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/Upload.java", entity),
+            ("src/main/java/shop/UploadRepository.java", repo),
+            ("src/main/java/shop/Uploads.java", service),
+        ],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "Upload.status");
+    let states: Vec<&str> = m.states.iter().map(|s| s.value.as_str()).collect();
+    assert_eq!(states, ["pending", "received", "checking", "queued", "done", "failed"], "the values written, in order");
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("open"), vec![(v(&[]), v(&["pending"]))], "a literal set on a new object is a create");
+    assert_eq!(t("receive"), vec![(v(&["pending"]), v(&["received"]))], "a String constant, guarded by an early exit");
+    assert_eq!(t("check"), vec![(v(&["*"]), v(&["checking", "queued"]))], "a String parameter of an UPDATE, both sides of a ternary");
+    assert_eq!(t("finish"), vec![(v(&["checking"]), v(&["done", "failed"]))], "a CASE in SET, a literal in WHERE");
+    let stage = machine(&g, "Upload.stage");
+    assert_eq!(stage.states.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(), ["new", "seen"], "a field initializer is the initial state");
+    let names: Vec<&str> = g.state_machines.iter().map(|m| m.name.as_str()).collect();
+    assert!(!names.contains(&"Upload.label"), "not named like a state");
+    assert!(!names.contains(&"Report.status"), "only set when made, or from itself: a label, not a state");
+    assert!(!names.contains(&"Address.state"), "one value is not a set of states");
+}
+
+#[test]
+fn java_string_states_keep_to_their_class_and_table() {
+    let src = r#"
+        package shop;
+        public enum State { NEW, DONE }
+        class Labels { public static final String DONE = "finished"; }
+        @Entity class Order { private State status = State.NEW; }
+        @Entity @Table(name = "uploads") class Upload { private String status = "NEW"; }
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query(value = "UPDATE public.uploads SET status = 'DONE' WHERE status = 'NEW'", nativeQuery = true)
+            int finish(@Param("id") UUID id);
+        }
+        class Uploads {
+            private final UploadRepository uploads;
+            void label(Upload u) { u.setStatus(Labels.DONE); }
+            void done(UUID id) { uploads.finish(id); }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/All.java", src)], &[]).unwrap();
+    let upload = machine(&g, "Upload.status");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = upload.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("label", v(&["*"]), v(&["finished"]))), "the receiver's String field, not Order's enum: {t:?}");
+    assert!(t.contains(&("done", v(&["NEW"]), v(&["DONE"]))), "a native UPDATE on the @Table name: {t:?}");
+    let order = machine(&g, "State");
+    assert!(order.transitions.iter().all(|t| t.trigger != "label" && t.trigger != "done"), "nothing lands on Order's enum");
+}
+
+#[test]
+fn java_string_states_by_package_and_column() {
+    let a = r#"
+        package a;
+        @Entity @Table(name = "uploads") public class Upload {
+            @Column(name = "upload_status") private String status = "NEW";
+        }
+    "#;
+    let b = r#"
+        package b;
+        @Entity public class Upload { private String status = "OPEN"; }
+    "#;
+    let service = r#"
+        package svc;
+        import a.Upload;
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query(value = "UPDATE uploads SET upload_status = 'DONE' WHERE upload_status = 'SENT'", nativeQuery = true)
+            int finish();
+        }
+        class Uploads {
+            private final UploadRepository uploads;
+            void send(Upload u) { u.setStatus("SENT"); }
+            void done() { uploads.finish(); }
+        }
+    "#;
+    let g =
+        index_sources(&[("src/main/java/a/Upload.java", a), ("src/main/java/b/Upload.java", b), ("src/main/java/svc/Uploads.java", service)], &[])
+            .unwrap();
+    let ms: Vec<&StateMachine> = g.state_machines.iter().filter(|m| m.name == "Upload.status").collect();
+    assert_eq!(ms.len(), 1, "b.Upload is never moved, so it is no machine");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = ms[0].transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("send", v(&["*"]), v(&["SENT"]))), "the imported Upload, not b's: {t:?}");
+    assert!(t.contains(&("done", v(&["SENT"]), v(&["DONE"]))), "a native UPDATE on the @Column name: {t:?}");
+}
