@@ -19,8 +19,10 @@ use crate::syntax::{named_children, property_name, string_value, text, unwrap_ex
 /// limit is reached; in practice only recursion stops expansion.
 const MAX_DEPTH: usize = 16;
 
+/// A value's structure, independent of the language it was read from. Other
+/// languages build one and turn it into a [`DataShape`] with [`data_shape`].
 #[derive(Debug, Clone)]
-enum Shape {
+pub(crate) enum Shape {
     String,
     Number,
     Boolean,
@@ -37,10 +39,10 @@ enum Shape {
 }
 
 #[derive(Debug, Clone)]
-struct Field {
-    name: String,
-    shape: Shape,
-    optional: bool,
+pub(crate) struct Field {
+    pub name: String,
+    pub shape: Shape,
+    pub optional: bool,
 }
 
 struct Decl<'t> {
@@ -526,7 +528,9 @@ pub(crate) fn attach_shapes(files: &[SourceFile], domains: &mut [Domain]) {
                     None => continue,
                 },
                 // Prisma models are not TypeScript; their shape is not read yet.
-                Realm::Prisma | Realm::Lang(_) => continue,
+                Realm::Prisma => continue,
+                // Language adapters attach their own shapes.
+                Realm::Lang(_) => continue,
                 Realm::Typescript => match index.types.get(&h.owner) {
                     Some(decl) => {
                         seen.insert(h.owner.clone());
@@ -535,42 +539,42 @@ pub(crate) fn attach_shapes(files: &[SourceFile], domains: &mut [Domain]) {
                     None => continue,
                 },
             };
-            let mut examples = BTreeMap::new();
-            match &shape {
-                Shape::Union(members) => {
-                    // A discriminated union: each state has its own fields.
-                    for value in &d.values {
-                        if let Some(variant) = variant_for(members, &h.field, value) {
-                            examples.insert(value.clone(), example(variant, Some((&h.field, value))));
-                        }
-                    }
-                }
-                _ => {
-                    examples.insert("*".to_string(), example(&shape, None));
-                }
-            }
             let p = decl.node.start_position();
             let location = Location { file: decl.file.rel.clone(), line: p.row + 1, column: p.column + 1 };
-            let mut alternatives = Vec::new();
-            match &shape {
-                Shape::Union(members) => {
-                    for m in members {
-                        collect_alternatives(m, "", &mut alternatives);
-                    }
-                }
-                other => collect_alternatives(other, "", &mut alternatives),
-            }
-            // The same nested union can appear in several top-level variants.
-            let mut seen_paths = HashSet::new();
-            alternatives.retain(|a| seen_paths.insert(a.path.clone()));
-            d.shapes.push(DataShape {
-                owner: h.owner.clone(),
-                location,
-                schema: schema(&shape),
-                optional_fields: optional_fields(&shape),
-                examples,
-                alternatives,
-            });
+            d.shapes.push(data_shape(&h.owner, location, &shape, &h.field, &d.values));
         }
     }
+}
+
+/// The shape of the value that holds a state, for the graph: its JSON Schema,
+/// an example per state (or one under `*`), optional fields and the nested
+/// fields that can take several shapes. `field` is the state field.
+pub(crate) fn data_shape(owner: &str, location: Location, shape: &Shape, field: &str, values: &[String]) -> DataShape {
+    let mut examples = BTreeMap::new();
+    match shape {
+        Shape::Union(members) => {
+            // A discriminated union: each state has its own fields.
+            for value in values {
+                if let Some(variant) = variant_for(members, field, value) {
+                    examples.insert(value.clone(), example(variant, Some((field, value))));
+                }
+            }
+        }
+        _ => {
+            examples.insert("*".to_string(), example(shape, None));
+        }
+    }
+    let mut alternatives = Vec::new();
+    match shape {
+        Shape::Union(members) => {
+            for m in members {
+                collect_alternatives(m, "", &mut alternatives);
+            }
+        }
+        other => collect_alternatives(other, "", &mut alternatives),
+    }
+    // The same nested union can appear in several top-level variants.
+    let mut seen_paths = HashSet::new();
+    alternatives.retain(|a| seen_paths.insert(a.path.clone()));
+    DataShape { owner: owner.to_string(), location, schema: schema(shape), optional_fields: optional_fields(shape), examples, alternatives }
 }

@@ -1473,3 +1473,93 @@ fn java_initial_states_from_liquibase_and_flyway() {
     assert_eq!(initial(machine(&g, "Kind")), vec!["B"], "an ordinal default");
     assert_eq!(initial(machine(&g, "Stage")), vec!["NEW"], "snake-case table and column");
 }
+
+#[test]
+fn java_table_and_column_names_from_nested_constants() {
+    let names = r#"
+        package shop.common;
+        public final class DataDictionary {
+            public static final class Table {
+                public static final class Job {
+                    public static final String NAME = "reprocess_job";
+                    public static final class Column { public static final String STATUS = "job_status"; }
+                }
+                public static final class Other {
+                    public static final class Column { public static final String STATUS = "other_status"; }
+                }
+            }
+        }
+    "#;
+    let job = r#"
+        package shop.jobs;
+        import shop.common.DataDictionary;
+        enum JobStatus { QUEUED, SCHEDULED, DONE }
+        @Entity @Table(name = DataDictionary.Table.Job.NAME, schema = "synthesis")
+        class Job {
+            @Enumerated(EnumType.STRING) @Column(name = DataDictionary.Table.Job.Column.STATUS) private JobStatus status;
+            void done() { status = JobStatus.DONE; }
+        }
+    "#;
+    let changelog = r#"<databaseChangeLog><changeSet id="1"><sql>
+        CREATE TABLE synthesis.reprocess_job (id bigint, job_status VARCHAR(20) NOT NULL DEFAULT 'SCHEDULED');
+    </sql></changeSet></databaseChangeLog>"#;
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/common/DataDictionary.java", names),
+            ("src/main/java/shop/jobs/Job.java", job),
+            ("src/main/resources/db/changelog/ddl/001-job.xml", changelog),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(initial(machine(&g, "JobStatus")), vec!["SCHEDULED"], "Column is one of several nested classes so named");
+}
+
+#[test]
+fn java_holders_have_a_data_shape() {
+    let src = r#"
+        package shop;
+        import java.util.*;
+        enum OrderState { NEW, PAID }
+        enum Channel { WEB, STORE }
+        @MappedSuperclass abstract class Audited { private Instant createdAt; private String createdBy; }
+        record Money(BigDecimal amount, String currency) {}
+        class Line { private String sku; private int quantity; private Order order; }
+        @Entity class Order extends Audited {
+            public static final String TABLE = "orders";
+            @Id private Long id;
+            private OrderState state;
+            private Channel channel;
+            private Money total;
+            private List<Line> lines = new ArrayList<>();
+            private Map<String, String> tags;
+            private Optional<String> note;
+            @Nullable private Customer customer;
+            @Transient private boolean dirty;
+            private byte[] receipt;
+            void pay() { state = OrderState.PAID; }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/Order.java", src)], &[]).unwrap();
+    let m = machine(&g, "OrderState");
+    let shape = m.shapes.first().expect("a shape for the Order entity");
+    assert_eq!(shape.owner, "Order");
+    let props = shape.schema["properties"].as_object().unwrap();
+    let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+    for k in ["createdAt", "createdBy", "id", "state", "channel", "total", "lines", "tags", "note", "customer", "receipt"] {
+        assert!(keys.contains(&k), "{k} in {keys:?}");
+    }
+    assert!(!keys.contains(&"TABLE") && !keys.contains(&"dirty"), "static and @Transient fields are not stored");
+    assert_eq!(props["state"]["enum"], serde_json::json!(["NEW", "PAID"]));
+    assert_eq!(props["id"]["type"], "number");
+    assert_eq!(props["createdAt"]["type"], "string", "superclass fields come first");
+    assert_eq!(props["total"]["properties"]["amount"]["type"], "number", "a record expands");
+    assert_eq!(props["lines"]["type"], "array");
+    assert_eq!(props["lines"]["items"]["properties"]["quantity"]["type"], "number");
+    assert!(props["lines"]["items"]["properties"]["order"].get("properties").is_none(), "a class does not expand inside itself");
+    assert_eq!(props["receipt"]["type"], "string");
+    let mut optional = shape.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["customer", "note"]);
+    assert_eq!(shape.examples["*"]["state"], "NEW");
+}

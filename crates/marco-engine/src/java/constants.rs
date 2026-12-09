@@ -13,22 +13,26 @@ use crate::syntax::{named_children, text, walk};
 
 pub(super) struct Constants<'t> {
     files: &'t [SourceFile],
-    /// Simple class name → constant name → (file, initializer).
+    /// Class chain (`DataDictionary.Table.Order.Column`) → constant name → (file, initializer).
     by_class: HashMap<String, HashMap<String, Vec<(usize, Node<'t>)>>>,
 }
 
 const DECLS: [&str; 4] = ["class_declaration", "interface_declaration", "enum_declaration", "record_declaration"];
 
-/// The class or interface a node sits in, by simple name.
-fn class_of<'s>(n: Node, src: &'s str) -> Option<&'s str> {
+/// The classes a node sits in, outermost first (`["DataDictionary", "Table"]`).
+fn classes_of<'s>(n: Node, src: &'s str) -> Vec<&'s str> {
+    let mut out = Vec::new();
     let mut cur = n.parent();
     while let Some(p) = cur {
-        if DECLS.contains(&p.kind()) {
-            return p.child_by_field_name("name").map(|v| text(v, src));
+        if DECLS.contains(&p.kind())
+            && let Some(name) = p.child_by_field_name("name")
+        {
+            out.push(text(name, src));
         }
         cur = p.parent();
     }
-    None
+    out.reverse();
+    out
 }
 
 impl<'t> Constants<'t> {
@@ -48,15 +52,23 @@ impl<'t> Constants<'t> {
                 if n.child_by_field_name("type").is_none_or(|t| text(t, src) != "String") {
                     return;
                 }
-                let Some(class) = class_of(n, src) else { return };
+                let chain = classes_of(n, src);
+                if chain.is_empty() {
+                    return;
+                }
+                let class = chain.join(".");
                 for d in named_children(n).into_iter().filter(|d| d.kind() == "variable_declarator") {
                     if let (Some(name), Some(value)) = (d.child_by_field_name("name"), d.child_by_field_name("value")) {
-                        by_class.entry(class.into()).or_default().entry(text(name, src).into()).or_default().push((fi, value));
+                        by_class.entry(class.clone()).or_default().entry(text(name, src).into()).or_default().push((fi, value));
                     }
                 }
             });
         }
         Constants { files, by_class }
+    }
+
+    pub fn source(&self, fi: usize) -> &'t str {
+        self.files[fi].text.as_str()
     }
 
     /// The string `n` (in file `fi`) always is, if it can be known.
@@ -79,9 +91,12 @@ impl<'t> Constants<'t> {
             }
             "identifier" => {
                 let name = text(n, src);
-                // Its own class first, then a static import.
-                if let Some(v) = class_of(n, src).and_then(|c| self.lookup(c, name, depth)) {
-                    return Some(v);
+                // Its own class, then the classes around it, then a static import.
+                let chain = classes_of(n, src);
+                for i in (1..=chain.len()).rev() {
+                    if let Some(v) = self.exact(&chain[..i].join("."), name, depth) {
+                        return Some(v);
+                    }
                 }
                 for imp in named_children(self.files[fi].tree_root()).into_iter().filter(|i| i.kind() == "import_declaration") {
                     let t = text(imp, src);
@@ -99,17 +114,33 @@ impl<'t> Constants<'t> {
                 }
                 None
             }
-            // `Paths.ORDERS`, `Api.Paths.ORDERS`
+            // `Paths.ORDERS`, `DataDictionary.Table.Order.Column.STATUS`
             "field_access" => {
                 let object = n.child_by_field_name("object")?;
-                let class = text(object, src).rsplit('.').next()?;
-                self.lookup(class, text(n.child_by_field_name("field")?, src), depth)
+                let class: String = text(object, src).split_whitespace().collect();
+                self.lookup(&class, text(n.child_by_field_name("field")?, src), depth)
             }
             _ => None,
         }
     }
 
+    /// A constant of the class `class` names: written in full, or as the end
+    /// of its chain (`Column` for `Table.Order.Column`). A package prefix
+    /// (`com.shop.Paths`) is dropped. Chains that fit but disagree are unknown.
     fn lookup(&self, class: &str, name: &str, depth: usize) -> Option<String> {
+        let class: Vec<&str> = class.split('.').skip_while(|s| s.starts_with(|c: char| c.is_ascii_lowercase())).collect();
+        let class = class.join(".");
+        let fits = |chain: &str| chain == class || chain.ends_with(&format!(".{class}"));
+        let mut values: Vec<String> = self.by_class.keys().filter(|c| fits(c)).filter_map(|c| self.exact(c, name, depth)).collect();
+        values.sort();
+        values.dedup();
+        match values.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    fn exact(&self, class: &str, name: &str, depth: usize) -> Option<String> {
         let found = self.by_class.get(class)?.get(name)?;
         let mut values: Vec<String> = found.iter().filter_map(|(f, v)| self.eval(*f, *v, depth + 1)).collect();
         values.sort();

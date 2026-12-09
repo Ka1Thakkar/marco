@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
+use super::constants::Constants;
 use super::migrations::Defaults;
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
@@ -40,8 +41,9 @@ struct Field {
     domain: usize,
 }
 
-pub(crate) fn domains(files: &[SourceFile], db: &Defaults) -> Vec<Domain> {
-    let files: Vec<&SourceFile> = files.iter().collect();
+pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
+    let consts = Constants::new(sources);
+    let files: Vec<&SourceFile> = sources.iter().collect();
     let mut domains: Vec<Domain> = Vec::new();
     let mut enums: Vec<Enum> = Vec::new();
     for file in &files {
@@ -89,7 +91,7 @@ pub(crate) fn domains(files: &[SourceFile], db: &Defaults) -> Vec<Domain> {
                     .child_by_field_name("value")
                     .and_then(|v| constant(v, src, &domains[d].values))
                     .or_else(|| column_default(n, src, &domains[d].values))
-                    .or_else(|| migration_default(body, n, &name, src, db, &domains[d].values));
+                    .or_else(|| migration_default(body, n, &name, &Schema { db, consts: &consts, fi }, &domains[d].values));
                 if let Some(v) = &default
                     && !domains[d].initial.contains(v)
                 {
@@ -256,29 +258,39 @@ fn snake(s: &str) -> String {
     out
 }
 
-/// The `name` an annotation gives (`@Table(name = "orders")`), if any.
-fn named(decl: Node, annotation: &str, src: &str) -> Option<String> {
+/// What a migration default is matched through: the defaults, the string
+/// constants that may name tables and columns, and the file being read.
+struct Schema<'a, 't> {
+    db: &'a Defaults,
+    consts: &'a Constants<'t>,
+    fi: usize,
+}
+
+/// The `name` an annotation gives (`@Table(name = "orders")`, or a constant), if any.
+fn named(decl: Node, annotation: &str, src: &str, schema: &Schema) -> Option<String> {
     super::annotations(decl, src)
         .into_iter()
         .find(|(a, _)| a == annotation)
-        .and_then(|(_, args)| super::arguments(args, &["name"], src).first().and_then(|v| super::string(*v, src)))
+        .and_then(|(_, args)| super::arguments(args, &["name"], src).first().and_then(|v| schema.consts.value(schema.fi, *v)))
 }
 
 /// The default a schema migration gives the field's column. The table is
 /// `@Table(name)` or the entity name, the column `@Column(name)` or the field
 /// name, each also tried in snake case. An ordinal (`@Enumerated` without
 /// `EnumType.STRING`) default of `0` is the first constant.
-fn migration_default(body: Node, field: Node, name: &str, src: &str, db: &Defaults, values: &[String]) -> Option<String> {
-    if db.is_empty() {
+fn migration_default(body: Node, field: Node, name: &str, schema: &Schema, values: &[String]) -> Option<String> {
+    if schema.db.is_empty() {
         return None;
     }
+    let src = schema.consts.source(schema.fi);
     let class = body.parent()?;
     let entity = class.child_by_field_name("name").map(|v| text(v, src))?;
-    let mut tables: Vec<String> = named(class, "Table", src).into_iter().collect();
+    let mut tables: Vec<String> = named(class, "Table", src, schema).into_iter().collect();
     tables.extend([snake(entity), entity.to_ascii_lowercase()]);
-    let mut columns: Vec<String> = named(field, "Column", src).into_iter().collect();
+    let mut columns: Vec<String> = named(field, "Column", src, schema).into_iter().collect();
     columns.extend([snake(name), name.to_ascii_lowercase()]);
-    let v = tables.iter().flat_map(|t| columns.iter().map(move |c| (t.to_ascii_lowercase(), c.to_ascii_lowercase()))).find_map(|k| db.get(&k))?;
+    let v =
+        tables.iter().flat_map(|t| columns.iter().map(move |c| (t.to_ascii_lowercase(), c.to_ascii_lowercase()))).find_map(|k| schema.db.get(&k))?;
     if values.contains(v) {
         return Some(v.clone());
     }

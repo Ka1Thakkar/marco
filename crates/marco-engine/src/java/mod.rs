@@ -5,6 +5,7 @@ mod constants;
 mod domains;
 mod flow;
 mod migrations;
+mod shape;
 
 use ast_grep_language::SupportLang;
 use marco_graph::Graph;
@@ -46,7 +47,9 @@ impl Language for Java {
             && (lower.contains("changelog") || lower.contains("liquibase") || lower.contains("db/migration") || lower.contains("flyway"))
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
-        domains::domains(&files.sources, &migrations::defaults(&files.resources))
+        let mut found = domains::domains(&files.sources, &migrations::defaults(&files.resources));
+        shape::attach(&files.sources, &mut found);
+        found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
         flow::flow(&files.sources, graph)
