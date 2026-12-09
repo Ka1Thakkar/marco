@@ -20,6 +20,7 @@ pub mod snippet;
 mod source;
 mod syntax;
 mod types;
+mod ui;
 mod writes;
 
 #[cfg(test)]
@@ -112,5 +113,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("graph");
     flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);
     lap("flow");
+    ui::append(&mut graph, &ws.files, &facts, &calls, &domains);
+    lap("ui");
     Ok(graph)
 }

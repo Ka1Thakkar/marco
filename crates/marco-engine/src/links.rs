@@ -92,18 +92,41 @@ pub(crate) struct Links {
     routes: Vec<Route>,
 }
 
+/// The syntax the link passes look at, collected in one walk per file.
+struct Nodes<'t> {
+    calls: Vec<Node<'t>>,
+    /// Outermost member chains (`api.books.add`, not `api.books`).
+    members: Vec<Node<'t>>,
+    /// String literals passed directly as call arguments.
+    strings: Vec<Node<'t>>,
+}
+
+impl<'t> Nodes<'t> {
+    fn new(file: &'t SourceFile) -> Self {
+        let mut nodes = Nodes { calls: Vec::new(), members: Vec::new(), strings: Vec::new() };
+        walk(file.tree_root(), &mut |n| match n.kind() {
+            "call_expression" => nodes.calls.push(n),
+            "member_expression" if n.parent().is_none_or(|p| p.kind() != "member_expression") => nodes.members.push(n),
+            "string" if n.parent().is_some_and(|p| p.kind() == "arguments") => nodes.strings.push(n),
+            _ => {}
+        });
+        nodes
+    }
+}
+
 /// Find endpoints and the code that requests them, and name anonymous handlers
 /// as entries in `facts`.
 pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Facts, calls: &CallIndex) -> Links {
     let mut links = Links::default();
     let mut entries: Vec<(usize, Range, String)> = Vec::new();
+    let nodes: Vec<Nodes> = files.iter().map(Nodes::new).collect();
     convex_functions(files, facts, &mut links);
-    convex_references(files, &mut links);
-    http_routes(files, calls, &mut links, &mut entries);
+    convex_references(files, &nodes, &mut links);
+    http_routes(files, &nodes, calls, &mut links, &mut entries);
     next_routes(files, &mut links);
-    ipc(files, calls, &mut links, &mut entries);
-    tauri(files, rust, &mut links);
-    trpc(files, &mut links, &mut entries);
+    ipc(files, &nodes, calls, &mut links, &mut entries);
+    tauri(files, &nodes, rust, &mut links);
+    trpc(files, &nodes, &mut links, &mut entries);
     for (file, range, name) in entries {
         facts.add_entry(file, range, name);
     }
@@ -254,47 +277,47 @@ fn convex_functions(files: &[SourceFile], facts: &Facts, links: &mut Links) {
 /// `api.books.add` and `internal.books.add`, imported from Convex's generated
 /// API, and the string form `"books:add"` (`makeFunctionReference("books:add")`,
 /// `client.mutation("books:add")`) when it names a function the server declares.
-fn convex_references(files: &[SourceFile], links: &mut Links) {
+fn convex_references(files: &[SourceFile], nodes: &[Nodes], links: &mut Links) {
     let any_convex = links.endpoints.keys().any(|k| k.starts_with("endpoint:convex:"));
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let roots: Vec<&str> =
             ["api", "internal"].into_iter().filter(|r| import_source(file, r).is_some_and(|s| s.contains("_generated/api"))).collect();
         if any_convex {
-            walk(file.tree_root(), &mut |n| {
+            for &n in &nodes[fi].strings {
                 if n.kind() != "string" || n.parent().is_none_or(|p| p.kind() != "arguments") {
-                    return;
+                    continue;
                 }
                 let Some((module, function)) = string_value(n, src).and_then(|s| s.split_once(':').map(|(m, f)| (m.to_string(), f.to_string()))) else {
-                    return;
+                    continue;
                 };
                 let id = format!("endpoint:convex:{}.{function}", module.replace('/', "."));
                 if links.endpoints.contains_key(&id) {
                     links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
                 }
-            });
+            }
         }
         if roots.is_empty() {
             continue;
         }
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].members {
             if n.kind() != "member_expression" || n.parent().is_some_and(|p| p.kind() == "member_expression") {
-                return;
+                continue;
             }
             let path = text(n, src);
             let mut parts = path.split('.');
             if !parts.next().is_some_and(|r| roots.contains(&r)) {
-                return;
+                continue;
             }
             let key: Vec<&str> = parts.collect();
             if key.len() < 2 || key.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')) {
-                return;
+                continue;
             }
             let id = format!("endpoint:convex:{}", key.join("."));
             if links.endpoints.contains_key(&id) {
                 links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
             }
-        });
+        }
     }
 }
 
@@ -383,19 +406,19 @@ fn add_route(links: &mut Links, method: &str, path: &str, location: Location, ha
 /// Express-style routers (Express, Fastify, Hono, Koa Router): `app.get("/x", handler)`,
 /// with prefixes from `app.use("/api", router)`. A route must name a handler
 /// function, which tells it apart from a client call such as `axios.get("/x", config)`.
-fn http_routes(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
     // Prefixes: a router mounted from another module applies to every route in
     // that module; a local router only to routes registered on its own name.
     let mut file_prefix: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
     let mut local_prefix: HashMap<(usize, String), String> = HashMap::new();
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
-        walk(file.tree_root(), &mut |n| {
-            let Some((_, "use")) = (n.kind() == "call_expression").then(|| method_call(n, src)).flatten() else { return };
+        for &n in &nodes[fi].calls {
+            let Some((_, "use")) = (n.kind() == "call_expression").then(|| method_call(n, src)).flatten() else { continue };
             let a = args(n);
-            let (Some(path), Some(router)) = (a.first().and_then(|p| string_value(*p, src)), a.last()) else { return };
+            let (Some(path), Some(router)) = (a.first().and_then(|p| string_value(*p, src)), a.last()) else { continue };
             if a.len() < 2 || !path.starts_with('/') || router.kind() != "identifier" {
-                return;
+                continue;
             }
             let name = text(*router, src);
             match import_source(file, name).and_then(|m| calls.relative_file(fi, &m)) {
@@ -404,7 +427,7 @@ fn http_routes(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entri
                     local_prefix.insert((fi, name.to_string()), path);
                 }
             }
-        });
+        }
     }
     let prefix_of = |file: usize| -> String {
         // Follow mounts upward; a module mounted more than once keeps its first mount.
@@ -422,15 +445,15 @@ fn http_routes(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entri
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let mut found: Vec<(String, String, Node, Option<Handler>, &'static str)> = Vec::new();
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
-                return;
+                continue;
             }
-            let Some((receiver, method)) = method_call(n, src) else { return };
+            let Some((receiver, method)) = method_call(n, src) else { continue };
             let a = args(n);
             // `http.route({ path: "/x", method: "POST", handler })` (Convex HTTP actions).
             if method == "route" && imports(file).iter().any(|s| s.ends_with("_generated/server") || s == "convex/server") {
-                let Some(config) = a.first().filter(|c| c.kind() == "object") else { return };
+                let Some(config) = a.first().filter(|c| c.kind() == "object") else { continue };
                 let get = |key: &str| {
                     named_children(*config)
                         .into_iter()
@@ -438,21 +461,21 @@ fn http_routes(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entri
                         .and_then(|p| p.child_by_field_name("value"))
                 };
                 let (Some(path), Some(m)) = (get("path").and_then(|p| string_value(p, src)), get("method").and_then(|m| string_value(m, src))) else {
-                    return;
+                    continue;
                 };
                 let handler = get("handler").and_then(|h| handler_of(fi, h, calls));
                 found.push((m, path, n, handler, "convex"));
-                return;
+                continue;
             }
             if !HTTP_METHODS.contains(&method) || a.len() < 2 {
-                return;
+                continue;
             }
-            let Some(path) = string_value(a[0], src).filter(|p| p.starts_with('/')) else { return };
-            let Some(handler) = handler_of(fi, *a.last().unwrap(), calls) else { return };
+            let Some(path) = string_value(a[0], src).filter(|p| p.starts_with('/')) else { continue };
+            let Some(handler) = handler_of(fi, *a.last().unwrap(), calls) else { continue };
             let name = text(receiver, src);
             let prefix = local_prefix.get(&(fi, name.to_string())).cloned().unwrap_or_default();
             found.push((method.to_string(), format!("{}{path}", prefix.trim_end_matches('/')), n, Some(handler), "router"));
-        });
+        }
         let base = prefix_of(fi);
         for (method, path, call, handler, framework) in found {
             let path = format!("{}{}", base, path);
@@ -518,21 +541,24 @@ fn next_routes(files: &[SourceFile], links: &mut Links) {
 
 // Electron IPC and Tauri ------------------------------------------------------
 
-fn ipc(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+fn ipc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
     // Handlers first, so requests only link to channels something handles.
     let mut pending: Vec<(usize, Range, String, String)> = Vec::new();
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
-                return;
+                continue;
             }
-            let Some((receiver, method)) = method_call(n, src) else { return };
+            let Some((receiver, method)) = method_call(n, src) else { continue };
             let receiver = text(receiver, src);
-            let a = args(n);
-            let Some(channel) = a.first().and_then(|c| static_string(*c, src)) else { return };
             let main = receiver == "ipcMain" || receiver.ends_with(".ipcMain");
             let renderer = receiver == "ipcRenderer" || receiver.ends_with(".ipcRenderer");
+            if !main && !renderer && !receiver.ends_with("webContents") {
+                continue;
+            }
+            let a = args(n);
+            let Some(channel) = a.first().and_then(|c| static_string(*c, src)) else { continue };
             if (main && matches!(method, "handle" | "handleOnce" | "on" | "once")) || (renderer && matches!(method, "on" | "once")) {
                 let handler = a.get(1).and_then(|h| handler_of(fi, *h, calls));
                 if let Some(Handler::Code { file: hf, at }) = &handler
@@ -547,7 +573,7 @@ fn ipc(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut
             } else if (renderer && matches!(method, "invoke" | "send" | "sendSync")) || receiver.ends_with("webContents") && method == "send" {
                 pending.push((fi, (n.start_byte(), n.end_byte()), channel, format!("{receiver}.{method}")));
             }
-        });
+        }
     }
     for (file, at, channel, via) in pending {
         let id = format!("endpoint:ipc:{channel}");
@@ -559,7 +585,7 @@ fn ipc(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut
 
 /// `#[tauri::command] fn name(...)` in Rust, called by `invoke("name")` from
 /// `@tauri-apps/api`. Rust is read line by line: an attribute, then the next `fn`.
-fn tauri(files: &[SourceFile], rust: &[TextFile], links: &mut Links) {
+fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], links: &mut Links) {
     for f in rust {
         let mut pending = false;
         for (i, line) in f.text.lines().enumerate() {
@@ -600,21 +626,21 @@ fn tauri(files: &[SourceFile], rust: &[TextFile], links: &mut Links) {
             }
             _ => false,
         };
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
-                return;
+                continue;
             }
-            let Some(callee) = n.child_by_field_name("function") else { return };
+            let Some(callee) = n.child_by_field_name("function") else { continue };
             let named_invoke = callee.kind() == "identifier" && text(callee, src) == "invoke" || callee.kind() == "member_expression";
             if !named_invoke || !tauri_invoke(callee) {
-                return;
+                continue;
             }
-            let Some(command) = args(n).first().and_then(|c| static_string(*c, src)) else { return };
+            let Some(command) = args(n).first().and_then(|c| static_string(*c, src)) else { continue };
             let id = format!("endpoint:tauri:{command}");
             if links.endpoints.contains_key(&id) {
                 links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: text(callee, src).into(), confidence: Confidence::High });
             }
-        });
+        }
     }
 }
 
@@ -630,28 +656,28 @@ struct Router<'t> {
 /// (`add: publicProcedure.input(...).mutation(fn)`) and nested routers, joined
 /// into dotted paths, then the client calls that name them
 /// (`api.books.add.useMutation()`).
-fn trpc(files: &[SourceFile], links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+fn trpc(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
     let mut routers: Vec<Router> = Vec::new();
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
-                return;
+                continue;
             }
-            let Some(f) = n.child_by_field_name("function") else { return };
+            let Some(f) = n.child_by_field_name("function") else { continue };
             let callee = text(f, src);
             let last = callee.rsplit('.').next().unwrap_or(callee);
             if !(last == "router" || last.ends_with("Router")) || last == "Router" {
-                return;
+                continue;
             }
-            let Some(object) = args(n).first().copied().filter(|o| o.kind() == "object") else { return };
+            let Some(object) = args(n).first().copied().filter(|o| o.kind() == "object") else { continue };
             let name = n
                 .parent()
                 .filter(|p| p.kind() == "variable_declarator")
                 .and_then(|p| p.child_by_field_name("name"))
                 .map(|v| text(v, src).to_string());
             routers.push(Router { file: fi, name, object });
-        });
+        }
     }
     if routers.is_empty() {
         return;
@@ -714,17 +740,17 @@ fn trpc(files: &[SourceFile], links: &mut Links, entries: &mut Vec<(usize, Range
 
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
-        walk(file.tree_root(), &mut |n| {
+        for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
-                return;
+                continue;
             }
-            let Some((object, method)) = method_call(n, src) else { return };
+            let Some((object, method)) = method_call(n, src) else { continue };
             if !TRPC_CLIENT.contains(&method) || object.kind() != "member_expression" {
-                return;
+                continue;
             }
             let chain = text(object, src);
             if !chain.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') {
-                return;
+                continue;
             }
             let parts: Vec<&str> = chain.split('.').collect();
             // Drop the client's own name (`api`, `trpc`, `utils.client`).
@@ -735,7 +761,7 @@ fn trpc(files: &[SourceFile], links: &mut Links, entries: &mut Vec<(usize, Range
                     break;
                 }
             }
-        });
+        }
     }
 }
 
