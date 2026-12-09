@@ -12,7 +12,16 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [
-      { "title": "marco", "width": 1280, "height": 820, "minWidth": 720, "minHeight": 480 }
+      {
+        "title": "marco",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 720,
+        "minHeight": 480,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 14, "y": 14 }
+      }
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",

@@ -158,7 +158,7 @@ export function Toolbar({
   const { s, dispatch } = useStore();
   const c = s.dataset?.compare;
   return (
-    <header className="top">
+    <header className="top" data-tauri-drag-region>
       <span className="logo">
         <Mark />
         marco
@@ -218,7 +218,7 @@ export function Toolbar({
         </div>
       )}
       <Search machines={machines} pick={pick} />
-      <span className="sp" />
+      <span className="sp" data-tauri-drag-region />
       <div className="toggles">
         {(["left", "bottom", "right"] as const).map((p) => (
           <button
