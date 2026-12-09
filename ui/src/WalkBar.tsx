@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useStore } from "./store";
 import type { Machine, Model } from "./types";
 import { choicesAt, firstSteps, type WalkStep } from "./walk";
@@ -22,12 +23,12 @@ export function WalkBar({
       <div className="ctl">
         {s.mode === "compare" ? (
           <>
-            <button data-cw="-1" onClick={() => change((s.ci ?? 1) - 1)}>
-              Previous
+            <button data-cw="-1" onClick={() => change((s.ci ?? 1) - 1)} title="Previous" aria-label="Previous">
+              <Icon name="back" />
             </button>
             <span>{model.changes[s.ci ?? 0]?.text ?? "No changes"}</span>
-            <button data-cw="1" onClick={() => change((s.ci ?? -1) + 1)}>
-              Next change
+            <button data-cw="1" onClick={() => change((s.ci ?? -1) + 1)} title="Next change" aria-label="Next change">
+              <Icon name="next" />
             </button>
           </>
         ) : (
@@ -64,11 +65,11 @@ export function WalkBar({
             ))}
             {s.walk && (
               <>
-                <button data-step="-1" onClick={() => step(-1)}>
-                  Previous
+                <button data-step="-1" onClick={() => step(-1)} title="Previous" aria-label="Previous">
+                  <Icon name="back" />
                 </button>
-                <button data-step="1" onClick={() => step(1)}>
-                  Next
+                <button data-step="1" onClick={() => step(1)} title="Next" aria-label="Next">
+                  <Icon name="next" />
                 </button>
                 <button
                   data-walk="play"
@@ -76,13 +77,13 @@ export function WalkBar({
                     dispatch({ type: "patch", value: { playing: !s.playing } })
                   }
                 >
-                  {s.playing ? "Pause" : "Play"}
+                  <Icon name={s.playing ? "pause" : "play"} />{s.playing ? "Pause" : "Play"}
                 </button>
                 <button
                   data-walk="restart"
                   onClick={() => start(s.walk!.steps)}
-                >
-                  Restart
+                 title="Restart" aria-label="Restart">
+                  <Icon name="restart" />
                 </button>
                 <button
                   data-walk="end"
@@ -92,8 +93,8 @@ export function WalkBar({
                       value: { walk: null, playing: false },
                     })
                   }
-                >
-                  End
+                 title="End" aria-label="End">
+                  <Icon name="close" />
                 </button>
               </>
             )}

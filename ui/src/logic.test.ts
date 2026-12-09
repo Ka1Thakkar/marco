@@ -31,11 +31,11 @@ describe("shortcut chords", () => {
   });
   it("resolves overrides first, handles null, ignores invalid overrides", () => {
     const result = bindings({
-      "panes.left": "2",
+      "panes.left": "Mod+J",
       "panes.right": null,
       "zoom.in": "Mod+C",
     });
-    expect(result["panes.left"]).toBe("2");
+    expect(result["panes.left"]).toBe("Mod+J");
     expect(result["panes.bottom"]).toBe(null);
     expect(result["panes.right"]).toBe(null);
     expect(result["zoom.in"]).toBe("=");

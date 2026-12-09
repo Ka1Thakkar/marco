@@ -1,3 +1,5 @@
+import { Icon } from "./Icon";
+import { keyHint } from "./shortcuts";
 import { lazy, Suspense, useMemo } from "react";
 import { invoke } from "./api";
 import { layout } from "./layout";
@@ -89,6 +91,7 @@ export function SourcePane({ machine }: { machine: Machine }) {
             {v}
           </button>
         ))}
+        <span className="sp" /><button className="x" data-toggle="bottom" aria-label="Hide bottom panel" title={"Hide bottom panel" + keyHint("panes.bottom", s.kover)} onClick={() => dispatch({ type: "pane", pane: "bottom" })}><Icon name="close" /></button>
       </div>
       {s.bottomTab === "schema" ? (
         <div className="pbody">

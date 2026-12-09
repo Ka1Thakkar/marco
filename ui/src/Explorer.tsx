@@ -1,3 +1,5 @@
+import { Icon } from "./Icon";
+import { keyHint } from "./shortcuts";
 import { useStore } from "./store";
 import type { Machine, Model } from "./types";
 import { scenarios, type WalkStep } from "./walk";
@@ -35,6 +37,7 @@ export function Explorer({
               {t}
             </button>
           ))}
+        <span className="sp" /><button className="x" data-toggle="left" aria-label="Hide left panel" title={"Hide left panel" + keyHint("panes.left", s.kover)} onClick={() => dispatch({ type: "pane", pane: "left" })}><Icon name="close" /></button>
       </div>
       <div className="pbody">
         {s.leftTab === "machines"
@@ -45,7 +48,7 @@ export function Explorer({
                 data-pick={m.name}
                 onClick={() => pick(m.name)}
               >
-                <span className={"mk " + (m.diff ?? "life")} />
+                <span className={"mk " + (s.mode === "compare" ? (m.diff ?? "") : m.lifecycle ? "life" : "")} />
                 <span className="n mono">{m.name}</span>
                 <small>{m.states.length}</small>
               </button>

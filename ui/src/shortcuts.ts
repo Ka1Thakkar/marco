@@ -10,19 +10,22 @@ const SHORTCUTS: Shortcut[] = [
     id: "panes.left",
     label: "Show or hide the explorer",
     group: "Panels",
-    keys: "1",
+    keys: "Mod+B",
+    whileTyping: true,
   },
   {
     id: "panes.bottom",
     label: "Show or hide the source",
     group: "Panels",
-    keys: "2",
+    keys: "Mod+J",
+    whileTyping: true,
   },
   {
     id: "panes.right",
     label: "Show or hide the inspector",
     group: "Panels",
-    keys: "3",
+    keys: "Mod+Alt+B",
+    whileTyping: true,
   },
   {
     id: "panes.focus",
@@ -81,7 +84,7 @@ const SHORTCUTS: Shortcut[] = [
   { id: "zoom.fit", label: "Fit everything", group: "Canvas", keys: "Shift+0" },
   {
     id: "settings.toggle",
-    label: "Appearance",
+    label: "Settings",
     group: "App",
     keys: "Mod+,",
     whileTyping: true,
@@ -211,3 +214,5 @@ function bindings(
 }
 
 export { SHORTCUTS, IS_MAC, RESERVED, chordOf, chordValid, bindings };
+
+export function keyHint(id: string, overrides: Record<string, string | null>) { const chord = bindings(overrides)[id]; return chord ? ` (${chord})` : ""; }

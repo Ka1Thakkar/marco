@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useEffect, type CSSProperties } from "react";
 import { useStore } from "./store";
 import {
@@ -42,7 +43,7 @@ export function useAppearance() {
     return () => q.removeEventListener("change", apply);
   }, [s.theme, s.themeId, s.accents, s.imported]);
 }
-export function SettingsPanel() {
+export function AppearancePanel() {
   const { s, dispatch } = useStore(),
     patch = (value: Partial<typeof s>) => dispatch({ type: "patch", value }),
     themes = [...THEMES, ...s.imported],
@@ -103,7 +104,7 @@ export function SettingsPanel() {
             className={s.theme === mode ? "on" : ""}
             onClick={() => patch({ theme: mode })}
           >
-            {mode}
+            <Icon name={mode === "system" ? "monitor" : mode === "light" ? "sun" : "moon"} />{mode}
           </button>
         ))}
       </div>
@@ -145,14 +146,8 @@ export function SettingsPanel() {
         ))}
       </div>
       <div className="acts">
-        <button
-          data-keys
-          onClick={() => patch({ keys: true, settings: false })}
-        >
-          Keyboard shortcuts
-        </button>
         <label className="btn line">
-          Import theme
+          <Icon name="upload" />Import theme
           <input
             id="themefile"
             type="file"
@@ -165,7 +160,7 @@ export function SettingsPanel() {
           />
         </label>
         <button data-themeexport onClick={exportTheme}>
-          Export {theme.name}
+          <Icon name="download" />Export {theme.name}
         </button>
       </div>
       {s.themeProblem && <div className="prob">{s.themeProblem}</div>}

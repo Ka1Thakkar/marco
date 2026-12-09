@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import {
   forwardRef,
   useEffect,
@@ -61,9 +62,9 @@ export const Canvas = forwardRef<
     fit,
   }));
   useEffect(() => {
-    fit();
+    fit(s.machine ?? machines.find((m) => m.lifecycle)?.name ?? machines[0]?.name);
     return () => cancelAnimationFrame(frame.current);
-  }, [clusters]);
+  }, [clusters, s.machine]);
   function select(m: Machine, t: Transition, key: string) {
     dispatch({ type: "transition", machine: m.name, transition: t, edge: key });
   }
@@ -284,36 +285,14 @@ export const Canvas = forwardRef<
         </g>
       </svg>
       <div className="zoom">
-        {[
-          ["−", 0.8],
-          ["+", 1.25],
-        ].map(([label, f]) => (
-          <button
-            key={label}
-            data-zoom={f}
-            onClick={() => {
-              camera.current.k *= Number(f);
-              paint();
-            }}
-          >
-            {label}
-          </button>
-        ))}
-        <button data-zoom="fit" onClick={() => fit()}>
-          Fit all
-        </button>
-        <button
-          data-zoom="machine"
-          onClick={() =>
-            fit(
-              s.machine ??
-                machines.find((m) => m.lifecycle)?.name ??
-                machines[0]?.name,
-            )
-          }
-        >
-          Fit machine
-        </button>
+        {([
+          ["1.25", "plus", "Zoom in"], ["0.8", "minus", "Zoom out"],
+          ["machine", "target", "Fit this machine"], ["fit", "fit", "Fit everything"],
+        ] as const).map(([action, icon, label]) => <button key={action} data-zoom={action} title={label} aria-label={label} onClick={() => {
+          if (action === "fit") fit();
+          else if (action === "machine") fit(s.machine ?? machines.find(m => m.lifecycle)?.name ?? machines[0]?.name);
+          else { camera.current.k = Math.max(.12, Math.min(3, camera.current.k * Number(action))); paint(); }
+        }}><Icon name={icon} /></button>)}
       </div>
       {children}
     </div>
