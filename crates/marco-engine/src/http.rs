@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use crate::recognize::Facts;
 use crate::source::SourceFile;
-use crate::syntax::{is_function, loc, named_children, property_name, text, unwrap_expr, walk};
+use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
 
 /// Find the nearest lexical binding, including parameters that shadow constants.
 fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
@@ -87,7 +87,7 @@ fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> 
     if n.kind() == "object" { Some(n) } else { resolve_object(constant(n, src)?, src, depth + 1) }
 }
 
-fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
     let obj = resolve_object(n, src, 0)?;
     let mut value = None;
     for p in named_children(obj) {
@@ -168,10 +168,6 @@ fn axios_root(n: Node<'_>, src: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn args(n: Node<'_>) -> Vec<Node<'_>> {
-    n.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
 }
 
 /// A client is axios itself, or a const initialized by axios.create(config).

@@ -93,3 +93,16 @@ it("lights the path through a focused node", () => {
   expect(lit.has("domain:convex:books.status")).toBe(true);
   expect(lit.has("domain:ts:BookStatus")).toBe(true);
 });
+
+it("keeps upstream callers of a node in a cycle with the focus", () => {
+  const f = {
+    nodes: [],
+    edges: [
+      { kind: "calls", from: "focus", to: "helper", key: "a" },
+      { kind: "calls", from: "helper", to: "focus", key: "b" },
+      { kind: "calls", from: "caller", to: "helper", key: "c" },
+    ],
+    truncated: false,
+  } as unknown as Parameters<typeof pathThrough>[0];
+  expect(pathThrough(f, "focus").has("caller")).toBe(true);
+});

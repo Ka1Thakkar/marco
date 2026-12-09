@@ -927,6 +927,10 @@ fn typeorm_column_default_and_repository_writes() {
             const draft = draftOrderRepo.create({ cart_id: cartId });
             return draftOrderRepo.save(draft);
           }
+          async copy(key: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            return draftOrderRepo.create({ [key]: "completed" });
+          }
           async registerCartCompletion(id: string) {
             const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
             return draftOrderRepo.update({ id }, { status: DraftOrderStatus.COMPLETED });
@@ -939,6 +943,7 @@ fn typeorm_column_default_and_repository_writes() {
     let create = m.transitions.iter().find(|t| t.initial).expect("create from the default");
     assert_eq!((create.trigger.as_str(), create.to.clone()), ("create", vec!["open".to_string()]));
     assert_eq!(create.provenance.rule.as_deref(), Some("typeorm/create"));
+    assert!(!m.transitions.iter().any(|t| t.trigger == "copy" && t.initial), "a computed key may set the column");
     let done = m.transitions.iter().find(|t| t.to == vec!["completed".to_string()]).expect("update");
     assert_eq!((done.kind, done.trigger.as_str()), (marco_graph::WriteKind::Update, "registerCartCompletion"));
 }
@@ -1034,6 +1039,49 @@ fn http_calls_link_to_declared_routes() {
     assert!(serves.contains(&("endpoint:http:GET /api/shelves", "fn:web/app/api/shelves/route.ts:GET")));
     // A client call is not a route: `axios.post(url, {})` names no handler.
     assert!(!g.nodes.iter().any(|n| n.id.starts_with("endpoint:http:POST /api/books/{id}")));
+    // A URL naming another host may be someone else's API: matched, but not certain.
+    let external = g.edges.iter().find(|e| e.from == "fn:web/client.ts:shelves" && e.kind == marco_graph::EdgeKind::Requests).unwrap();
+    assert_eq!(external.provenance.confidence, marco_graph::Confidence::Medium);
+}
+
+#[test]
+fn ipc_directions_and_trpc_routers_resolve_per_module() {
+    let main = r#"
+        import { ipcMain } from "electron";
+        ipcMain.on("status", (_event, s) => { job.state = s; });
+        export function push(win) { win.webContents.send("status", "done"); }
+    "#;
+    let preload = r#"
+        import { ipcRenderer } from "electron";
+        ipcRenderer.on("status", (_event, s) => { view.state = s; });
+        export function report(s) { ipcRenderer.send("status", s); }
+    "#;
+    let books = r#"
+        import { router, publicProcedure } from "../trpc";
+        export const router = createTRPCRouter({
+            finish: publicProcedure.mutation(async () => 1),
+        });
+    "#;
+    let users = r#"
+        export const router = createTRPCRouter({
+            ban: publicProcedure.mutation(async () => 1),
+        });
+    "#;
+    let root = r#"
+        import { router as books } from "./books";
+        export const appRouter = createTRPCRouter({ books });
+    "#;
+    let g = index_sources(
+        &[("desktop/main.ts", main), ("desktop/preload.ts", preload), ("api/books.ts", books), ("api/users.ts", users), ("api/root.ts", root)],
+        &["electron", "@trpc/server"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:desktop/preload.ts:report", "endpoint:ipc:main:status")), "{requests:?}");
+    assert!(requests.contains(&("fn:desktop/main.ts:push", "endpoint:ipc:renderer:status")), "{requests:?}");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).filter(|i| i.starts_with("endpoint:trpc:")).collect();
+    assert!(ids.contains(&"endpoint:trpc:books.finish"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:trpc:ban") && !ids.contains(&"endpoint:trpc:books.ban"), "{ids:?}");
 }
 
 #[test]
@@ -1085,8 +1133,8 @@ fn ipc_tauri_and_trpc_link_across_processes() {
     .unwrap();
     let requests = edges(&g, marco_graph::EdgeKind::Requests);
     let serves = edges(&g, marco_graph::EdgeKind::Serves);
-    assert!(requests.contains(&("fn:desktop/preload.ts:save", "endpoint:ipc:notes:save")), "{requests:?}");
-    assert!(serves.contains(&("endpoint:ipc:notes:save", "fn:desktop/main.ts:ipc:notes:save")), "{serves:?}");
+    assert!(requests.contains(&("fn:desktop/preload.ts:save", "endpoint:ipc:main:notes:save")), "{requests:?}");
+    assert!(serves.contains(&("endpoint:ipc:main:notes:save", "fn:desktop/main.ts:ipc:notes:save")), "{serves:?}");
     assert!(requests.contains(&("fn:src/open.ts:open", "endpoint:tauri:open_book")));
     assert!(serves.contains(&("endpoint:tauri:open_book", "fn:src-tauri/src/lib.rs:open_book")));
     assert!(!requests.iter().any(|(_, to)| to.contains("not_a_command") || to.ends_with(":ipc:")));

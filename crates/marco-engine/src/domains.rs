@@ -554,7 +554,13 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                             }
                             ZodField::Named(schema, pair) => {
                                 if let Some(&idx) = named.get(&schema) {
-                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None, local: false });
+                                    domains[idx].holders.push(Holder {
+                                        owner: owner.clone(),
+                                        field,
+                                        location: loc(file, pair),
+                                        default: None,
+                                        local: false,
+                                    });
                                 }
                             }
                         }
@@ -616,7 +622,13 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let (Some(name), Some(ty)) = (node.child_by_field_name("name"), node.child_by_field_name("type")) else { return };
                 let field = property_name(name, src);
                 let owner = enclosing_type_name(node, src);
-                let holder = Holder { owner: owner.clone(), field: field.clone(), location: loc(file, node), default: decorator_default(node, src), local: false };
+                let holder = Holder {
+                    owner: owner.clone(),
+                    field: field.clone(),
+                    location: loc(file, node),
+                    default: decorator_default(node, src),
+                    local: false,
+                };
                 let inner = ty.named_child(0);
                 if let Some(idx) = inner.filter(|t| t.kind() == "type_identifier").and_then(|t| named.get(text(t, src)).copied()) {
                     domains[idx].holders.push(holder);

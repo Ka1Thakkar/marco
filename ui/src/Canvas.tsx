@@ -5,6 +5,7 @@ import {
   useImperativeHandle,
   useMemo,
   type ReactNode,
+  type ComponentProps,
 } from "react";
 import { useCamera } from "./camera";
 import { ViewSwitch } from "./FlowView";
@@ -221,17 +222,25 @@ export const Canvas = forwardRef<
           ))}
         </g>
       </svg>
-      <div className="zoom">
-        {([
-          ["1.25", "plus", "Zoom in"], ["0.8", "minus", "Zoom out"],
-          ["machine", "target", "Fit this machine"], ["fit", "fit", "Fit everything"],
-        ] as const).map(([action, icon, label]) => <button key={action} data-zoom={action} title={label} aria-label={label} onClick={() => {
-          if (action === "fit") fit();
-          else if (action === "machine") fit(s.machine ?? machines.find(m => m.lifecycle)?.name ?? machines[0]?.name);
-          else zoom(Number(action));
-        }}><Icon name={icon} /></button>)}
-      </div>
+      <ZoomBar zoom={zoom} fits={[
+        ["machine", "target", "Fit this machine", () => fit(s.machine ?? machines.find(m => m.lifecycle)?.name ?? machines[0]?.name)],
+        ["fit", "fit", "Fit everything", () => fit()],
+      ]}/>
       {children}
     </div>
   );
 });
+
+type Fit = readonly [action: string, icon: ComponentProps<typeof Icon>["name"], label: string, run: () => void];
+
+/** Zoom in and out, then each way to fit the view. */
+export function ZoomBar({ zoom, fits }: { zoom: (factor: number) => void; fits: Fit[] }) {
+  const buttons: Fit[] = [["1.25", "plus", "Zoom in", () => zoom(1.25)], ["0.8", "minus", "Zoom out", () => zoom(0.8)], ...fits];
+  return (
+    <div className="zoom">
+      {buttons.map(([action, icon, label, run]) => (
+        <button key={action} data-zoom={action} title={label} aria-label={label} onClick={run}><Icon name={icon} /></button>
+      ))}
+    </div>
+  );
+}

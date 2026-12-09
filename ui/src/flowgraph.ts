@@ -162,13 +162,17 @@ export function flowDiff(base: Flow, head: Flow): Flow {
 /** The nodes on a path through `focus`: everything upstream of it and everything it leads to. */
 export function pathThrough(flow: Flow, focus: string): Set<string> {
   const out = new Set([focus]);
+  // Each direction keeps its own visits: a node reached downstream may still
+  // lead further upstream around a cycle.
   for (const forward of [true, false]) {
+    const seen = new Set([focus]);
     const stack = [focus];
     while (stack.length) {
       const id = stack.pop()!;
       for (const e of flow.edges) {
         const [here, there] = forward ? [e.from, e.to] : [e.to, e.from];
-        if (here === id && !out.has(there)) {
+        if (here === id && !seen.has(there)) {
+          seen.add(there);
           out.add(there);
           stack.push(there);
         }

@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo } from "react";
 import { useCamera } from "./camera";
-import type { CanvasAPI } from "./Canvas";
+import { ZoomBar, type CanvasAPI } from "./Canvas";
 import {
   FLOW_NODE_H,
   LAYER_NAMES,
@@ -161,19 +161,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
           ))}
         </g>
       </svg>
-      <div className="zoom">
-        {(
-          [
-            ["1.25", "plus", "Zoom in"],
-            ["0.8", "minus", "Zoom out"],
-            ["fit", "fit", "Fit the flow"],
-          ] as const
-        ).map(([action, icon, label]) => (
-          <button key={action} title={label} aria-label={label} onClick={() => (action === "fit" ? fit() : zoom(Number(action)))}>
-            <Icon name={icon} />
-          </button>
-        ))}
-      </div>
+      <ZoomBar zoom={zoom} fits={[["fit", "fit", "Fit the flow", () => fit()]]} />
     </div>
   );
 });

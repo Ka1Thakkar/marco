@@ -25,7 +25,7 @@ use crate::http::static_string;
 use crate::model::Domain;
 use crate::recognize::Facts;
 use crate::source::{SourceFile, TextFile};
-use crate::syntax::{is_function, loc, named_children, property_name, string_value, text, unwrap_expr, walk};
+use crate::syntax::{args, is_function, loc, named_children, property_name, string_value, text, unwrap_expr, walk};
 
 type Range = (usize, usize);
 
@@ -99,11 +99,13 @@ struct Nodes<'t> {
     members: Vec<Node<'t>>,
     /// String literals passed directly as call arguments.
     strings: Vec<Node<'t>>,
+    /// Local name → the module it is imported from.
+    imports: HashMap<String, String>,
 }
 
 impl<'t> Nodes<'t> {
     fn new(file: &'t SourceFile) -> Self {
-        let mut nodes = Nodes { calls: Vec::new(), members: Vec::new(), strings: Vec::new() };
+        let mut nodes = Nodes { calls: Vec::new(), members: Vec::new(), strings: Vec::new(), imports: import_sources(file) };
         walk(file.tree_root(), &mut |n| match n.kind() {
             "call_expression" => nodes.calls.push(n),
             "member_expression" if n.parent().is_none_or(|p| p.kind() != "member_expression") => nodes.members.push(n),
@@ -126,14 +128,22 @@ pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Fact
     next_routes(files, &mut links);
     ipc(files, &nodes, calls, &mut links, &mut entries);
     tauri(files, &nodes, rust, &mut links);
-    trpc(files, &nodes, &mut links, &mut entries);
+    trpc(files, &nodes, calls, &mut links, &mut entries);
     for (file, range, name) in entries {
         facts.add_entry(file, range, name);
     }
     links
 }
 
-fn endpoint(links: &mut Links, protocol: &'static str, key: &str, name: String, location: Location, attrs: BTreeMap<String, Value>, handler: Option<Handler>) -> String {
+fn endpoint(
+    links: &mut Links,
+    protocol: &'static str,
+    key: &str,
+    name: String,
+    location: Location,
+    attrs: BTreeMap<String, Value>,
+    handler: Option<Handler>,
+) -> String {
     let id = format!("endpoint:{protocol}:{key}");
     links.endpoints.entry(id.clone()).or_insert(Endpoint { id: id.clone(), name, protocol, location, attrs, handler });
     id
@@ -155,34 +165,33 @@ fn handler_of(file: usize, arg: Node, calls: &CallIndex) -> Option<Handler> {
     None
 }
 
-fn args(call: Node) -> Vec<Node> {
-    call.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
-}
-
 /// `receiver.method(...)`: the receiver's text and the method name.
 fn method_call<'t>(call: Node<'t>, src: &'t str) -> Option<(Node<'t>, &'t str)> {
     let f = call.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
     Some((f.child_by_field_name("object")?, text(f.child_by_field_name("property")?, src)))
 }
 
-/// The module an imported name comes from (`import { invoke } from "@tauri-apps/api/core"`).
-fn import_source(file: &SourceFile, name: &str) -> Option<String> {
+/// The module each imported name comes from (`import { invoke } from "@tauri-apps/api/core"`).
+fn import_sources(file: &SourceFile) -> HashMap<String, String> {
     let src = file.text.as_str();
-    let mut found = None;
+    let mut out = HashMap::new();
     for stmt in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "import_statement") {
-        let binds = named_children(stmt).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children).any(|c| match c.kind() {
-            "identifier" => text(c, src) == name,
-            "namespace_import" => named_children(c).last().is_some_and(|i| text(*i, src) == name),
-            "named_imports" => named_children(c)
-                .iter()
-                .any(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")).is_some_and(|v| text(v, src) == name)),
-            _ => false,
-        });
-        if binds {
-            found = stmt.child_by_field_name("source").and_then(|s| string_value(s, src));
+        let Some(module) = stmt.child_by_field_name("source").and_then(|s| string_value(s, src)) else { continue };
+        for c in named_children(stmt).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children) {
+            let names = match c.kind() {
+                "identifier" => vec![c],
+                "namespace_import" => named_children(c).last().copied().into_iter().collect(),
+                "named_imports" => {
+                    named_children(c).iter().filter_map(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name"))).collect()
+                }
+                _ => Vec::new(),
+            };
+            for n in names {
+                out.insert(text(n, src).to_string(), module.clone());
+            }
         }
     }
-    found
+    out
 }
 
 /// The enclosing call's callee, shown as how a reference is used (`useQuery`).
@@ -260,9 +269,9 @@ fn convex_functions(files: &[SourceFile], facts: &Facts, links: &mut Links) {
             let mut functions = Vec::new();
             walk(scope, &mut |n| {
                 if is_function(n) {
-                    let named_handler = n.parent().is_some_and(|p| {
-                        p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == "handler")
-                    });
+                    let named_handler = n
+                        .parent()
+                        .is_some_and(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == "handler"));
                     functions.push((!named_handler, n.start_byte(), n));
                 }
             });
@@ -282,18 +291,25 @@ fn convex_references(files: &[SourceFile], nodes: &[Nodes], links: &mut Links) {
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let roots: Vec<&str> =
-            ["api", "internal"].into_iter().filter(|r| import_source(file, r).is_some_and(|s| s.contains("_generated/api"))).collect();
+            ["api", "internal"].into_iter().filter(|r| nodes[fi].imports.get(*r).is_some_and(|s| s.contains("_generated/api"))).collect();
         if any_convex {
             for &n in &nodes[fi].strings {
                 if n.kind() != "string" || n.parent().is_none_or(|p| p.kind() != "arguments") {
                     continue;
                 }
-                let Some((module, function)) = string_value(n, src).and_then(|s| s.split_once(':').map(|(m, f)| (m.to_string(), f.to_string()))) else {
+                let Some((module, function)) = string_value(n, src).and_then(|s| s.split_once(':').map(|(m, f)| (m.to_string(), f.to_string())))
+                else {
                     continue;
                 };
                 let id = format!("endpoint:convex:{}.{function}", module.replace('/', "."));
                 if links.endpoints.contains_key(&id) {
-                    links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
+                    links.requests.push(Request {
+                        file: fi,
+                        at: (n.start_byte(), n.end_byte()),
+                        endpoint: id,
+                        via: via(n, src),
+                        confidence: Confidence::High,
+                    });
                 }
             }
         }
@@ -315,7 +331,13 @@ fn convex_references(files: &[SourceFile], nodes: &[Nodes], links: &mut Links) {
             }
             let id = format!("endpoint:convex:{}", key.join("."));
             if links.endpoints.contains_key(&id) {
-                links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
+                links.requests.push(Request {
+                    file: fi,
+                    at: (n.start_byte(), n.end_byte()),
+                    endpoint: id,
+                    via: via(n, src),
+                    confidence: Confidence::High,
+                });
             }
         }
     }
@@ -421,7 +443,7 @@ fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: 
                 continue;
             }
             let name = text(*router, src);
-            match import_source(file, name).and_then(|m| calls.relative_file(fi, &m)) {
+            match nodes[fi].imports.get(name).and_then(|m| calls.relative_file(fi, m)) {
                 Some(target) => file_prefix.entry(target).or_default().push((fi, path)),
                 None => {
                     local_prefix.insert((fi, name.to_string()), path);
@@ -453,13 +475,8 @@ fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: 
             let a = args(n);
             // `http.route({ path: "/x", method: "POST", handler })` (Convex HTTP actions).
             if method == "route" && imports(file).iter().any(|s| s.ends_with("_generated/server") || s == "convex/server") {
-                let Some(config) = a.first().filter(|c| c.kind() == "object") else { continue };
-                let get = |key: &str| {
-                    named_children(*config)
-                        .into_iter()
-                        .find(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == key))
-                        .and_then(|p| p.child_by_field_name("value"))
-                };
+                let Some(&config) = a.first() else { continue };
+                let get = |key: &str| crate::http::property(config, key, src);
                 let (Some(path), Some(m)) = (get("path").and_then(|p| string_value(p, src)), get("method").and_then(|m| string_value(m, src))) else {
                     continue;
                 };
@@ -568,10 +585,13 @@ fn ipc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Lin
                 {
                     entries.push((fi, *at, format!("ipc:{channel}")));
                 }
-                let attrs = BTreeMap::from([("channel".into(), json!(channel)), ("process".into(), json!(if main { "main" } else { "renderer" }))]);
-                endpoint(links, "ipc", &channel, channel.clone(), loc(file, n), attrs, handler);
+                let process = if main { "main" } else { "renderer" };
+                let attrs = BTreeMap::from([("channel".into(), json!(channel)), ("process".into(), json!(process))]);
+                endpoint(links, "ipc", &format!("{process}:{channel}"), channel.clone(), loc(file, n), attrs, handler);
             } else if (renderer && matches!(method, "invoke" | "send" | "sendSync")) || receiver.ends_with("webContents") && method == "send" {
-                pending.push((fi, (n.start_byte(), n.end_byte()), channel, format!("{receiver}.{method}")));
+                // The renderer sends to the main process; `webContents.send` to a renderer.
+                let to = if renderer { "main" } else { "renderer" };
+                pending.push((fi, (n.start_byte(), n.end_byte()), format!("{to}:{channel}"), format!("{receiver}.{method}")));
             }
         }
     }
@@ -615,13 +635,14 @@ fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], links: &mut L
     }
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
+        let imports = &nodes[fi].imports;
         let tauri_invoke = |callee: Node| match callee.kind() {
-            "identifier" => import_source(file, text(callee, src)).is_some_and(|s| s.starts_with("@tauri-apps/api")),
+            "identifier" => imports.get(text(callee, src)).is_some_and(|s| s.starts_with("@tauri-apps/api")),
             "member_expression" => {
                 callee.child_by_field_name("property").is_some_and(|p| text(p, src) == "invoke")
                     && callee.child_by_field_name("object").is_some_and(|o| {
                         let o = text(o, src);
-                        o.contains("__TAURI__") || import_source(file, o.split('.').next().unwrap_or(o)).is_some_and(|s| s.starts_with("@tauri-apps/api"))
+                        o.contains("__TAURI__") || imports.get(o.split('.').next().unwrap_or(o)).is_some_and(|s| s.starts_with("@tauri-apps/api"))
                     })
             }
             _ => false,
@@ -638,7 +659,13 @@ fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], links: &mut L
             let Some(command) = args(n).first().and_then(|c| static_string(*c, src)) else { continue };
             let id = format!("endpoint:tauri:{command}");
             if links.endpoints.contains_key(&id) {
-                links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: text(callee, src).into(), confidence: Confidence::High });
+                links.requests.push(Request {
+                    file: fi,
+                    at: (n.start_byte(), n.end_byte()),
+                    endpoint: id,
+                    via: text(callee, src).into(),
+                    confidence: Confidence::High,
+                });
             }
         }
     }
@@ -656,7 +683,7 @@ struct Router<'t> {
 /// (`add: publicProcedure.input(...).mutation(fn)`) and nested routers, joined
 /// into dotted paths, then the client calls that name them
 /// (`api.books.add.useMutation()`).
-fn trpc(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+fn trpc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
     let mut routers: Vec<Router> = Vec::new();
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
@@ -683,19 +710,38 @@ fn trpc(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut 
         return;
     }
     // Children of each router: nested routers by index, and procedures.
-    let by_name: HashMap<&str, usize> = routers.iter().enumerate().filter_map(|(i, r)| r.name.as_deref().map(|n| (n, i))).collect();
+    let by_name: HashMap<(usize, &str), usize> =
+        routers.iter().enumerate().filter_map(|(i, r)| r.name.as_deref().map(|n| ((r.file, n), i))).collect();
+    // A router a name refers to: declared in this file, or imported from
+    // another (under the same name, or the only router that file declares).
+    let named = |fi: usize, name: &str| -> Option<usize> {
+        if let Some(&i) = by_name.get(&(fi, name)) {
+            return Some(i);
+        }
+        let target = nodes[fi].imports.get(name).and_then(|m| calls.relative_file(fi, m))?;
+        let mut there = routers.iter().enumerate().filter(|(_, r)| r.file == target && r.name.is_some());
+        match (there.next(), there.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => by_name.get(&(target, name)).copied(),
+        }
+    };
     let by_node: HashMap<usize, usize> = routers.iter().enumerate().map(|(i, r)| (r.object.id(), i)).collect();
     let mut nested: Vec<Vec<(String, usize)>> = vec![Vec::new(); routers.len()];
     let mut procedures: Vec<Vec<(String, Node, &'static str)>> = vec![Vec::new(); routers.len()];
     let mut mounted = vec![false; routers.len()];
     for (ri, r) in routers.iter().enumerate() {
         let src = files[r.file].text.as_str();
-        for pair in named_children(r.object).into_iter().filter(|p| p.kind() == "pair") {
-            let (Some(k), Some(v)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { continue };
-            let key = property_name(k, src);
-            let v = unwrap_expr(v);
+        for pair in named_children(r.object) {
+            let (key, v) = match pair.kind() {
+                "pair" => {
+                    let (Some(k), Some(v)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { continue };
+                    (property_name(k, src), unwrap_expr(v))
+                }
+                "shorthand_property_identifier" => (text(pair, src).to_string(), pair),
+                _ => continue,
+            };
             let child = match v.kind() {
-                "identifier" => by_name.get(text(v, src)).copied(),
+                "identifier" | "shorthand_property_identifier" => named(r.file, text(v, src)),
                 "call_expression" => args(v).first().and_then(|o| by_node.get(&o.id()).copied()),
                 _ => None,
             };
@@ -757,7 +803,13 @@ fn trpc(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut 
             for skip in 1..parts.len().min(3) {
                 let id = format!("endpoint:trpc:{}", parts[skip..].join("."));
                 if links.endpoints.contains_key(&id) {
-                    links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: method.into(), confidence: Confidence::Medium });
+                    links.requests.push(Request {
+                        file: fi,
+                        at: (n.start_byte(), n.end_byte()),
+                        endpoint: id,
+                        via: method.into(),
+                        confidence: Confidence::Medium,
+                    });
                     break;
                 }
             }
@@ -808,7 +860,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, lin
             },
         );
         let target = match &e.handler {
-            Some(Handler::Code { file, at }) => owner_at(*file, *at).map(|(id, name, location, kind)| (id, name, location, kind)),
+            Some(Handler::Code { file, at }) => owner_at(*file, *at),
             Some(Handler::Rust { id, name, location }) => Some((id.clone(), name.clone(), location.clone(), NodeKind::Function)),
             None => None,
         };
@@ -848,7 +900,14 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, lin
         add_node(
             graph,
             &mut ids,
-            GraphNode { id: from.clone(), kind, name, locations: vec![location], attrs: BTreeMap::new(), provenance: provenance("links".into(), Confidence::High, "found in syntax") },
+            GraphNode {
+                id: from.clone(),
+                kind,
+                name,
+                locations: vec![location],
+                attrs: BTreeMap::new(),
+                provenance: provenance("links".into(), Confidence::High, "found in syntax"),
+            },
         );
         let protocol = r.endpoint.split(':').nth(1).unwrap_or("");
         graph.edges.push(Edge {
@@ -867,6 +926,15 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, lin
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
 }
 
+/// A URL with a literal host (`https://api.example.com/books`) may be another
+/// service's API; a local or unresolved one (`{API_URL}`, `localhost`) is ours.
+fn names_host(url: &str) -> bool {
+    let Some(rest) = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//")) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
+    !(host.is_empty() || host.contains('{') || matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0"))
+}
+
 /// Point each client HTTP call at the declared route it fits, preferring the
 /// route with the most literal segments in common; ties are left alone.
 fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
@@ -876,7 +944,9 @@ fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
     let route_ids: BTreeSet<&str> = routes.iter().map(|r| r.endpoint.as_str()).collect();
     let mut moved: HashMap<String, (String, bool)> = HashMap::new();
     for n in graph.nodes.iter().filter(|n| n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:") && !route_ids.contains(n.id.as_str())) {
-        let (Some(method), Some(url)) = (n.attrs.get("method").and_then(|m| m.as_str()), n.attrs.get("url").and_then(|u| u.as_str())) else { continue };
+        let (Some(method), Some(url)) = (n.attrs.get("method").and_then(|m| m.as_str()), n.attrs.get("url").and_then(|u| u.as_str())) else {
+            continue;
+        };
         let Some(path) = client_path(url) else { continue };
         let mut best: Vec<(usize, bool, &Route)> = Vec::new();
         for r in routes.iter().filter(|r| r.method == "*" || method == "{?}" || r.method == method) {
@@ -889,7 +959,7 @@ fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
             }
         }
         if let [(_, certain, r)] = best.as_slice() {
-            moved.insert(n.id.clone(), (r.endpoint.clone(), *certain && method != "{?}"));
+            moved.insert(n.id.clone(), (r.endpoint.clone(), *certain && method != "{?}" && !names_host(url)));
         }
     }
     if moved.is_empty() {
@@ -913,36 +983,42 @@ fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
 /// same states: a Convex validator and the TypeScript union the client uses,
 /// a Prisma enum and a frontend copy of it.
 pub(crate) fn mirrors(graph: &mut Graph, domains: &[Domain]) {
-    let sets: Vec<(&Domain, BTreeSet<&str>)> =
-        domains.iter().filter(|d| !d.explicit && d.values.len() >= 2).map(|d| (d, d.values.iter().map(String::as_str).collect())).collect();
-    for (i, (a, va)) in sets.iter().enumerate() {
-        for (b, vb) in &sets[i + 1..] {
-            if a.realm == b.realm || va != vb {
-                continue;
+    let mut groups: HashMap<BTreeSet<&str>, Vec<&Domain>> = HashMap::new();
+    for d in domains.iter().filter(|d| !d.explicit && d.values.len() >= 2) {
+        groups.entry(d.values.iter().map(String::as_str).collect()).or_default().push(d);
+    }
+    let mut groups: Vec<Vec<&Domain>> = groups.into_values().filter(|g| g.len() > 1).collect();
+    groups.sort_by(|a, b| a[0].id.cmp(&b[0].id));
+    for group in &groups {
+        for (i, a) in group.iter().enumerate() {
+            for b in &group[i + 1..] {
+                if a.realm == b.realm {
+                    continue;
+                }
+                let (from, to) = if a.id < b.id { (a, b) } else { (b, a) };
+                let normalize = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "").to_ascii_lowercase();
+                let same_name =
+                    normalize(&from.name) == normalize(&to.name) || from.holders.iter().any(|h| to.holders.iter().any(|g| g.field == h.field));
+                let confidence = if same_name { Confidence::High } else { Confidence::Medium };
+                graph.edges.push(Edge {
+                    id: format!("mirrors:domain:{}->domain:{}", from.id, to.id),
+                    kind: EdgeKind::Mirrors,
+                    from: format!("domain:{}", from.id),
+                    to: format!("domain:{}", to.id),
+                    locations: vec![from.location.clone(), to.location.clone()],
+                    attrs: BTreeMap::from([("values".into(), json!(from.values))]),
+                    provenance: Provenance {
+                        source: Source::Inference,
+                        rule: None,
+                        confidence,
+                        reason: Some(if same_name {
+                            "the same states under the same name, declared in two layers".into()
+                        } else {
+                            "the same states, declared in two layers under different names".into()
+                        }),
+                    },
+                });
             }
-            let (from, to) = if a.id < b.id { (a, b) } else { (b, a) };
-            let normalize = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "").to_ascii_lowercase();
-            let same_name = normalize(&from.name) == normalize(&to.name)
-                || from.holders.iter().any(|h| to.holders.iter().any(|g| g.field == h.field));
-            let confidence = if same_name { Confidence::High } else { Confidence::Medium };
-            graph.edges.push(Edge {
-                id: format!("mirrors:domain:{}->domain:{}", from.id, to.id),
-                kind: EdgeKind::Mirrors,
-                from: format!("domain:{}", from.id),
-                to: format!("domain:{}", to.id),
-                locations: vec![from.location.clone(), to.location.clone()],
-                attrs: BTreeMap::from([("values".into(), json!(from.values))]),
-                provenance: Provenance {
-                    source: Source::Inference,
-                    rule: None,
-                    confidence,
-                    reason: Some(if same_name {
-                        "the same states under the same name, declared in two layers".into()
-                    } else {
-                        "the same states, declared in two layers under different names".into()
-                    }),
-                },
-            });
         }
     }
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));

@@ -94,10 +94,10 @@ pub(crate) fn is_initializer(node: Node) -> bool {
 
 /// True when a call is given a function anywhere in its arguments.
 fn wraps_function(call: Node) -> bool {
-    let Some(args) = call.child_by_field_name("arguments") else { return false };
-    let mut found = false;
-    walk(args, &mut |n| found |= is_function(n) || n.kind() == "method_definition");
-    found
+    fn any(n: Node) -> bool {
+        is_function(n) || n.kind() == "method_definition" || named_children(n).into_iter().any(any)
+    }
+    call.child_by_field_name("arguments").is_some_and(any)
 }
 
 /// A readable name for the code that performs a write: the chain of named

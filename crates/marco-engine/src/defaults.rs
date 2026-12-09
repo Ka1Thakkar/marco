@@ -21,6 +21,12 @@ pub(crate) fn apply(files: &[SourceFile], facts: &Facts, domains: &mut [Domain])
         }
     }
 
+    // Only domains with a column default can gain a create transition.
+    let with_default: Vec<usize> =
+        (0..domains.len()).filter(|&i| !domains[i].explicit && domains[i].holders.iter().any(|h| h.default.is_some())).collect();
+    if with_default.is_empty() {
+        return;
+    }
     let mut creates: Vec<_> = facts.writes().filter(|(_, _, ctx)| ctx.kind == WriteKind::Create).collect();
     creates.sort_by_key(|(file, range, _)| (*file, *range));
     for (fi, (a, b), ctx) in creates {
@@ -33,7 +39,9 @@ pub(crate) fn apply(files: &[SourceFile], facts: &Facts, domains: &mut [Domain])
             continue;
         }
         let members = named_children(doc);
-        if members.iter().any(|m| m.kind() == "spread_element") {
+        // A spread or a computed key may set any field.
+        let computed = |m: &tree_sitter::Node| m.child_by_field_name("key").is_some_and(|k| k.kind() == "computed_property_name");
+        if members.iter().any(|m| m.kind() == "spread_element" || computed(m)) {
             continue;
         }
         let fields: Vec<String> = members
@@ -49,7 +57,8 @@ pub(crate) fn apply(files: &[SourceFile], facts: &Facts, domains: &mut [Domain])
         // `const draft = repo.create({...})` names the record, not a wrapper
         // function: the trigger is the function around the declaration.
         let anchor = call.parent().filter(|p| p.kind() == "variable_declarator").and_then(|p| p.parent()).unwrap_or(call);
-        for d in domains.iter_mut().filter(|d| !d.explicit) {
+        for &di in &with_default {
+            let d = &mut domains[di];
             let Some((field, value)) = d
                 .holders
                 .iter()

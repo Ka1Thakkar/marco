@@ -144,7 +144,9 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 if !is_selector_hook(text(callee, src)) {
                     return;
                 }
-                let Some(selector) = call.child_by_field_name("arguments").and_then(|a| a.named_child(0)).map(unwrap_expr).filter(|s| is_function(*s)) else {
+                let Some(selector) =
+                    call.child_by_field_name("arguments").and_then(|a| a.named_child(0)).map(unwrap_expr).filter(|s| is_function(*s))
+                else {
                     return;
                 };
                 walk(selector, &mut |m| {

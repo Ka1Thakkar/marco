@@ -102,3 +102,8 @@ pub(crate) fn state_value(node: Node, src: &str) -> Option<String> {
     }
     string_value(node, src)
 }
+
+/// A call's arguments, without comments.
+pub(crate) fn args(call: Node<'_>) -> Vec<Node<'_>> {
+    call.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
+}

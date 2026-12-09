@@ -178,10 +178,7 @@ fn window_buttons(window: tauri::Window) {
     }
     let full = window.is_fullscreen().unwrap_or(false);
     if let Some(page) = window.app_handle().get_webview_window(window.label()) {
-        let _ = page.eval(format!(
-            "document.documentElement.classList.toggle('mac-window', {})",
-            !full
-        ));
+        let _ = page.eval(format!("document.documentElement.classList.toggle('mac-window', {})", !full));
     }
 }
 
