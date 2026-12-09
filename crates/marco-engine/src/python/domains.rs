@@ -168,7 +168,7 @@ impl<'t> Index<'t> {
         }
     }
 
-    fn is_enum(&self, ci: usize, depth: usize) -> bool {
+    pub fn is_enum(&self, ci: usize, depth: usize) -> bool {
         let c = &self.classes[ci];
         depth < 8
             && c.bases.iter().any(|b| ENUM_BASES.contains(&b.as_str()) || self.class(b, c.fi).is_some_and(|p| p != ci && self.is_enum(p, depth + 1)))
@@ -410,7 +410,8 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
             let Some(m) = machine else { continue };
             // The default: `default=` in the field's call, or the value itself.
             let default = right.and_then(|r| {
-                let v = if r.kind() == "call" { keyword(r, "default", src)? } else { r };
+                // `server_default="open"` (SQLAlchemy) when there is no `default=`.
+                let v = if r.kind() == "call" { keyword(r, "default", src).or_else(|| keyword(r, "server_default", src))? } else { r };
                 state(&ix, &machines[m], v, c.fi, Some(ci))
             });
             if let Some(v) = &default

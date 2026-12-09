@@ -4,6 +4,7 @@
 
 mod domains;
 mod flow;
+mod shape;
 
 use ast_grep_language::SupportLang;
 use tree_sitter::Node;
@@ -42,7 +43,9 @@ impl Language for Python {
             || file == "conftest.py"
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
-        domains::domains(&files.sources)
+        let mut found = domains::domains(&files.sources);
+        shape::attach(&files.sources, &mut found);
+        found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
         flow::flow(&files.sources, graph)

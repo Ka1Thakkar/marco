@@ -2301,3 +2301,131 @@ urlpatterns = [path("close/", view)]
     assert!(edge("requests", "shop/child_urls.py:view", "endpoint:topic:shop.tasks.close_later"), "include() of an imported module alias: {all:#?}");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:* /t/close"));
 }
+
+#[test]
+fn python_holders_have_a_data_shape() {
+    let models = r#"
+from enum import Enum
+from typing import Literal, Optional
+from django.db import models
+from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+class Status(str, Enum):
+    NEW = "new"
+    PAID = "paid"
+
+class Stamped(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+
+class Customer(models.Model):
+    name = models.CharField(max_length=80)
+
+class Order(Stamped):
+    STATUS_NEW = "new"
+    objects = models.Manager()
+    status = models.CharField(max_length=10, choices=[("new", "New"), ("paid", "Paid")], default="new")
+    total = models.DecimalField(max_digits=9, decimal_places=2)
+    paid = models.BooleanField(default=False)
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, null=True)
+    tags = models.ManyToManyField("Tag")
+    extra = models.JSONField(default=dict)
+
+    def pay(self):
+        self.status = "paid"
+        self.save()
+
+class Line:
+    pass
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    id = Column(Integer, primary_key=True)
+    state: Mapped[Status] = mapped_column(default=Status.NEW)
+    note: Mapped[Optional[str]] = mapped_column(String(200))
+    number = Column("invoice_no", String(20), nullable=True)
+    lines = relationship("Line", uselist=True)
+
+    def pay(self):
+        self.state = Status.PAID
+
+class Job(Base):
+    status = Column(String(20), server_default="queued")
+
+    def run(self):
+        self.status = "running"
+
+    def finish(self):
+        self.status = "done"
+
+class Payment(BaseModel):
+    status: Status
+    kind: Literal["card", "cash"]
+    amounts: list[float]
+    memo: str | None = None
+    value: Optional[str] | list[int]
+    code: Literal["a,b", "c]"]
+    either: Union[Optional[str], int]
+    cache: typing.ClassVar[dict] = {}
+    other: "ClassVar[int]" = 0
+
+class A(BaseModel):
+    pick: str
+
+class B(BaseModel):
+    pick: int
+
+class Both(A, B):
+    status: Status
+"#;
+    let g = index_sources(&[("shop/models.py", models)], &[]).unwrap();
+    let shape = |owner: &str| {
+        g.state_machines.iter().flat_map(|m| &m.shapes).find(|s| s.owner == owner).unwrap_or_else(|| panic!("a shape for {owner}")).clone()
+    };
+    let order = shape("Order");
+    let props = order.schema["properties"].as_object().unwrap();
+    let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+    for k in ["created_at", "status", "total", "paid", "customer", "tags", "extra"] {
+        assert!(keys.contains(&k), "{k} in {keys:?}");
+    }
+    assert!(
+        !keys.contains(&"STATUS_NEW") && !keys.contains(&"objects") && !keys.contains(&"pay"),
+        "constants, managers and methods are not data: {keys:?}"
+    );
+    assert_eq!(props["status"]["enum"], serde_json::json!(["new", "paid"]), "a string column holding a state");
+    assert_eq!(props["total"]["type"], "number");
+    assert_eq!(props["paid"]["type"], "boolean");
+    assert_eq!(props["created_at"]["type"], "string", "a base model's fields");
+    assert_eq!(props["customer"]["properties"]["name"]["type"], "string", "a foreign key expands");
+    assert_eq!(props["tags"]["type"], "array");
+    assert_eq!(order.optional_fields, vec!["customer"], "null=True");
+
+    let invoice = shape("Invoice");
+    let props = invoice.schema["properties"].as_object().unwrap();
+    assert_eq!(props["state"]["enum"], serde_json::json!(["NEW", "PAID"]), "Mapped[Enum]");
+    assert_eq!(props["id"]["type"], "number");
+    assert_eq!(props["number"]["type"], "string", "a named Column");
+    assert_eq!(props["lines"]["type"], "array");
+    let mut optional = invoice.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["note", "number"]);
+
+    let payment = shape("Payment");
+    let props = payment.schema["properties"].as_object().unwrap();
+    assert_eq!(props["kind"]["enum"], serde_json::json!(["card", "cash"]), "Literal");
+    assert_eq!(props["amounts"]["items"]["type"], "number");
+    let mut optional = payment.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["either", "memo", "value"], "nullable union branches");
+    assert_eq!(props["value"]["oneOf"][1]["type"], "array", "mixed union syntax keeps every branch: {}", props["value"]);
+    assert_eq!(props["code"]["enum"], serde_json::json!(["a,b", "c]"]), "Literal strings with punctuation");
+    assert!(props.get("cache").is_none() && props.get("other").is_none(), "qualified and quoted ClassVar");
+    let both = shape("Both");
+    assert_eq!(both.schema["properties"]["pick"]["type"], "string", "the first base wins");
+
+    let job = g.state_machines.iter().find(|m| m.name == "Job.status").expect("Job.status");
+    assert!(job.states.iter().any(|s| s.value == "queued" && s.initial), "server_default: {:?}", job.states);
+}
