@@ -73,6 +73,11 @@ pub(crate) enum Emit {
         /// The id or value being changed, for database patches.
         target: Option<String>,
         store: Store,
+        /// The key, next to the document in the same argument object, whose
+        /// value filters which records change (`where` in Prisma). A state
+        /// field in it is the prior state.
+        #[serde(default)]
+        filter: Option<String>,
     },
     /// A named entry point; writes inside `scope` (default: the match) are triggered by it.
     Entry {
@@ -116,6 +121,7 @@ pub(crate) struct WriteContext {
     pub target: Option<Range>,
     pub store: Store,
     pub rule: String,
+    pub filter: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,7 +260,7 @@ pub(crate) fn run(recognizers: &[Compiled], files: &[SourceFile]) -> Facts {
             for (rule, m) in matches_in(rec, file) {
                 let env = m.get_env();
                 match &rule.emit {
-                    Emit::Write { kind, document, table, target, store } => {
+                    Emit::Write { kind, document, table, target, store, filter } => {
                         let Some(doc) = capture(env, document) else { continue };
                         let ctx = WriteContext {
                             kind: *kind,
@@ -262,6 +268,7 @@ pub(crate) fn run(recognizers: &[Compiled], files: &[SourceFile]) -> Facts {
                             target: target.as_deref().and_then(|v| capture(env, v)).map(|n| range_of(&n)),
                             store: *store,
                             rule: rule.id.clone(),
+                            filter: filter.clone(),
                         };
                         facts.writes.entry((fi, range_of(&doc))).or_insert(ctx);
                     }

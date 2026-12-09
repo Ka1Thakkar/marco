@@ -1,8 +1,8 @@
 repo: opencode
 commit: ffc000de8e446c63d41a2e352d119d9ff43530d0
-notes: "Source: https://github.com/anomalyco/opencode, MIT (LICENSE), v1.2.0. Scope: packages/opencode runtime PTY status and session execution status only. Both machines depend on missing Zod domain detection: Info.status is the inline z.enum in pty/index.ts; Info.type is the z.union of z.object/z.literal variants in session/status.ts. Names use the inferred TS owner name Info plus field, matching the existing Owner.field convention; namespace qualifiers and Zod meta refs are not invented machine-name prefixes. The two Info owners are distinguished by field and source; this pin has no detected same-name competing machines. Todo.status is unbounded z.string at this pin and is deliberately not fabricated into a closed enum. Other tool/message/MCP status machines are outside this curated scope. Paths are relative to the repository root."
+notes: "Source: https://github.com/anomalyco/opencode, MIT (LICENSE), v1.2.0. Scope: packages/opencode runtime PTY status and session execution status only. Both machines depend on missing Zod domain detection: Info.status is the inline z.enum in pty/index.ts; Info.type is the z.union of z.object/z.literal variants in session/status.ts. Names are Owner.field qualified by the enclosing TypeScript namespace (Pty, SessionStatus), as marco names them: file/index.ts declares a second Info.status inside namespace File, so the unqualified name is ambiguous. Zod meta refs are not used as names. Todo.status is unbounded z.string at this pin and is deliberately not fabricated into a closed enum. Other tool/message/MCP status machines are outside this curated scope. Paths are relative to the repository root."
 machines:
-  - name: "Info.status"
+  - name: "Pty.Info.status"
     states: ["running", "exited"]
     initial: ["running"]
     notes: "pty/index.ts:50-62 declares the Info validator/type. create initializes the session info to running, saves it in Instance.state, and its anonymous onExit callback sets exited before removing the map entry. exited is observable on the retained info object even after map deletion. remove/cleanup delete the holder and do not assign a third status; title/size updates and list/get results preserve status. Only one onExit event occurs per process, so the old status is running. Trigger excludes namespaces, includes the named enclosing create method."
@@ -15,7 +15,7 @@ machines:
         to: ["exited"]
         trigger: "create"
         write: {"file": "packages/opencode/src/pty/index.ts", "line": 206}
-  - name: "Info.type"
+  - name: "SessionStatus.Info.type"
     states: ["idle", "retry", "busy"]
     initial: ["idle"]
     notes: "session/status.ts:7-26 defines Info; get defaults absent entries to idle at lines 49-54, so the logical session holder starts idle without a stored map entry. set(idle) deletes the map entry (line 71), returning the logical holder to idle; set(non-idle) assigns the map at line 74. Below are all concrete production calls to this stateful setter, not additional transitions for its implementation or read-only bus event copies. cancel may be called independently; process may be invoked or aborted across async boundaries, so no prior state is inferred solely from runtime intent. loop re-enters after processing/retry; wildcard preserves this uncertainty. get default is initial-state evidence, not an extra stateful write. Normal completion invokes cancel through defer at prompt.ts:285."

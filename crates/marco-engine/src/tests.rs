@@ -799,15 +799,78 @@ fn prisma_enum_with_client_writes() {
         export async function complete(id: number) {
             await prisma.document.update({ where: { id }, data: { status: "COMPLETED" } });
         }
+        export async function reopen(id: number, draft: boolean) {
+            await prisma.document.updateMany({
+                where: { id, status: { in: [DocumentStatus.PENDING, "COMPLETED"] } },
+                data: draft ? { status: DocumentStatus.DRAFT } : { status: DocumentStatus.PENDING },
+            });
+        }
+        export async function finish(id: number) {
+            await prisma.document.updateMany({ where: { id, status: { not: "COMPLETED" } }, data: { status: "COMPLETED" } });
+        }
     "#;
     let g = index_sources(&[("prisma/schema.prisma", schema), ("document.ts", code)], &["@prisma/client"]).unwrap();
     let m = machine(&g, "DocumentStatus");
     assert_eq!(values(m), vec!["DRAFT", "PENDING", "COMPLETED"]);
     assert_eq!(m.holders, vec!["holder:Document.status"]);
     assert_eq!(initial(m), vec!["DRAFT"]);
-    let to = |v: &str| m.transitions.iter().find(|t| t.to == vec![v.to_string()] && t.kind == WriteKind::Update).unwrap();
+    let to = |v: &str| m.transitions.iter().find(|t| t.trigger == "sendDocument" && t.to == vec![v.to_string()]).unwrap();
     assert_eq!(to("PENDING").from, vec!["DRAFT"]);
     assert_eq!(to("PENDING").provenance.rule.as_deref(), Some("prisma/update"));
-    assert_eq!(to("COMPLETED").from, vec!["*"]);
+    let by = |trigger: &str, v: &str| {
+        m.transitions.iter().find(|t| t.trigger == trigger && t.to == vec![v.to_string()]).unwrap_or_else(|| panic!("{trigger} -> {v}"))
+    };
+    assert_eq!(by("complete", "COMPLETED").from, vec!["*"]);
+    assert_eq!(by("reopen", "DRAFT").from, vec!["COMPLETED", "PENDING"]);
+    assert_eq!(by("reopen", "PENDING").from, vec!["COMPLETED", "PENDING"]);
+    assert_eq!(by("finish", "COMPLETED").from, vec!["DRAFT", "PENDING"]);
     assert!(g.nodes.iter().any(|n| n.id == "table:Document"));
+}
+
+#[test]
+fn react_state_variables_hold_states() {
+    let menu = r#"export type SavedStatus = "saved" | "new" | "modified";"#;
+    let code = r#"
+        import type { SavedStatus } from "./menu";
+        export function Report({ session }) {
+            const [saved, setSaved] = useState<SavedStatus>(session ? (session.saved as SavedStatus) : "new");
+            const [status, setStatus] = useState<"loading" | "success" | "error">("loading");
+            function onChange(dirty: boolean) { setSaved(dirty ? "modified" : "saved"); }
+            async function load() {
+                try { await fetchIt(); setStatus("success"); } catch { setStatus(() => "error"); }
+            }
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("menu.ts", menu), ("report.tsx", code)], &["react"]).unwrap();
+    let status = machine(&g, "Report.status");
+    assert_eq!(values(status), vec!["loading", "success", "error"]);
+    assert_eq!(initial(status), vec!["loading"]);
+    let tos: Vec<_> = updates(status).iter().map(|t| (t.trigger.as_str(), t.to.clone())).collect();
+    assert_eq!(tos, vec![("Report > load", vec!["success".to_string()]), ("Report > load", vec!["error".to_string()])]);
+    let saved = machine(&g, "SavedStatus");
+    assert!(saved.holders.contains(&"holder:Report.saved".to_string()));
+    assert_eq!(initial(saved), vec!["saved", "new", "modified"]);
+    // One write that can store either value (the condition is not about the state).
+    assert_eq!(updates(saved).iter().map(|t| t.to.clone()).collect::<Vec<_>>(), vec![vec!["modified".to_string(), "saved".to_string()]]);
+    assert!(saved.transitions.iter().all(|t| t.provenance.confidence == Confidence::High));
+}
+
+#[test]
+fn zod_object_fields_and_unions_hold_states() {
+    let code = r#"
+        export const Info = z.object({ id: z.string(), status: z.enum(["running", "exited"]) }).meta({ ref: "Pty" });
+        export type Info = z.infer<typeof Info>;
+        export const Status = z.union([
+            z.object({ type: z.literal("idle") }),
+            z.object({ type: z.literal("retry"), attempt: z.number() }),
+            z.object({ type: z.literal("busy") }),
+        ]);
+        export function exit(session: { info: Info }) { session.info.status = "exited"; }
+    "#;
+    let g = index_sources(&[("pty.ts", code)], &[]).unwrap();
+    let info = machine(&g, "Info.status");
+    assert_eq!(values(info), vec!["running", "exited"]);
+    assert_eq!(updates(info)[0].to, vec!["exited"]);
+    assert_eq!(values(machine(&g, "Status.type")), vec!["idle", "retry", "busy"]);
 }

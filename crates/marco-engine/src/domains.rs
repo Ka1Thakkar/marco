@@ -211,7 +211,8 @@ pub(crate) fn enclosing_type_name(node: Node, src: &str) -> String {
 fn zod_enum_values(node: Node, src: &str) -> Option<Vec<String>> {
     let node = unwrap_expr(node);
     let f = node.child_by_field_name("function").filter(|_| node.kind() == "call_expression")?;
-    if !matches!(text(f, src), "z.enum" | "zod.enum") {
+    let name: String = text(f, src).split_whitespace().collect();
+    if !matches!(name.as_str(), "z.enum" | "zod.enum") {
         return None;
     }
     let array = unwrap_expr(node.child_by_field_name("arguments")?.named_child(0)?);
@@ -245,6 +246,175 @@ fn type_of_constant(value: &str) -> Option<String> {
         rest.strip_suffix('>')?.strip_prefix("typeof")?
     };
     (!inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then(|| inner.to_string())
+}
+
+/// The TypeScript namespaces around `node`, outermost first, as a name prefix:
+/// `Pty.` for code inside `namespace Pty { ... }`. Names declared in different
+/// namespaces are different machines even when they read the same.
+pub(crate) fn namespace_prefix(node: Node, src: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if matches!(n.kind(), "internal_module" | "module")
+            && let Some(name) = n.child_by_field_name("name")
+        {
+            parts.push(text(name, src).to_string());
+        }
+        cur = n.parent();
+    }
+    parts.reverse();
+    parts.into_iter().map(|p| p + ".").collect()
+}
+
+/// The schema under Zod modifiers that keep its shape: `.meta()`, `.describe()`,
+/// `.strict()`, `.optional()` and the like.
+fn zod_core<'t>(mut node: Node<'t>, src: &str) -> Node<'t> {
+    loop {
+        node = unwrap_expr(node);
+        let Some(f) = node.child_by_field_name("function").filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression") else {
+            return node;
+        };
+        let method = f.child_by_field_name("property").map(|p| text(p, src)).unwrap_or("");
+        if !matches!(
+            method,
+            "meta"
+                | "describe"
+                | "strict"
+                | "passthrough"
+                | "strip"
+                | "openapi"
+                | "brand"
+                | "readonly"
+                | "optional"
+                | "nullable"
+                | "nullish"
+                | "default"
+                | "catch"
+        ) {
+            return node;
+        }
+        let Some(inner) = f.child_by_field_name("object") else { return node };
+        node = inner;
+    }
+}
+
+/// The function a Zod schema is built with (`z.object`) and its arguments.
+fn zod_call<'t, 's>(node: Node<'t>, src: &'s str) -> Option<(&'s str, Vec<Node<'t>>)> {
+    let node = zod_core(node, src);
+    // `z.object(...)`, also written across lines (`z\n  .object(...)`).
+    let f = node.child_by_field_name("function").filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression")?;
+    f.child_by_field_name("object").filter(|o| matches!(text(*o, src), "z" | "zod"))?;
+    let name = text(f.child_by_field_name("property")?, src);
+    let args = named_children(node.child_by_field_name("arguments")?);
+    Some((name, args))
+}
+
+/// Fields of a Zod object schema that hold a closed set: `{ status: z.enum([...]) }`
+/// gives the values, `{ status: StatusSchema }` names a domain. For a union of
+/// objects (`z.union`, `z.discriminatedUnion`), the fields every member gives
+/// a literal (`type: z.literal("idle")`), with all their values.
+enum ZodField<'t> {
+    Values(Vec<String>, Node<'t>),
+    Named(String, Node<'t>),
+}
+
+fn zod_fields<'t>(schema: Node<'t>, src: &str) -> Vec<(String, ZodField<'t>)> {
+    let Some((kind, args)) = zod_call(schema, src) else { return Vec::new() };
+    let pairs = |obj: Node<'t>| -> Vec<(String, Node<'t>, Node<'t>)> {
+        named_children(unwrap_expr(obj))
+            .into_iter()
+            .filter(|p| p.kind() == "pair")
+            .filter_map(|p| Some((property_name(p.child_by_field_name("key")?, src), zod_core(p.child_by_field_name("value")?, src), p)))
+            .collect()
+    };
+    match kind {
+        "object" => {
+            let Some(obj) = args.first().filter(|o| unwrap_expr(**o).kind() == "object") else { return Vec::new() };
+            pairs(*obj)
+                .into_iter()
+                .filter_map(|(field, value, pair)| {
+                    if let Some(values) = zod_enum_values(value, src) {
+                        Some((field, ZodField::Values(values, pair)))
+                    } else if value.kind() == "identifier" {
+                        Some((field, ZodField::Named(text(value, src).to_string(), pair)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+        "union" | "discriminatedUnion" => {
+            let Some(list) = args.iter().copied().map(unwrap_expr).find(|a| a.kind() == "array") else { return Vec::new() };
+            let members = named_children(list);
+            let mut per_field: BTreeMap<String, (Vec<String>, usize, Node<'t>)> = BTreeMap::new();
+            for m in &members {
+                let Some(("object", margs)) = zod_call(*m, src) else { return Vec::new() };
+                let Some(obj) = margs.first() else { return Vec::new() };
+                for (field, value, pair) in pairs(*obj) {
+                    let Some(("literal", lit)) = zod_call(value, src) else { continue };
+                    let Some(v) = lit.first().and_then(|l| string_value(*l, src)) else { continue };
+                    let e = per_field.entry(field).or_insert((Vec::new(), 0, pair));
+                    if !e.0.contains(&v) {
+                        e.0.push(v);
+                    }
+                    e.1 += 1;
+                }
+            }
+            per_field
+                .into_iter()
+                .filter(|(_, (values, count, _))| *count == members.len() && values.len() >= 2)
+                .map(|(f, (values, _, pair))| (f, ZodField::Values(values, pair)))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `const [status, setStatus] = useState<T>(init)` in a component or hook.
+pub(crate) struct UseState<'t> {
+    pub declarator: Node<'t>,
+    /// The function that owns the state (the component or hook).
+    pub owner: String,
+    pub owner_node: Node<'t>,
+    pub value: String,
+    pub setter: String,
+    pub ty: Option<Node<'t>>,
+    pub init: Option<Node<'t>>,
+}
+
+/// A React state binding, when `node` is one. The state variable is the holder:
+/// its owner is the enclosing named function, its field the variable's name.
+pub(crate) fn use_state<'t>(node: Node<'t>, src: &str) -> Option<UseState<'t>> {
+    if node.kind() != "variable_declarator" {
+        return None;
+    }
+    let pattern = node.child_by_field_name("name").filter(|p| p.kind() == "array_pattern")?;
+    let names = named_children(pattern);
+    let [value, setter] = names[..] else { return None };
+    if value.kind() != "identifier" || setter.kind() != "identifier" {
+        return None;
+    }
+    let call = unwrap_expr(node.child_by_field_name("value")?);
+    let f = call.child_by_field_name("function").filter(|_| call.kind() == "call_expression")?;
+    if !matches!(text(f, src), "useState" | "React.useState") {
+        return None;
+    }
+    let ty = call.child_by_field_name("type_arguments").and_then(|t| t.named_child(0));
+    let init = call.child_by_field_name("arguments").and_then(|a| a.named_child(0));
+    let mut cur = node.parent();
+    let (owner, owner_node) = loop {
+        let n = cur?;
+        if crate::syntax::is_function(n) {
+            let name = n
+                .child_by_field_name("name")
+                .or_else(|| n.parent().filter(|p| p.kind() == "variable_declarator").and_then(|p| p.child_by_field_name("name")));
+            if let Some(name) = name {
+                break (text(name, src).to_string(), n);
+            }
+        }
+        cur = n.parent();
+    };
+    Some(UseState { declarator: node, owner, owner_node, value: text(value, src).into(), setter: text(setter, src).into(), ty, init })
 }
 
 /// Members of a TS `enum`, as (member name, state value). A string initializer
@@ -308,7 +478,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                     domains.push(new_domain(&name, Realm::Convex, values, loc(file, node)));
                 } else if let Some(values) = zod_enum_values(value, src) {
                     named.insert(name.clone(), domains.len());
-                    domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
+                    domains.push(new_domain(&format!("{}{name}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node)));
                 } else if let Some(values) = const_string_array(value, src) {
                     arrays.insert(name, values);
                 }
@@ -318,7 +488,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let name = text(name, src).to_string();
                 if let Some(values) = ts_union_values(value, src) {
                     named.insert(name.clone(), domains.len());
-                    domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
+                    domains.push(new_domain(&format!("{}{name}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node)));
                 } else if let Some(target) = type_of_constant(text(value, src)) {
                     aliases.push((name, target, loc(file, node)));
                 }
@@ -333,7 +503,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                     }
                 }
                 named.insert(name.clone(), domains.len());
-                domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
+                domains.push(new_domain(&format!("{}{name}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node)));
             }
             _ => {}
         });
@@ -353,6 +523,42 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
     for file in files {
         let src = file.text.as_str();
         walk(file.tree_root(), &mut |node| match node.kind() {
+            "variable_declarator" => {
+                // `const Info = z.object({ status: z.enum([...]) })`: Info.status.
+                if let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value"))
+                    && name.kind() == "identifier"
+                {
+                    let owner = text(name, src).to_string();
+                    let prefix = namespace_prefix(node, src);
+                    for (field, f) in zod_fields(value, src) {
+                        match f {
+                            ZodField::Values(values, pair) => {
+                                let mut d = new_domain(&format!("{prefix}{owner}.{field}"), Realm::Typescript, values, loc(file, pair));
+                                d.holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair) });
+                                domains.push(d);
+                            }
+                            ZodField::Named(schema, pair) => {
+                                if let Some(&idx) = named.get(&schema) {
+                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair) });
+                                }
+                            }
+                        }
+                    }
+                }
+                // `useState<Status>(...)` or `useState<"a" | "b">(...)`.
+                let Some(state) = use_state(node, src) else { return };
+                let Some(ty) = state.ty else { return };
+                let holder = Holder { owner: state.owner.clone(), field: state.value.clone(), location: loc(file, node) };
+                if ty.kind() == "type_identifier"
+                    && let Some(&idx) = named.get(text(ty, src))
+                {
+                    domains[idx].holders.push(holder);
+                } else if let Some(values) = ts_union_values(ty, src) {
+                    let mut d = new_domain(&format!("{}.{}", state.owner, state.value), Realm::Typescript, values, loc(file, node));
+                    d.holders.push(holder);
+                    domains.push(d);
+                }
+            }
             "pair" => {
                 let Some(table) = enclosing_table(node, src) else { return };
                 let (Some(key), Some(value)) = (node.child_by_field_name("key"), node.child_by_field_name("value")) else { return };
@@ -383,7 +589,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let (Some(alias), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else { return };
                 let alias = text(alias, src).to_string();
                 for (field, values, prop) in discriminated_fields(value, src) {
-                    let mut d = new_domain(&format!("{alias}.{field}"), Realm::Typescript, values, loc(file, node));
+                    let mut d = new_domain(&format!("{}{alias}.{field}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node));
                     d.holders.push(Holder { owner: alias.clone(), field, location: loc(file, prop) });
                     domains.push(d);
                 }
@@ -400,7 +606,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 if let Some(idx) = inner.filter(|t| t.kind() == "type_identifier").and_then(|t| named.get(text(t, src)).copied()) {
                     domains[idx].holders.push(holder);
                 } else if let Some(values) = ts_union_values(ty, src) {
-                    let mut d = new_domain(&format!("{owner}.{field}"), Realm::Typescript, values, loc(file, node));
+                    let mut d = new_domain(&format!("{}{owner}.{field}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node));
                     d.holders.push(holder);
                     domains.push(d);
                 }

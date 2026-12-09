@@ -433,10 +433,13 @@ fn context_for<'a>(write_node: Node, file_idx: usize, facts: &'a Facts) -> Optio
     if write_node.kind() != "pair" {
         return None;
     }
-    // The object, or the same object wrapped in parentheses or `as`.
+    // The object, or the same object wrapped in parentheses, `as`, or as a branch
+    // of a ternary (`data: on ? { status: "a" } : { status: "b" }`).
     // An object inside an array or another object is a different value, not the document.
     let mut cur = write_node.parent();
-    while let Some(n) = cur.filter(|n| matches!(n.kind(), "object" | "parenthesized_expression" | "as_expression" | "satisfies_expression")) {
+    while let Some(n) =
+        cur.filter(|n| matches!(n.kind(), "object" | "parenthesized_expression" | "as_expression" | "satisfies_expression" | "ternary_expression"))
+    {
         if let Some(ctx) = facts.write_context(file_idx, (n.start_byte(), n.end_byte())) {
             return Some(ctx);
         }
@@ -446,6 +449,58 @@ fn context_for<'a>(write_node: Node, file_idx: usize, facts: &'a Facts) -> Optio
         cur = n.parent();
     }
     None
+}
+
+/// The states a recognizer's filter allows for `field`: the `where` pair next to
+/// the written document, holding `field: v`, `{ equals: v }`, `{ in: [...] }`,
+/// `{ not: v }` or `{ notIn: [...] }`. Returns the filter pair and the states.
+fn filter_states<'t>(write: Node<'t>, ctx: &WriteContext, field: &str, domain: &[String], src: &str) -> Option<(Node<'t>, BTreeSet<String>)> {
+    let key = ctx.filter.as_deref()?;
+    // Up from the written pair to the pair that holds the document, then its object.
+    let mut cur = write.parent()?;
+    while cur.kind() != "pair" {
+        cur = cur.parent()?;
+    }
+    let args = cur.parent().filter(|o| o.kind() == "object")?;
+    let filter = named_children(args)
+        .into_iter()
+        .find(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == key))?;
+    let object = unwrap_expr(filter.child_by_field_name("value")?);
+    if object.kind() != "object" {
+        return None;
+    }
+    let pair = named_children(object)
+        .into_iter()
+        .find(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == field))?;
+    let all: BTreeSet<String> = domain.iter().cloned().collect();
+    let list = |n: Node| -> Option<BTreeSet<String>> {
+        let n = unwrap_expr(n);
+        if n.kind() != "array" {
+            return None;
+        }
+        named_children(n).into_iter().map(|v| state_value(v, src)).collect()
+    };
+    let value = unwrap_expr(pair.child_by_field_name("value")?);
+    let set = if let Some(v) = state_value(value, src) {
+        BTreeSet::from([v])
+    } else if value.kind() == "object" {
+        let mut set = all.clone();
+        for op in named_children(value).into_iter().filter(|p| p.kind() == "pair") {
+            let (Some(k), Some(v)) = (op.child_by_field_name("key"), op.child_by_field_name("value")) else { return None };
+            let narrowed = match property_name(k, src).as_str() {
+                "equals" => BTreeSet::from([state_value(v, src)?]),
+                "in" => list(v)?,
+                "not" => all.iter().filter(|x| Some(x.as_str()) != state_value(v, src).as_deref()).cloned().collect(),
+                "notIn" => &all - &list(v)?,
+                _ => return None,
+            };
+            set = &set & &narrowed;
+        }
+        set
+    } else {
+        return None;
+    };
+    (set.is_subset(&all) && set.len() < all.len()).then_some((pair, set))
 }
 
 /// Classify a write: by the recognizer context when there is one, else by syntax.
@@ -493,6 +548,9 @@ struct RawWrite<'t> {
     /// Conditions of the ternary branches this value sits in, when they test the
     /// state itself (`status: s === "paid" ? "refunded" : "cancelled"`).
     branch: Vec<(Node<'t>, bool)>,
+    /// For a React state variable: the component that owns it. The write then
+    /// belongs to that one holder, and its kind is known.
+    holder: Option<(String, WriteKind)>,
 }
 
 /// True when `cond` reads `<x>.<field>`.
@@ -690,8 +748,36 @@ fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
         let mut parts = Vec::new();
         split_branches(value, &field, src, Vec::new(), &mut parts);
         for (value, branch) in parts {
-            out.push(RawWrite { node, field: field.clone(), value, branch });
+            out.push(RawWrite { node, field: field.clone(), value, branch, holder: None });
         }
+    });
+    // React state variables: the initial value, then each call of the setter
+    // inside the owning component (`setStatus("error")`, `setStatus(() => "idle")`).
+    walk(file.tree_root(), &mut |node| {
+        let Some(state) = crate::domains::use_state(node, src) else { return };
+        let mut push = |node: Node<'t>, value: Node<'t>, kind: WriteKind| {
+            let mut parts = Vec::new();
+            split_branches(value, &state.value, src, Vec::new(), &mut parts);
+            for (value, branch) in parts {
+                out.push(RawWrite { node, field: state.value.clone(), value, branch, holder: Some((state.owner.clone(), kind)) });
+            }
+        };
+        if let Some(init) = state.init {
+            push(state.declarator, init, WriteKind::Create);
+        }
+        walk(state.owner_node, &mut |call| {
+            if call.kind() != "call_expression" || call.child_by_field_name("function").map(|f| text(f, src)) != Some(state.setter.as_str()) {
+                return;
+            }
+            let Some(arg) = call.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else { return };
+            // An updater returns the new value: use its expression body.
+            let arg = unwrap_expr(arg);
+            let value =
+                if arg.kind() == "arrow_function" { arg.child_by_field_name("body").filter(|b| b.kind() != "statement_block") } else { Some(arg) };
+            if let Some(value) = value {
+                push(call, value, WriteKind::Update);
+            }
+        });
     });
     out
 }
@@ -830,6 +916,12 @@ pub(crate) fn collect_writes(
                 if d.explicit || !d.holders.iter().any(|h| h.field == raw.field) {
                     continue;
                 }
+                // A state variable's writes belong only to its own holder.
+                if let Some((owner, _)) = &raw.holder
+                    && !d.holders.iter().any(|h| &h.owner == owner && h.field == raw.field)
+                {
+                    continue;
+                }
                 // Database writes belong to database domains, not to look-alike TS types.
                 if database && !d.realm.is_database() {
                     continue;
@@ -858,6 +950,8 @@ pub(crate) fn collect_writes(
                         }
                         vec!["*".into()]
                     }
+                    // A state variable's type fixes its values even when the expression is dynamic.
+                    None if raw.holder.is_some() => vec!["*".into()],
                     None => continue,
                 };
                 if d.realm.is_database() && !database && raw.node.kind() == "pair" {
@@ -878,13 +972,35 @@ pub(crate) fn collect_writes(
                 field: &raw.field,
                 imports: &imports,
                 typed: &|h| types.matches(file, raw.node, h, files),
-                declared: declared_types(raw.node, src),
+                declared: match &raw.holder {
+                    Some((owner, _)) => Some(BTreeSet::from([owner.clone()])),
+                    None => declared_types(raw.node, src),
+                },
             };
             let (chosen, basis) = narrow(domains, candidates.iter().map(|(di, _)| *di).collect(), &evidence);
             candidates.retain(|(di, _)| chosen.contains(di));
+            // A literal in an object (`{ status: "running" }`) matched only because no
+            // other machine has that field and value: keep it only when this file can
+            // see the machine (declares it, imports its type, or sits beside it).
+            // Unrelated objects in other parts of the code share field names freely.
+            if matches!(basis, Basis::Only) && raw.node.kind() == "pair" && raw.holder.is_none() && ctx.is_none() {
+                candidates.retain(|(di, _)| {
+                    let d = &domains[*di];
+                    d.realm.is_database()
+                        || imports.contains(&d.name)
+                        || d.location.file == file.rel
+                        || folder(&d.location.file) == folder(&file.rel)
+                        || d.holders
+                            .iter()
+                            .any(|h| imports.contains(&h.owner) || h.location.file == file.rel || folder(&h.location.file) == folder(&file.rel))
+                });
+            }
             for (di, to) in candidates {
                 let owners: Vec<String> = domains[di].holders.iter().map(|h| h.owner.clone()).collect();
-                let kind = write_kind(raw.node, ctx, src, &owners);
+                let kind = match &raw.holder {
+                    Some((_, kind)) => *kind,
+                    None => write_kind(raw.node, ctx, src, &owners),
+                };
                 attributed.push(Attributed { raw: ri, domain: di, to, kind, basis: basis.clone(), node: raw.node });
             }
         }
@@ -937,6 +1053,19 @@ pub(crate) fn collect_writes(
                 if c.dynamic_eq == Some(false) {
                     excludes_self_loop = true;
                 }
+            }
+            // `update({ where: { status: "ACTIVE" }, data: { status: "RETIRED" } })`:
+            // only records in the filtered states change.
+            if !initial
+                && let Some(ctx) = context_for(raw.node, file_idx, facts)
+                && let Some((filter, set)) = filter_states(raw.node, ctx, &raw.field, &d.values, src)
+            {
+                guards.push(Guard { caller: None, text: one_line(text(filter, src), 90), about_state: true, location: loc(file, filter) });
+                last_state_guard = last_state_guard.max(filter.start_byte());
+                allowed = Some(match allowed {
+                    Some(prev) => &prev & &set,
+                    None => set,
+                });
             }
             let mut from_source = if initial {
                 FromSource::None

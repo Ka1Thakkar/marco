@@ -121,6 +121,17 @@ commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).
 | trigger | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
 | opencode | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
 
+All six repositories after general detection (TS enums, `as const`, Zod objects and unions, Prisma schemas and Client writes, Prisma `where` filters as prior states, React state variables, seed files excluded, namespace-qualified names, value-only matches limited to code that can see the machine):
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| leaflogue | 100.00% / 100.00% | 100.00% / 66.67% | 66.67% / 50.00% | 54.55% / 48.00% |
+| libredex | 100.00% / 100.00% | 100.00% / 71.43% | 72.73% / 61.54% | 71.43% / 52.63% |
+| actual | 100.00% / 100.00% | 100.00% / 100.00% | 85.71% / 75.00% | 33.33% / 75.00% |
+| medusa | 100.00% / 100.00% | 100.00% / 50.00% | 100.00% / 60.00% | 100.00% / 60.00% |
+| trigger | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 90.00% |
+| opencode | 100.00% / 100.00% | 100.00% / 100.00% | 66.67% / 80.00% | 66.67% / 85.71% |
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08
@@ -249,13 +260,12 @@ expectations fixed unless source review establishes a correction.
 
 ### Reproduce the checkouts and runs
 
-The original clean copies live under the scratchpad path below. Leaflogue and
-Libredex were not modified. Any empty destination can be used instead. Clone
+Set `base` to any empty folder (it defaults to `~/marco-evalrepos` below). Clone
 without a worktree first, fetch the full commit, and detach at that commit; this
 avoids depending on the default branch or on mutable tag names.
 
 ```sh
-base=/private/tmp/claude-502/-Users-kavan-thakkar-Development-personal-marco/68f1152d-fd82-4e15-9d55-4c1b33c9af21/scratchpad/evalrepos
+base="${MARCO_EVAL_REPOS:-$HOME/marco-evalrepos}"
 mkdir -p "$base"
 
 clone_pinned() {

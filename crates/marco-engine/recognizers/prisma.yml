@@ -35,7 +35,7 @@ rules:
       MODEL: { regex: '^[a-z][A-Za-z0-9_]*$' }
       METHOD: { regex: '^(update|updateMany|updateManyAndReturn|upsert)$' }
     emit:
-      write: { kind: update, document: DOC, table: MODEL, store: database }
+      write: { kind: update, document: DOC, table: MODEL, store: database, filter: where }
 examples:
   - code: |
       await prisma.document.create({ data: { title, status: DocumentStatus.DRAFT } });

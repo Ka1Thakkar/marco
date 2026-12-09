@@ -99,6 +99,8 @@ pub(crate) fn is_excluded(rel: &str) -> bool {
         || lower.contains(".min.")
         || lower.contains(".stories.")
         || lower.contains("mock")
+        // Seed scripts fill a database for development; they are not the app.
+        || lower.split('/').any(|part| part.starts_with("seed") || part.contains("seeder"))
         || [
             "node_modules/",
             "_generated/",
@@ -110,6 +112,7 @@ pub(crate) fn is_excluded(rel: &str) -> bool {
             "tests/",
             "__tests__/",
             "e2e/",
+            "integration-tests/",
             ".next/",
             "mocks/",
             "__mocks__/",
