@@ -9,14 +9,14 @@ use crate::domains::{convex_union_values, enclosing_table};
 use crate::model::{Domain, Guard, Realm, Transition};
 use crate::recognize::{Facts, Store, WriteContext};
 use crate::source::SourceFile;
-use crate::syntax::{children, is_function, loc, named_children, one_line, property_name, string_value, text, unwrap_expr, walk};
+use crate::syntax::{children, is_function, loc, named_children, one_line, property_name, state_value, string_value, text, unwrap_expr, walk};
 
 /// The set of literal values an expression can evaluate to, or None if dynamic.
 pub(crate) fn eval_values(node: Node, file: &SourceFile, depth: usize) -> Option<BTreeSet<String>> {
     let src = file.text.as_str();
     let node = unwrap_expr(node);
     match node.kind() {
-        "string" => Some(BTreeSet::from([string_value(node, src)?])),
+        "string" | "member_expression" => Some(BTreeSet::from([state_value(node, src)?])),
         "ternary_expression" => {
             let mut a = eval_values(node.child_by_field_name("consequence")?, file, depth)?;
             a.extend(eval_values(node.child_by_field_name("alternative")?, file, depth)?);
@@ -196,7 +196,7 @@ pub(crate) fn constraint_from(cond: Node, field: &str, positive: bool, domain: &
                     } else {
                         return Constraint::default();
                     };
-                    match string_value(unwrap_expr(other), src) {
+                    match state_value(other, src) {
                         Some(v) if all.contains(&v) => {
                             let allowed = if eq { BTreeSet::from([v]) } else { all.iter().filter(|x| **x != v).cloned().collect() };
                             Constraint { allowed: Some(allowed), dynamic_eq: None }

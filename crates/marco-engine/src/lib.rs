@@ -62,6 +62,7 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
 fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Graph> {
     let recognizers = recognize::builtin_for(&ws.npm_dependencies, ws.has_package_json)?;
     let facts = recognize::run(&recognizers, &ws.files);
+    let _enums = syntax::EnumScope::new(domains::enums(&ws.files));
     let mut domains = domains::discover_domains(&ws.files);
     let calls = callers::CallIndex::new(&ws.files);
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);

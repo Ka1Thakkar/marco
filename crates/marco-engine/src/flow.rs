@@ -16,7 +16,7 @@ use crate::callers::CallIndex;
 use crate::model::Domain;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
-use crate::syntax::{is_function, loc, named_children, string_value, text, unwrap_expr, walk};
+use crate::syntax::{is_function, loc, named_children, state_value, text, unwrap_expr, walk};
 use crate::types::TypeIndex;
 use crate::writes::{Basis, Evidence, imported_names, narrow, trigger_name};
 
@@ -64,11 +64,10 @@ fn tests_in<'t>(file: &'t SourceFile) -> Vec<Test<'t>> {
                 return;
             }
             let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
-            let pair = match (field_of(l, src), field_of(r, src)) {
-                (Some(f), _) => string_value(unwrap_expr(r), src).map(|v| (f, v)),
-                (_, Some(f)) => string_value(unwrap_expr(l), src).map(|v| (f, v)),
-                _ => None,
-            };
+            // `x.status === "paid"`, `Status.Paid === x.status`: either side can be the field.
+            let pair = field_of(l, src)
+                .and_then(|f| state_value(r, src).map(|v| (f, v)))
+                .or_else(|| field_of(r, src).and_then(|f| state_value(l, src).map(|v| (f, v))));
             if let Some(((property, field), value)) = pair {
                 out.push(Test { at: n, property, field, values: BTreeSet::from([value]) });
             }
@@ -78,7 +77,7 @@ fn tests_in<'t>(file: &'t SourceFile) -> Vec<Test<'t>> {
             let mut values = BTreeSet::new();
             if let Some(body) = n.child_by_field_name("body") {
                 for case in named_children(body).into_iter().filter(|c| c.kind() == "switch_case") {
-                    if let Some(v) = case.child_by_field_name("value").and_then(|v| string_value(unwrap_expr(v), src)) {
+                    if let Some(v) = case.child_by_field_name("value").and_then(|v| state_value(v, src)) {
                         values.insert(v);
                     }
                 }
@@ -97,7 +96,7 @@ fn tests_in<'t>(file: &'t SourceFile) -> Vec<Test<'t>> {
             let Some(arg) = n.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else { return };
             let Some((property, field)) = field_of(arg, src) else { return };
             let items = named_children(array);
-            let values: BTreeSet<String> = items.iter().filter_map(|i| string_value(*i, src)).collect();
+            let values: BTreeSet<String> = items.iter().filter_map(|i| state_value(*i, src)).collect();
             if !values.is_empty() && values.len() == items.len() {
                 out.push(Test { at: n, property, field, values });
             }

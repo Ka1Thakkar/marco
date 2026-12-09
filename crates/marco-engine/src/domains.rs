@@ -1,6 +1,6 @@
 //! Finding closed value sets (state domains) and the fields that hold them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marco_graph::Location;
 use tree_sitter::Node;
@@ -183,8 +183,18 @@ pub(crate) fn enclosing_table(node: Node, src: &str) -> Option<String> {
     None
 }
 
-/// Name of the interface or type alias that declares a property signature.
+/// Name of the interface, type alias or class that declares a property.
 pub(crate) fn enclosing_type_name(node: Node, src: &str) -> String {
+    // A class field belongs to its class; only fields declared on the class body count.
+    if node.kind() == "public_field_definition" {
+        return node
+            .parent()
+            .filter(|b| b.kind() == "class_body")
+            .and_then(|b| b.parent())
+            .and_then(|c| c.child_by_field_name("name"))
+            .map(|n| text(n, src).to_string())
+            .unwrap_or_else(|| "(anonymous class)".into());
+    }
     let mut cur = node.parent();
     while let Some(n) = cur {
         if matches!(n.kind(), "interface_declaration" | "type_alias_declaration")
@@ -197,31 +207,146 @@ pub(crate) fn enclosing_type_name(node: Node, src: &str) -> String {
     "(anonymous type)".into()
 }
 
+/// Values of `z.enum(["a", "b"])`.
+fn zod_enum_values(node: Node, src: &str) -> Option<Vec<String>> {
+    let node = unwrap_expr(node);
+    let f = node.child_by_field_name("function").filter(|_| node.kind() == "call_expression")?;
+    if !matches!(text(f, src), "z.enum" | "zod.enum") {
+        return None;
+    }
+    let array = unwrap_expr(node.child_by_field_name("arguments")?.named_child(0)?);
+    string_array(array, src)
+}
+
+/// Values of `["a", "b"] as const`.
+fn const_string_array(node: Node, src: &str) -> Option<Vec<String>> {
+    if node.kind() != "as_expression" || !text(node, src).trim_end().ends_with("as const") {
+        return None;
+    }
+    string_array(node.named_child(0)?, src)
+}
+
+fn string_array(node: Node, src: &str) -> Option<Vec<String>> {
+    if node.kind() != "array" {
+        return None;
+    }
+    let values: Vec<String> = named_children(node).into_iter().map(|n| string_value(n, src)).collect::<Option<_>>()?;
+    (values.len() >= 2).then_some(values)
+}
+
+/// The constant a type alias names through `typeof`: `(typeof X)[number]`,
+/// `typeof X[number]`, or a Zod `z.infer<typeof X>` (also `z.input`, `z.output`).
+fn type_of_constant(value: &str) -> Option<String> {
+    let v: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = if let Some(rest) = v.strip_suffix("[number]") {
+        rest.trim_start_matches('(').trim_end_matches(')').strip_prefix("typeof")?
+    } else {
+        let rest = ["z.infer<", "z.input<", "z.output<"].iter().find_map(|p| v.strip_prefix(p))?;
+        rest.strip_suffix('>')?.strip_prefix("typeof")?
+    };
+    (!inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then(|| inner.to_string())
+}
+
+/// Members of a TS `enum`, as (member name, state value). A string initializer
+/// is the value; otherwise the member name is (numeric enums read as names).
+fn enum_members(node: Node, src: &str) -> Option<Vec<(String, String)>> {
+    let body = node.child_by_field_name("body")?;
+    let mut out = Vec::new();
+    for m in named_children(body) {
+        match m.kind() {
+            "property_identifier" => out.push((text(m, src).to_string(), text(m, src).to_string())),
+            "enum_assignment" => {
+                let name = property_name(m.child_by_field_name("name")?, src);
+                let value = m.child_by_field_name("value").and_then(|v| string_value(unwrap_expr(v), src)).unwrap_or_else(|| name.clone());
+                out.push((name, value));
+            }
+            _ => {}
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+/// Every TS enum in the workspace by name. Enums that share a name but not
+/// their members are left out: a member could mean either.
+pub(crate) fn enums(files: &[SourceFile]) -> HashMap<String, HashMap<String, String>> {
+    let mut out: HashMap<String, Option<HashMap<String, String>>> = HashMap::new();
+    for file in files {
+        walk(file.tree_root(), &mut |node| {
+            if node.kind() != "enum_declaration" {
+                return;
+            }
+            let (Some(name), Some(members)) = (node.child_by_field_name("name"), enum_members(node, &file.text)) else { return };
+            let members: HashMap<String, String> = members.into_iter().collect();
+            out.entry(text(name, &file.text).to_string())
+                .and_modify(|e| {
+                    if e.as_ref() != Some(&members) {
+                        *e = None;
+                    }
+                })
+                .or_insert(Some(members));
+        });
+    }
+    out.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
+}
+
 pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
-    // Pass 1: named domains (`const x = v.union(...)`, `type X = "a" | "b"`).
+    // Pass 1: named domains (`const x = v.union(...)`, `type X = "a" | "b"`,
+    // `enum X {...}`, `const X = z.enum([...])`), and constant string arrays
+    // (`const X = ["a", "b"] as const`) that a type can name with `typeof X[number]`.
     let mut named: BTreeMap<String, usize> = BTreeMap::new();
     let mut domains: Vec<Domain> = Vec::new();
+    let mut arrays: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut aliases: Vec<(String, String, Location)> = Vec::new();
     for file in files {
         let src = file.text.as_str();
         walk(file.tree_root(), &mut |node| match node.kind() {
             "variable_declarator" => {
                 let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else { return };
+                let name = text(name, src).to_string();
                 if let Some(values) = convex_union_values(value, src) {
-                    let name = text(name, src).to_string();
                     named.insert(name.clone(), domains.len());
                     domains.push(new_domain(&name, Realm::Convex, values, loc(file, node)));
+                } else if let Some(values) = zod_enum_values(value, src) {
+                    named.insert(name.clone(), domains.len());
+                    domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
+                } else if let Some(values) = const_string_array(value, src) {
+                    arrays.insert(name, values);
                 }
             }
             "type_alias_declaration" => {
                 let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else { return };
+                let name = text(name, src).to_string();
                 if let Some(values) = ts_union_values(value, src) {
-                    let name = text(name, src).to_string();
                     named.insert(name.clone(), domains.len());
                     domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
+                } else if let Some(target) = type_of_constant(text(value, src)) {
+                    aliases.push((name, target, loc(file, node)));
                 }
+            }
+            "enum_declaration" => {
+                let (Some(name), Some(members)) = (node.child_by_field_name("name"), enum_members(node, src)) else { return };
+                let name = text(name, src).to_string();
+                let mut values: Vec<String> = Vec::new();
+                for (_, v) in members {
+                    if !values.contains(&v) {
+                        values.push(v);
+                    }
+                }
+                named.insert(name.clone(), domains.len());
+                domains.push(new_domain(&name, Realm::Typescript, values, loc(file, node)));
             }
             _ => {}
         });
+    }
+
+    // `type Status = (typeof STATUSES)[number]` and `type Status = z.infer<typeof StatusSchema>`.
+    for (alias, target, location) in aliases {
+        if let Some(&idx) = named.get(&target) {
+            named.entry(alias).or_insert(idx);
+        } else if let Some(values) = arrays.get(&target) {
+            named.insert(alias.clone(), domains.len());
+            domains.push(new_domain(&alias, Realm::Typescript, values.clone(), location));
+        }
     }
 
     // Pass 2: holders (fields typed with a domain) and inline anonymous domains.
@@ -263,7 +388,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                     domains.push(d);
                 }
             }
-            "property_signature" => {
+            "property_signature" | "public_field_definition" => {
                 if in_discriminated_variant(node) {
                     return;
                 }

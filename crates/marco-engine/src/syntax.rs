@@ -68,3 +68,37 @@ pub(crate) fn is_function(node: Node) -> bool {
         "function_declaration" | "function_expression" | "function" | "arrow_function" | "method_definition" | "generator_function_declaration"
     )
 }
+
+std::thread_local! {
+    /// Enum members by enum name, then member name, for the analysis running on
+    /// this thread. Set by [`EnumScope`]; empty outside an analysis.
+    static ENUMS: std::cell::RefCell<std::collections::HashMap<String, std::collections::HashMap<String, String>>> = Default::default();
+}
+
+/// Makes enum members readable as state values while it lives.
+pub(crate) struct EnumScope;
+
+impl EnumScope {
+    pub(crate) fn new(enums: std::collections::HashMap<String, std::collections::HashMap<String, String>>) -> Self {
+        ENUMS.with(|e| *e.borrow_mut() = enums);
+        EnumScope
+    }
+}
+
+impl Drop for EnumScope {
+    fn drop(&mut self) {
+        ENUMS.with(|e| e.borrow_mut().clear());
+    }
+}
+
+/// A literal state value: a string literal, or an enum member (`Status.Paid`)
+/// whose enum was found in the workspace.
+pub(crate) fn state_value(node: Node, src: &str) -> Option<String> {
+    let node = unwrap_expr(node);
+    if node.kind() == "member_expression" {
+        let object = node.child_by_field_name("object").filter(|o| o.kind() == "identifier")?;
+        let member = node.child_by_field_name("property")?;
+        return ENUMS.with(|e| e.borrow().get(text(object, src)).and_then(|m| m.get(text(member, src))).cloned());
+    }
+    string_value(node, src)
+}

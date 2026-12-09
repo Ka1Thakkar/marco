@@ -716,3 +716,59 @@ fn flow_reads_and_calls_lead_to_state() {
     // The writer is the same node the transition's writes edge points from.
     assert!(g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Writes && e.from == "fn:orders.ts:ship"));
 }
+
+#[test]
+fn ts_enum_on_a_class_field_is_a_machine() {
+    let entity = r#"
+        export enum OrderStatus { Draft = "draft", Paid = "paid", Shipped = "shipped", Cancelled = "cancelled" }
+        export class Order { id: string; status: OrderStatus; }
+    "#;
+    let service = r#"
+        import { Order, OrderStatus } from "./order.entity";
+        export class OrderService {
+            create(): Order { const o = new Order(); o.status = OrderStatus.Draft; return o; }
+            pay(o: Order) {
+                if (o.status !== OrderStatus.Draft) throw new Error("not a draft");
+                o.status = OrderStatus.Paid;
+            }
+            ship(o: Order) { if (OrderStatus.Paid === o.status) { o.status = OrderStatus.Shipped; } }
+            label(o: Order) { switch (o.status) { case OrderStatus.Cancelled: return "x"; default: return "y"; } }
+        }
+    "#;
+    let g = index_sources(&[("order.entity.ts", entity), ("order.service.ts", service)], &[]).unwrap();
+    let m = machine(&g, "OrderStatus");
+    assert_eq!(values(m), vec!["draft", "paid", "shipped", "cancelled"]);
+    assert_eq!(m.holders, vec!["holder:Order.status"]);
+    let to = |v: &str| m.transitions.iter().find(|t| t.to == vec![v.to_string()]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(to("paid").from, vec!["draft"]);
+    assert_eq!(to("shipped").from, vec!["paid"]);
+    assert!(
+        g.edges
+            .iter()
+            .any(|e| e.kind == marco_graph::EdgeKind::Reads && e.from == "fn:order.service.ts:label" && e.attrs["values"] == json!(["cancelled"])),
+        "{:#?}",
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Reads).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn const_arrays_and_zod_enums_name_states() {
+    let code = r#"
+        export const JOB_STATES = ["queued", "running", "done"] as const;
+        export type JobState = (typeof JOB_STATES)[number];
+        export interface Job { state: JobState }
+        export const InvoiceStatus = z.enum(["open", "paid", "void"]);
+        export type InvoiceStatus = z.infer<typeof InvoiceStatus>;
+        export interface Invoice { status: InvoiceStatus }
+        export function run(j: Job) { if (j.state === "queued") j.state = "running"; }
+        export function pay(i: Invoice) { if (i.status !== "open") return; i.status = "paid"; }
+    "#;
+    let g = index_sources(&[("jobs.ts", code)], &[]).unwrap();
+    let job = machine(&g, "JobState");
+    assert_eq!(values(job), vec!["queued", "running", "done"]);
+    assert_eq!(updates(job)[0].from, vec!["queued"]);
+    let invoice = machine(&g, "InvoiceStatus");
+    assert_eq!(values(invoice), vec!["open", "paid", "void"]);
+    assert_eq!(invoice.holders, vec!["holder:Invoice.status"]);
+    assert_eq!(updates(invoice)[0].from, vec!["open"]);
+}
