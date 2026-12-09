@@ -1,0 +1,378 @@
+{
+  "repo": "trigger",
+  "golden_commit": "8dda1708b52e35888c244eb0cc536c9f4a374b1c",
+  "actual_commit": "8dda1708b52e35888c244eb0cc536c9f4a374b1c",
+  "tracked_dirty": false,
+  "notes": "Source: https://github.com/triggerdotdev/trigger.dev, Apache-2.0 (root LICENSE). Scope: two production lifecycle subsystems in apps/webapp/app: services/oidc/signingKeyService.server.ts; v3/webhookEndpointStatus.ts; v3/services/createBackgroundWorker.server.ts (syncDeclarativeWebhooks only); mcp/tools/webhooksEndpointWrite.server.ts. Shared enum definitions are in internal-packages/database/prisma/schema.prisma:868 and the WebhookEndpointStatus declaration. This explicitly bounded four-file review is not a claim about all machines in the large webapp. Both OidcSigningKeyStatus and WebhookEndpointStatus depend on missing Prisma enum detection, generated-client holder association and ORM write recognition. Tests, seeds, read presenters, API status mappings, SQL migrations and unchanged status fields are excluded. All production status assignments for these two entities were searched across the repository; the webhook engine itself only reads endpoint status. Paths are relative to the repository root.",
+  "machines": [
+    {
+      "name": "OidcSigningKeyStatus",
+      "found": false,
+      "notes": "schema.prisma:868-872; both external OIDC and internal-run signing purposes use this same enum. generateStagedKey creates STAGED. activateKey checks candidate.status and also constrains the update where to STAGED. #retireActiveKey constrains updateMany to ACTIVE; called by activation and disableSigning, but its write has its own named-method trigger. Key deletion/secret deletion and cache invalidation do not create additional states.",
+      "scores": {
+        "states": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 1,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "STAGED"
+          ],
+          "trigger": "generateStagedKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 174
+          }
+        },
+        {
+          "from": [
+            "STAGED"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "activateKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 224
+          }
+        },
+        {
+          "from": [
+            "ACTIVE"
+          ],
+          "to": [
+            "RETIRED"
+          ],
+          "trigger": "#retireActiveKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 301
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "STAGED"
+          ],
+          "trigger": "generateStagedKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 174
+          }
+        },
+        {
+          "from": [
+            "STAGED"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "activateKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 224
+          }
+        },
+        {
+          "from": [
+            "ACTIVE"
+          ],
+          "to": [
+            "RETIRED"
+          ],
+          "trigger": "#retireActiveKey",
+          "write": {
+            "file": "apps/webapp/app/services/oidc/signingKeyService.server.ts",
+            "line": 301
+          }
+        }
+      ],
+      "extra_triggers": []
+    },
+    {
+      "name": "WebhookEndpointStatus",
+      "found": false,
+      "notes": "Prisma enum is the complete domain, including DELETING although no production write to DELETING exists at this pin. Deployment creates ACTIVE, conditionally reactivates existing endpoints without manuallyDeactivatedAt, and makes missing declared endpoints INACTIVE. Neither deployment update filters the prior status. updateWebhookEndpointEnabled filters to ACTIVE/INACTIVE and has two distinct branch writes. MCP pause/resume update by id only; their helper refusals depend jointly on status and manuallyDeactivatedAt, so they do not establish a closed prior-state restriction across all possible stored rows. Use wildcard rather than inventing a guard. Returned summaries are excluded.",
+      "scores": {
+        "states": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 1,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 5,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 7,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1369
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1352
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1384
+          }
+        },
+        {
+          "from": [
+            "ACTIVE",
+            "INACTIVE"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "updateWebhookEndpointEnabled",
+          "write": {
+            "file": "apps/webapp/app/v3/webhookEndpointStatus.ts",
+            "line": 18
+          }
+        },
+        {
+          "from": [
+            "ACTIVE",
+            "INACTIVE"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "updateWebhookEndpointEnabled",
+          "write": {
+            "file": "apps/webapp/app/v3/webhookEndpointStatus.ts",
+            "line": 19
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "createWebhooksEndpointWriteTools > run",
+          "write": {
+            "file": "apps/webapp/app/mcp/tools/webhooksEndpointWrite.server.ts",
+            "line": 214
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "createWebhooksEndpointWriteTools > run",
+          "write": {
+            "file": "apps/webapp/app/mcp/tools/webhooksEndpointWrite.server.ts",
+            "line": 234
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1369
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1352
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "syncDeclarativeWebhooks",
+          "write": {
+            "file": "apps/webapp/app/v3/services/createBackgroundWorker.server.ts",
+            "line": 1384
+          }
+        },
+        {
+          "from": [
+            "ACTIVE",
+            "INACTIVE"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "updateWebhookEndpointEnabled",
+          "write": {
+            "file": "apps/webapp/app/v3/webhookEndpointStatus.ts",
+            "line": 18
+          }
+        },
+        {
+          "from": [
+            "ACTIVE",
+            "INACTIVE"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "updateWebhookEndpointEnabled",
+          "write": {
+            "file": "apps/webapp/app/v3/webhookEndpointStatus.ts",
+            "line": 19
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "INACTIVE"
+          ],
+          "trigger": "createWebhooksEndpointWriteTools > run",
+          "write": {
+            "file": "apps/webapp/app/mcp/tools/webhooksEndpointWrite.server.ts",
+            "line": 214
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "ACTIVE"
+          ],
+          "trigger": "createWebhooksEndpointWriteTools > run",
+          "write": {
+            "file": "apps/webapp/app/mcp/tools/webhooksEndpointWrite.server.ts",
+            "line": 234
+          }
+        }
+      ],
+      "extra_triggers": []
+    }
+  ],
+  "total": {
+    "states": {
+      "matched": 0,
+      "expected": 6,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "initial": {
+      "matched": 0,
+      "expected": 2,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "transitions": {
+      "matched": 0,
+      "expected": 8,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "triggers": {
+      "matched": 0,
+      "expected": 10,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    }
+  },
+  "passed": false
+}
