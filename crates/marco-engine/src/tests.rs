@@ -1384,3 +1384,92 @@ fn java_jpa_defaults_and_pre_persist_are_initial_states() {
     assert_eq!(initial(kind), vec!["A"], "@PrePersist creates");
     assert!(kind.transitions.iter().any(|t| t.initial && t.trigger == "onCreate"));
 }
+
+#[test]
+fn java_routes_and_topics_named_by_constants_and_split_by_service() {
+    let paths = r#"
+        package shop.api;
+        public interface Paths { String API = "/api"; String ORDERS = API + "/orders"; }
+    "#;
+    let topics = r#"
+        package shop.api;
+        public final class Topics { public static final String PAID = "orders.paid"; private Topics() {} }
+    "#;
+    let order = r#"
+        package shop.order;
+        import shop.api.Paths;
+        import static shop.api.Topics.PAID;
+        enum State { NEW, PAID }
+        class Order { State state; void pay() { state = State.PAID; } }
+        @RestController @RequestMapping(Paths.ORDERS)
+        class OrderController {
+            KafkaTemplate<String, String> kafka;
+            @GetMapping("/{id}") Order get() { return null; }
+            @PostMapping(Paths.API + "/pay") void pay() { kafka.send(PAID, "x"); }
+        }
+    "#;
+    let billing = r#"
+        package shop.billing;
+        import shop.api.Topics;
+        import shop.order.Order;
+        @RestController @RequestMapping("/api/orders")
+        class BillingController {
+            @GetMapping("/{id}") Object get() { return null; }
+            @KafkaListener(topics = Topics.PAID) void onPaid(Order order) { order.pay(); }
+        }
+    "#;
+    let g = index_sources(
+        &[
+            ("api/src/main/java/shop/api/Paths.java", paths),
+            ("api/src/main/java/shop/api/Topics.java", topics),
+            ("order-service/src/main/java/shop/order/Order.java", order),
+            ("billing-service/src/main/java/shop/billing/BillingController.java", billing),
+        ],
+        &[],
+    )
+    .unwrap();
+    let ids: Vec<&str> = g.nodes.iter().filter(|n| n.id.starts_with("endpoint:")).map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:order-service:GET /api/orders/:id"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:billing-service:GET /api/orders/:id"), "one path in two services stays two routes");
+    assert!(ids.contains(&"endpoint:http:order-service:POST /api/orders/api/pay"), "a constant joined with a literal, under the class prefix");
+    assert!(ids.contains(&"endpoint:topic:orders.paid"), "a listener topic held in a constant");
+    assert!(g.edges.iter().any(|e| e.to == "endpoint:topic:orders.paid" && e.from.ends_with("Order.java:pay")), "a statically imported topic");
+    let named = g.nodes.iter().find(|n| n.id == "endpoint:http:billing-service:GET /api/orders/:id").unwrap();
+    assert_eq!(named.name, "GET /api/orders/:id (billing-service)");
+}
+
+#[test]
+fn java_initial_states_from_liquibase_and_flyway() {
+    let entity = r#"
+        package shop;
+        enum Status { DRAFT, OPEN, CLOSED }
+        enum Stage { NEW, DONE }
+        enum Kind { A, B }
+        @Entity @Table(name = "jhi_ticket")
+        class Ticket {
+            @Enumerated(EnumType.STRING) @Column(name = "ticket_status") private Status status;
+            @Enumerated private Kind kind;
+            void close() { status = Status.CLOSED; kind = Kind.B; }
+        }
+        @Entity
+        class WorkItem { @Enumerated(EnumType.STRING) private Stage currentStage; void done() { currentStage = Stage.DONE; } }
+    "#;
+    let changelog = r#"<databaseChangeLog><changeSet id="1" author="x">
+        <createTable tableName="jhi_ticket">
+          <column name="ticket_status" type="varchar(16)" defaultValue="OPEN"/>
+          <column name="kind" type="integer" defaultValueNumeric="1"/>
+        </createTable></changeSet></databaseChangeLog>"#;
+    let flyway = "CREATE TABLE work_item (id bigint, current_stage varchar(8) NOT NULL DEFAULT 'NEW');";
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/Ticket.java", entity),
+            ("src/main/resources/config/liquibase/changelog/0001_ticket.xml", changelog),
+            ("src/main/resources/db/migration/V1__work.sql", flyway),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(initial(machine(&g, "Status")), vec!["OPEN"], "@Table and @Column names");
+    assert_eq!(initial(machine(&g, "Kind")), vec!["B"], "an ordinal default");
+    assert_eq!(initial(machine(&g, "Stage")), vec!["NEW"], "snake-case table and column");
+}

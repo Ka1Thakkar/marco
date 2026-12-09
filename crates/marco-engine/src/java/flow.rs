@@ -13,8 +13,9 @@ use marco_graph::{Confidence, Graph};
 use serde_json::json;
 use tree_sitter::Node;
 
+use super::constants::Constants;
 use super::domains::{enclosing_method, package_of, trigger_of};
-use super::{annotations, arguments, string};
+use super::{annotations, arguments};
 use crate::lang::Flow;
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
@@ -125,13 +126,20 @@ fn spring_path(prefix: &str, path: &str) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
-fn paths(args: Option<Node>, src: &str) -> Vec<String> {
+fn paths(args: Option<Node>, fi: usize, src: &str, consts: &Constants) -> Vec<String> {
     let found: Vec<Node> = arguments(args, &["value", "path"], src);
     if found.is_empty() {
         return vec![String::new()];
     }
-    // A path held in a constant is not followed: no route rather than a wrong one.
-    found.iter().filter_map(|v| string(*v, src)).collect()
+    // A path that cannot be known is left out: no route rather than a wrong one.
+    found.iter().filter_map(|v| consts.value(fi, *v)).collect()
+}
+
+/// The module a file belongs to: the folder that holds its `src/` (a Maven
+/// or Gradle module), or `None` at the repository root.
+fn service(rel: &str) -> Option<&str> {
+    let at = rel.find("/src/")?;
+    Some(rel[..at].rsplit('/').next().unwrap_or(&rel[..at]))
 }
 
 const MAPPINGS: [(&str, &str); 6] = [
@@ -150,7 +158,9 @@ fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
 
 /// Spring MVC routes: `@RequestMapping` on the class gives the prefix, a
 /// mapping annotation on a method gives the method and path.
-fn routes(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
+fn routes(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: &mut Flow) {
+    // (verb, path, location, handler, module) for every route, before the ids are named.
+    let mut found = Vec::new();
     for class in classes.iter().filter(|c| !c.interface) {
         let file = &files[class.file];
         let src = file.text.as_str();
@@ -159,7 +169,8 @@ fn routes(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
         if anns.iter().any(|(n, _)| n == "FeignClient") {
             continue; // a client of someone else's API, not a route
         }
-        let prefixes = anns.iter().find(|(n, _)| n == "RequestMapping").map(|(_, a)| paths(*a, src)).unwrap_or_else(|| vec![String::new()]);
+        let prefixes =
+            anns.iter().find(|(n, _)| n == "RequestMapping").map(|(_, a)| paths(*a, class.file, src, consts)).unwrap_or_else(|| vec![String::new()]);
         for methods in class.methods.values() {
             for &m in methods {
                 for (ann, args) in annotations(m, src) {
@@ -174,15 +185,21 @@ fn routes(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
                     let (id, name) = fn_id(file, m);
                     flow.function(&id, &name, loc(file, m));
                     for prefix in &prefixes {
-                        for path in paths(args, src) {
+                        for path in paths(args, class.file, src, consts) {
                             for verb in &verbs {
-                                flow.http_route(verb, &spring_path(prefix, &path), loc(file, m), &id, "spring");
+                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel)));
                             }
                         }
                     }
                 }
             }
         }
+    }
+    // Several services in one repository each serve their own routes.
+    let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).collect();
+    let qualify = services.len() > 1;
+    for (verb, path, at, id, service) in found {
+        flow.http_route(&verb, &path, at, &id, "spring", service.filter(|_| qualify));
     }
 }
 
@@ -209,7 +226,7 @@ const LISTENERS: [(&str, &[&str]); 5] = [
 /// (`@EventListener`, `.onEvent(X.class, this::m)`), message listeners
 /// (`@KafkaListener(topics = "t")`) and schedules (`@Scheduled`). Returns the
 /// event classes and topics that have a handler.
-fn listeners(files: &[SourceFile], classes: &[Class], flow: &mut Flow) -> (BTreeSet<String>, BTreeSet<String>) {
+fn listeners(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: &mut Flow) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut events = BTreeSet::new();
     let mut topics = BTreeSet::new();
     let mut event = |flow: &mut Flow, ty: &str, file: &SourceFile, at: Node, handler: &str| {
@@ -260,7 +277,7 @@ fn listeners(files: &[SourceFile], classes: &[Class], flow: &mut Flow) -> (BTree
                         }
                         other => {
                             let Some((_, keys)) = LISTENERS.iter().find(|(a, _)| *a == other) else { continue };
-                            for t in arguments(args, keys, src).iter().filter_map(|v| string(*v, src)) {
+                            for t in arguments(args, keys, src).iter().filter_map(|v| consts.value(class.file, *v)) {
                                 flow.function(&id, &name, loc(file, m));
                                 let attrs = BTreeMap::from([("topic".into(), json!(t)), ("framework".into(), json!(other))]);
                                 flow.endpoint("topic", &t, format!("topic {t}"), loc(file, m), attrs, &id);
@@ -306,8 +323,8 @@ fn caller(file: &SourceFile, n: Node, flow: &mut Flow) -> Option<String> {
 
 /// Code that publishes what a listener handles: `new OrderCreated(...)` for an
 /// event class, `kafkaTemplate.send("orders", ...)` for a topic.
-fn publishers(files: &[SourceFile], events: &BTreeSet<String>, topics: &BTreeSet<String>, flow: &mut Flow) {
-    for file in files {
+fn publishers(files: &[SourceFile], events: &BTreeSet<String>, topics: &BTreeSet<String>, consts: &Constants, flow: &mut Flow) {
+    for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         walk(file.tree_root(), &mut |n| match n.kind() {
             "object_creation_expression" if !events.is_empty() => {
@@ -340,7 +357,7 @@ fn publishers(files: &[SourceFile], events: &BTreeSet<String>, topics: &BTreeSet
                 if !matches!(name, "send" | "convertAndSend" | "sendDefault" | "publish") {
                     return;
                 }
-                let Some(topic) = n.child_by_field_name("arguments").and_then(|a| a.named_child(0)).and_then(|a| string(a, src)) else { return };
+                let Some(topic) = n.child_by_field_name("arguments").and_then(|a| a.named_child(0)).and_then(|a| consts.value(fi, a)) else { return };
                 if !topics.contains(&topic) {
                     return;
                 }
@@ -545,9 +562,10 @@ fn calls(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
 pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     let mut flow = Flow::default();
     let classes = classes(files);
-    routes(files, &classes, &mut flow);
-    let (events, topics) = listeners(files, &classes, &mut flow);
-    publishers(files, &events, &topics, &mut flow);
+    let consts = Constants::new(files);
+    routes(files, &classes, &consts, &mut flow);
+    let (events, topics) = listeners(files, &classes, &consts, &mut flow);
+    publishers(files, &events, &topics, &consts, &mut flow);
     calls(files, &classes, &mut flow);
     flow.prune(graph);
     flow

@@ -56,7 +56,7 @@ pub(crate) struct Workspace {
     /// Rust files that may declare Tauri commands.
     pub rust: Vec<TextFile>,
     /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
-    pub langs: Vec<Vec<SourceFile>>,
+    pub langs: Vec<crate::lang::LangFiles>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -67,7 +67,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut has_package_json = false;
     let mut schemas = Vec::new();
     let mut rust = Vec::new();
-    let mut langs: Vec<Vec<SourceFile>> = crate::lang::LANGUAGES.iter().map(|_| Vec::new()).collect();
+    let mut langs = crate::lang::files();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
         let path = entry.path();
@@ -94,13 +94,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             continue;
         }
-        if let Some((i, lang)) = crate::lang::for_path(&rel) {
-            if !is_excluded(&rel)
-                && !lang.skips(&rel)
-                && let Ok(text) = std::fs::read_to_string(path)
-            {
-                langs[i].push(SourceFile::parse(&rel, text));
-            }
+        if crate::lang::add(&mut langs, &rel, || (!is_excluded(&rel)).then(|| std::fs::read_to_string(path).ok()).flatten()) {
             continue;
         }
         if !SOURCE_EXTENSIONS.contains(&ext) || is_excluded(&rel) {
@@ -116,7 +110,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     rust.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut langs {
-        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
+        files.resources.sort_by(|a, b| a.rel.cmp(&b.rel));
     }
     Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, langs })
 }

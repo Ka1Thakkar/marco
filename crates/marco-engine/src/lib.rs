@@ -63,15 +63,16 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     let text = |(rel, text): &&(&str, &str)| source::TextFile { rel: rel.to_string(), text: text.to_string() };
     let schemas = sources.iter().filter(|(rel, _)| rel.ends_with(".prisma")).map(|s| text(&s)).collect();
     let rust = sources.iter().filter(|(rel, _)| rel.ends_with(".rs")).map(|s| text(&s)).collect();
-    let mut langs: Vec<Vec<SourceFile>> = lang::LANGUAGES.iter().map(|_| Vec::new()).collect();
+    let mut langs = lang::files();
+    let mut claimed = BTreeSet::new();
     for (rel, text) in sources {
-        if let Some((i, _)) = lang::for_path(rel).filter(|(_, l)| !l.skips(rel)) {
-            langs[i].push(SourceFile::parse(rel, text.to_string()));
+        if lang::add(&mut langs, rel, || Some(text.to_string())) {
+            claimed.insert(*rel);
         }
     }
     let files = sources
         .iter()
-        .filter(|(rel, _)| !rel.ends_with(".prisma") && !rel.ends_with(".rs") && lang::for_path(rel).is_none())
+        .filter(|(rel, _)| !rel.ends_with(".prisma") && !rel.ends_with(".rs") && !claimed.contains(rel))
         .map(|(rel, text)| SourceFile::parse(rel, text.to_string()))
         .collect();
     let ws = Workspace {
@@ -103,7 +104,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let _enums = syntax::EnumScope::new(enums);
     let mut domains = domains::discover_domains(&ws.files);
     domains.extend(prisma::domains(&ws.schemas));
-    let langs: Vec<(&dyn lang::Language, &[SourceFile])> = lang::LANGUAGES.iter().zip(&ws.langs).map(|(l, files)| (*l, files.as_slice())).collect();
+    let langs: Vec<(&dyn lang::Language, &lang::LangFiles)> = lang::LANGUAGES.iter().copied().zip(&ws.langs).collect();
     for (l, files) in &langs {
         domains.extend(l.domains(files));
     }
@@ -119,7 +120,8 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("shapes");
     domains.extend(explicit::explicit_machines(&ws.files, &facts));
     build::sort_domains(&mut domains);
-    let mut graph = build::graph(root, ws.files.len() + ws.langs.iter().map(Vec::len).sum::<usize>(), facts.recognizers_run.clone(), &domains);
+    let mut graph =
+        build::graph(root, ws.files.len() + ws.langs.iter().map(|l| l.sources.len()).sum::<usize>(), facts.recognizers_run.clone(), &domains);
     http::append(&mut graph, &ws.files, &facts);
     let flows: Vec<lang::Flow> = langs.iter().map(|(l, files)| l.flow(files, &graph)).collect();
     let routes: Vec<&lang::HttpRoute> = flows.iter().flat_map(|f| &f.routes).collect();
@@ -131,6 +133,6 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("flow");
     ui::append(&mut graph, &ws.files, &facts, &calls, &domains);
     lap("ui");
-    flow::fingerprint(&mut graph, ws.files.iter().chain(ws.langs.iter().flatten()));
+    flow::fingerprint(&mut graph, ws.files.iter().chain(ws.langs.iter().flat_map(|l| &l.sources)));
     Ok(graph)
 }

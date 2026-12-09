@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tree_sitter::Node;
 
 use crate::model::Domain;
-use crate::source::SourceFile;
+use crate::source::{SourceFile, TextFile};
 
 pub(crate) trait Language: Sync {
     /// Short id: the realm in the graph and the prefix of domain ids (`java`).
@@ -30,10 +30,14 @@ pub(crate) trait Language: Sync {
     fn skips(&self, _rel: &str) -> bool {
         false
     }
+    /// Other files the adapter reads as text: schema migrations, configuration.
+    fn resource(&self, _rel: &str) -> bool {
+        false
+    }
     /// State domains with their holders and transitions.
-    fn domains(&self, files: &[SourceFile]) -> Vec<Domain>;
+    fn domains(&self, files: &LangFiles) -> Vec<Domain>;
     /// Endpoints, events and calls. `graph` already holds the writes.
-    fn flow(&self, _files: &[SourceFile], _graph: &Graph) -> Flow {
+    fn flow(&self, _files: &LangFiles, _graph: &Graph) -> Flow {
         Flow::default()
     }
     /// Is this syntax node a function (for fingerprints)?
@@ -44,6 +48,36 @@ pub(crate) trait Language: Sync {
 
 /// Every language besides TypeScript, in the order their files are kept.
 pub(crate) const LANGUAGES: &[&dyn Language] = &[&crate::java::Java];
+
+/// One language's files: parsed sources and the resources it asked for.
+#[derive(Default)]
+pub(crate) struct LangFiles {
+    pub sources: Vec<SourceFile>,
+    pub resources: Vec<TextFile>,
+}
+
+/// Empty file lists, one per adapter.
+pub(crate) fn files() -> Vec<LangFiles> {
+    LANGUAGES.iter().map(|_| LangFiles::default()).collect()
+}
+
+/// Keep a file in the list of the adapter that reads it. `false` when no
+/// adapter wants it. Paths an adapter skips are claimed but dropped.
+pub(crate) fn add(langs: &mut [LangFiles], rel: &str, text: impl FnOnce() -> Option<String>) -> bool {
+    if let Some((i, l)) = for_path(rel) {
+        if !l.skips(rel)
+            && let Some(text) = text()
+        {
+            langs[i].sources.push(SourceFile::parse(rel, text));
+        }
+        return true;
+    }
+    let Some(i) = LANGUAGES.iter().position(|l| l.resource(rel) && !l.skips(rel)) else { return false };
+    if let Some(text) = text() {
+        langs[i].resources.push(TextFile { rel: rel.into(), text });
+    }
+    true
+}
 
 /// The adapter that reads a path, and its index in [`LANGUAGES`].
 pub(crate) fn for_path(rel: &str) -> Option<(usize, &'static dyn Language)> {
@@ -122,10 +156,19 @@ impl Flow {
         id
     }
 
-    pub fn http_route(&mut self, method: &str, path: &str, location: Location, handler: &str, framework: &str) {
-        let key = format!("{method} {path}");
-        let attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
-        let id = self.endpoint("http", &key, key.clone(), location, attrs, handler);
+    /// A route; `service` tells apart routes with one path in several
+    /// services of a repository (`order-service:GET /orders/:id`).
+    pub fn http_route(&mut self, method: &str, path: &str, location: Location, handler: &str, framework: &str, service: Option<&str>) {
+        let route = format!("{method} {path}");
+        let mut attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
+        let (key, name) = match service {
+            Some(s) => {
+                attrs.insert("service".into(), json!(s));
+                (format!("{s}:{route}"), format!("{route} ({s})"))
+            }
+            None => (route.clone(), route),
+        };
+        let id = self.endpoint("http", &key, name, location, attrs, handler);
         if !self.routes.iter().any(|r| r.endpoint == id) {
             self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id });
         }

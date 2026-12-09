@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
+use super::migrations::Defaults;
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
 use crate::source::SourceFile;
@@ -39,7 +40,7 @@ struct Field {
     domain: usize,
 }
 
-pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
+pub(crate) fn domains(files: &[SourceFile], db: &Defaults) -> Vec<Domain> {
     let files: Vec<&SourceFile> = files.iter().collect();
     let mut domains: Vec<Domain> = Vec::new();
     let mut enums: Vec<Enum> = Vec::new();
@@ -87,7 +88,8 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 let default = decl
                     .child_by_field_name("value")
                     .and_then(|v| constant(v, src, &domains[d].values))
-                    .or_else(|| column_default(n, src, &domains[d].values));
+                    .or_else(|| column_default(n, src, &domains[d].values))
+                    .or_else(|| migration_default(body, n, &name, src, db, &domains[d].values));
                 if let Some(v) = &default
                     && !domains[d].initial.contains(v)
                 {
@@ -240,6 +242,49 @@ fn column_default(field: Node, src: &str, values: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// `OrderLine` → `order_line`, as Spring Boot names tables and columns.
+fn snake(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The `name` an annotation gives (`@Table(name = "orders")`), if any.
+fn named(decl: Node, annotation: &str, src: &str) -> Option<String> {
+    super::annotations(decl, src)
+        .into_iter()
+        .find(|(a, _)| a == annotation)
+        .and_then(|(_, args)| super::arguments(args, &["name"], src).first().and_then(|v| super::string(*v, src)))
+}
+
+/// The default a schema migration gives the field's column. The table is
+/// `@Table(name)` or the entity name, the column `@Column(name)` or the field
+/// name, each also tried in snake case. An ordinal (`@Enumerated` without
+/// `EnumType.STRING`) default of `0` is the first constant.
+fn migration_default(body: Node, field: Node, name: &str, src: &str, db: &Defaults, values: &[String]) -> Option<String> {
+    if db.is_empty() {
+        return None;
+    }
+    let class = body.parent()?;
+    let entity = class.child_by_field_name("name").map(|v| text(v, src))?;
+    let mut tables: Vec<String> = named(class, "Table", src).into_iter().collect();
+    tables.extend([snake(entity), entity.to_ascii_lowercase()]);
+    let mut columns: Vec<String> = named(field, "Column", src).into_iter().collect();
+    columns.extend([snake(name), name.to_ascii_lowercase()]);
+    let v = tables.iter().flat_map(|t| columns.iter().map(move |c| (t.to_ascii_lowercase(), c.to_ascii_lowercase()))).find_map(|k| db.get(&k))?;
+    if values.contains(v) {
+        return Some(v.clone());
+    }
+    let string = super::annotations(field, src).iter().any(|(a, args)| a == "Enumerated" && args.is_some_and(|x| text(x, src).contains("STRING")));
+    let ordinal: usize = v.parse().ok()?;
+    (!string).then(|| values.get(ordinal).cloned()).flatten()
 }
 
 /// `previousState` or `this.previousState`: the field a value reads, if any.

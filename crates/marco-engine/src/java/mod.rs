@@ -1,14 +1,16 @@
 //! The Java adapter: enums as state domains (`domains.rs`), and Spring
 //! endpoints, events, schedules and resolved calls as the flow (`flow.rs`).
 
+mod constants;
 mod domains;
 mod flow;
+mod migrations;
 
 use ast_grep_language::SupportLang;
 use marco_graph::Graph;
 use tree_sitter::Node;
 
-use crate::lang::{Flow, Language};
+use crate::lang::{Flow, LangFiles, Language};
 use crate::model::Domain;
 use crate::source::SourceFile;
 use crate::syntax::{named_children, text};
@@ -36,11 +38,18 @@ impl Language for Java {
             || parts.iter().any(|p| *p == "build" || *p == "target")
             || ["Test.java", "Tests.java", "IT.java", "TestCase.java"].iter().any(|t| rel.ends_with(t))
     }
-    fn domains(&self, files: &[SourceFile]) -> Vec<Domain> {
-        domains::domains(files)
+    /// Liquibase changelogs and Flyway migrations, for column defaults.
+    fn resource(&self, rel: &str) -> bool {
+        let lower = rel.to_ascii_lowercase();
+        let ext = lower.rsplit('.').next().unwrap_or("");
+        matches!(ext, "xml" | "yaml" | "yml" | "sql")
+            && (lower.contains("changelog") || lower.contains("liquibase") || lower.contains("db/migration") || lower.contains("flyway"))
     }
-    fn flow(&self, files: &[SourceFile], graph: &Graph) -> Flow {
-        flow::flow(files, graph)
+    fn domains(&self, files: &LangFiles) -> Vec<Domain> {
+        domains::domains(&files.sources, &migrations::defaults(&files.resources))
+    }
+    fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
+        flow::flow(&files.sources, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         matches!(n.kind(), "method_declaration" | "constructor_declaration" | "compact_constructor_declaration")

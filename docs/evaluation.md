@@ -147,7 +147,7 @@ Java support (enums with two or more constants, the fields typed by them, and wr
 | ftgo (`558dfc5`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
 | customers-orders (`894f2db`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
 
-These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Linking Spring routes, listeners and schedules through resolved calls to the writes (flow only) leaves all eight scores unchanged.
+These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Linking Spring routes, listeners and schedules through resolved calls to the writes (flow only) leaves all eight scores unchanged. So do routes and topics named by constants, routes kept apart per service in multi-module repositories, and initial states from Liquibase and Flyway column defaults. On Terrakube (`25af7600`, not a golden) the changelogs add one initial state, `Step.logStatus` = `UNKNOWN`, which source review confirms: the field has no initializer and the `log_status` column defaults to `UNKNOWN`.
 
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
