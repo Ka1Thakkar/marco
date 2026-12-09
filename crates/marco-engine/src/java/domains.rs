@@ -12,13 +12,7 @@ use crate::model::{Domain, Guard, Holder, Realm, Transition};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
-/// Tests and test fixtures live under `src/test`, `src/integrationTest` and the like.
-pub(crate) fn is_test(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    parts.windows(2).any(|w| w[0] == "src" && w[1].to_ascii_lowercase().contains("test"))
-}
-
-fn is_method(n: Node) -> bool {
+pub(super) fn is_method(n: Node) -> bool {
     matches!(n.kind(), "method_declaration" | "constructor_declaration" | "lambda_expression" | "compact_constructor_declaration")
 }
 
@@ -29,44 +23,13 @@ struct Enum {
     domain: usize,
 }
 
-fn package_of(file: &SourceFile) -> String {
+pub(super) fn package_of(file: &SourceFile) -> String {
     named_children(file.tree_root())
         .into_iter()
         .find(|n| n.kind() == "package_declaration")
         .and_then(|p| named_children(p).into_iter().find(|c| matches!(c.kind(), "scoped_identifier" | "identifier")))
         .map(|p| text(p, &file.text).to_string())
         .unwrap_or_default()
-}
-
-/// Which enum a type name means in a file: one imported by name, one in the
-/// same package, one under a wildcard import, or the only one so named.
-struct Resolver<'a> {
-    enums: &'a [Enum],
-}
-
-impl Resolver<'_> {
-    fn resolve(&self, file: &SourceFile, package: &str, name: &str) -> Option<usize> {
-        let name = name.rsplit('.').next().unwrap_or(name);
-        let named: Vec<&Enum> = self.enums.iter().filter(|e| e.name == name).collect();
-        match named.as_slice() {
-            [] => return None,
-            [only] => return Some(only.domain),
-            _ => {}
-        }
-        let src = file.text.as_str();
-        for imp in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "import_declaration") {
-            let path = text(imp, src).trim_start_matches("import").trim().trim_start_matches("static").trim().trim_end_matches(';').trim();
-            for e in &named {
-                if path == format!("{}.{}", e.package, e.name)
-                    || path.starts_with(&format!("{}.{}.", e.package, e.name))
-                    || path == format!("{}.*", e.package)
-                {
-                    return Some(e.domain);
-                }
-            }
-        }
-        named.iter().find(|e| e.package == package).map(|e| e.domain)
-    }
 }
 
 /// A field of a class that holds a state: the class body it belongs to, its name and domain.
@@ -77,7 +40,7 @@ struct Field {
 }
 
 pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
-    let files: Vec<&SourceFile> = files.iter().filter(|f| !is_test(&f.rel)).collect();
+    let files: Vec<&SourceFile> = files.iter().collect();
     let mut domains: Vec<Domain> = Vec::new();
     let mut enums: Vec<Enum> = Vec::new();
     for file in &files {
@@ -98,13 +61,13 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 return;
             }
             enums.push(Enum { package: package.clone(), name: name.clone(), domain: domains.len() });
-            domains.push(new_domain(&name, Realm::Java, values, loc(file, n)));
+            domains.push(new_domain(&name, Realm::Lang("java"), values, loc(file, n)));
         });
     }
     if domains.is_empty() {
         return domains;
     }
-    let resolver = Resolver { enums: &enums };
+    let decls: Vec<(&str, &str)> = enums.iter().map(|e| (e.package.as_str(), e.name.as_str())).collect();
 
     // Holders: fields typed with a state enum.
     let mut fields: Vec<(usize, Field)> = Vec::new();
@@ -116,12 +79,15 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 return;
             }
             let Some(ty) = n.child_by_field_name("type") else { return };
-            let Some(d) = resolver.resolve(file, &package, text(ty, src)) else { return };
+            let Some(d) = super::resolve(&decls, file, &package, text(ty, src)).map(|i| enums[i].domain) else { return };
             let Some(body) = n.parent().filter(|p| matches!(p.kind(), "class_body" | "enum_body_declarations")) else { return };
             let owner = body.parent().and_then(|c| c.child_by_field_name("name")).map(|v| text(v, src).to_string()).unwrap_or_default();
             for decl in named_children(n).into_iter().filter(|c| c.kind() == "variable_declarator") {
                 let Some(name) = decl.child_by_field_name("name").map(|v| text(v, src).to_string()) else { continue };
-                let default = decl.child_by_field_name("value").and_then(|v| constant(v, src, &domains[d].values));
+                let default = decl
+                    .child_by_field_name("value")
+                    .and_then(|v| constant(v, src, &domains[d].values))
+                    .or_else(|| column_default(n, src, &domains[d].values));
                 if let Some(v) = &default
                     && !domains[d].initial.contains(v)
                 {
@@ -183,7 +149,8 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 restores = Some(field.to_string());
             }
             let Some(method) = enclosing_method(n) else { return };
-            let creates = method.kind() == "constructor_declaration";
+            // A constructor, or JPA's `@PrePersist` hook that runs before the first insert.
+            let creates = method.kind() == "constructor_declaration" || super::annotations(method, src).iter().any(|(a, _)| a == "PrePersist");
             let (from, from_source, guards) = if creates {
                 (vec![], FromSource::None, vec![])
             } else {
@@ -206,7 +173,7 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 (Some(f), _) => format!("restores `{f}`, which is only saved while the state is one of these"),
                 (None, from_source) => match from_source {
                     FromSource::Guard => format!("the write is guarded by a check of `{}`", field_names.join("`/`")),
-                    FromSource::None => "set in the constructor".to_string(),
+                    FromSource::None => "set when the record is created".to_string(),
                     _ => "no check of the state guards this write".to_string(),
                 },
             };
@@ -244,7 +211,7 @@ pub(crate) fn domains(files: &[SourceFile]) -> Vec<Domain> {
 }
 
 /// A constant of the domain: `OrderState.APPROVED` or a statically imported `APPROVED`.
-fn constant(n: Node, src: &str, values: &[String]) -> Option<String> {
+pub(super) fn constant(n: Node, src: &str, values: &[String]) -> Option<String> {
     let name = match n.kind() {
         "field_access" => n.child_by_field_name("field").map(|f| text(f, src))?,
         "identifier" => text(n, src),
@@ -252,6 +219,27 @@ fn constant(n: Node, src: &str, values: &[String]) -> Option<String> {
     };
     let upperish = name.chars().next().is_some_and(|c| c.is_ascii_uppercase());
     (values.is_empty() && upperish || values.iter().any(|v| v == name)).then(|| name.to_string())
+}
+
+/// The database default a JPA field declares: Hibernate's `@ColumnDefault("'NEW'")`
+/// or `@Column(columnDefinition = "varchar(16) default 'NEW'")`.
+fn column_default(field: Node, src: &str, values: &[String]) -> Option<String> {
+    let clean = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    for (name, args) in super::annotations(field, src) {
+        let found = match name.as_str() {
+            "ColumnDefault" => super::arguments(args, &["value"], src).first().and_then(|v| super::string(*v, src)).map(|v| clean(&v)),
+            "Column" => super::arguments(args, &["columnDefinition"], src).first().and_then(|v| super::string(*v, src)).and_then(|d| {
+                let lower = d.to_ascii_lowercase();
+                let at = lower.find("default ")? + "default ".len();
+                d[at..].split_whitespace().next().map(clean)
+            }),
+            _ => None,
+        };
+        if let Some(v) = found.filter(|v| values.contains(v)) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// `previousState` or `this.previousState`: the field a value reads, if any.
@@ -306,7 +294,7 @@ fn values_of(n: Node, src: &str, values: &[String]) -> Vec<String> {
     }
 }
 
-fn enclosing_body(n: Node) -> Option<Node> {
+pub(super) fn enclosing_body(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if p.kind() == "class_body" || p.kind() == "enum_body_declarations" {
@@ -317,7 +305,7 @@ fn enclosing_body(n: Node) -> Option<Node> {
     None
 }
 
-fn enclosing_method(n: Node) -> Option<Node> {
+pub(super) fn enclosing_method(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if is_method(p) && p.kind() != "lambda_expression" {
@@ -328,7 +316,7 @@ fn enclosing_method(n: Node) -> Option<Node> {
     None
 }
 
-fn trigger_of(method: Node, src: &str) -> String {
+pub(super) fn trigger_of(method: Node, src: &str) -> String {
     let name = method.child_by_field_name("name").map(|v| text(v, src)).unwrap_or("?");
     if method.kind() == "constructor_declaration" { format!("new {name}") } else { name.to_string() }
 }

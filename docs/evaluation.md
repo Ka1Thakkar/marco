@@ -147,7 +147,7 @@ Java support (enums with two or more constants, the fields typed by them, and wr
 | ftgo (`558dfc5`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
 | customers-orders (`894f2db`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
 
-These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Spring endpoints are not yet linked as triggers.
+These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Linking Spring routes, listeners and schedules through resolved calls to the writes (flow only) leaves all eight scores unchanged.
 
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 

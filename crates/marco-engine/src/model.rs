@@ -10,8 +10,8 @@ pub(crate) enum Realm {
     Prisma,
     /// Declared as a TypeScript type.
     Typescript,
-    /// Declared as a Java enum.
-    Java,
+    /// Declared in another language; the id names its adapter (`lang.rs`).
+    Lang(&'static str),
 }
 
 impl Realm {

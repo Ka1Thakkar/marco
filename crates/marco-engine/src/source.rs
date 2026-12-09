@@ -24,8 +24,10 @@ impl SourceFile {
         // JS and JSX use the TSX grammar: it accepts plain JavaScript and JSX.
         let lang = match ext {
             "ts" | "mts" | "cts" => SupportLang::TypeScript,
-            "java" => SupportLang::Java,
-            _ => SupportLang::Tsx,
+            _ => match crate::lang::for_path(rel) {
+                Some((_, l)) => l.grammar(),
+                None => SupportLang::Tsx,
+            },
         };
         let grep = lang.ast_grep(&text);
         SourceFile { rel: rel.to_string(), text, lang, grep }
@@ -53,8 +55,8 @@ pub(crate) struct Workspace {
     pub schemas: Vec<TextFile>,
     /// Rust files that may declare Tauri commands.
     pub rust: Vec<TextFile>,
-    /// Java sources, parsed with the Java grammar and read by `java.rs` only.
-    pub java: Vec<SourceFile>,
+    /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
+    pub langs: Vec<Vec<SourceFile>>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -65,7 +67,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut has_package_json = false;
     let mut schemas = Vec::new();
     let mut rust = Vec::new();
-    let mut java = Vec::new();
+    let mut langs: Vec<Vec<SourceFile>> = crate::lang::LANGUAGES.iter().map(|_| Vec::new()).collect();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
         let path = entry.path();
@@ -92,9 +94,12 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             continue;
         }
-        if ext == "java" && !is_excluded(&rel) && !crate::java::is_test(&rel) && !rel.contains("/build/") && !rel.contains("/target/") {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                java.push(SourceFile::parse(&rel, text));
+        if let Some((i, lang)) = crate::lang::for_path(&rel) {
+            if !is_excluded(&rel)
+                && !lang.skips(&rel)
+                && let Ok(text) = std::fs::read_to_string(path)
+            {
+                langs[i].push(SourceFile::parse(&rel, text));
             }
             continue;
         }
@@ -110,8 +115,10 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     rust.sort_by(|a, b| a.rel.cmp(&b.rel));
-    java.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, java })
+    for files in &mut langs {
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, langs })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

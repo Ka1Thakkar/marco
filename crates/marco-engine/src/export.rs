@@ -168,8 +168,8 @@ fn machine_section(out: &mut String, g: &Graph, m: &StateMachine) {
         "convex" => "Convex validator",
         "prisma" => "Prisma enum",
         "xstate" => "XState machine",
-        "java" => "Java enum",
-        _ => "TypeScript union",
+        "typescript" | "" => "TypeScript union",
+        other => crate::lang::by_id(other).map(|l| l.domain_label()).unwrap_or("TypeScript union"),
     };
     out.push_str(&format!("## {} ({kind})\n\n", m.name));
     let values: Vec<&str> = m.states.iter().map(|s| s.value.as_str()).collect();

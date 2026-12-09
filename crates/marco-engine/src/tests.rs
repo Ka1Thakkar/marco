@@ -1285,3 +1285,102 @@ fn java_enums_fields_and_guarded_writes() {
     assert!(m.transitions.iter().any(|t| t.initial && t.trigger == "new Job"));
     assert!(!m.transitions.iter().any(|t| t.write.file.contains("/src/test/")), "tests are not the app");
 }
+
+#[test]
+fn java_flow_from_spring_routes_events_and_schedules_to_writes() {
+    let order = r#"
+        package shop.domain;
+        public class Order {
+            private OrderState state;
+            public Order() { this.state = OrderState.NEW; }
+            public void pay() { if (state == OrderState.NEW) { state = OrderState.PAID; } }
+            public void ship() { state = OrderState.SHIPPED; }
+            public void expire() { state = OrderState.EXPIRED; }
+        }
+        enum OrderState { NEW, PAID, SHIPPED, EXPIRED }
+    "#;
+    let service = r#"
+        package shop.service;
+        import shop.domain.Order;
+        public interface OrderService { Order pay(long id); }
+        class DefaultOrderService implements OrderService {
+            private final OrderRepository orders;
+            private final ApplicationEventPublisher events;
+            public Order pay(long id) {
+                Order order = orders.find(id);
+                order.pay();
+                events.publishEvent(new OrderPaid(id));
+                return order;
+            }
+            public Order create() { return new Order(); }
+            @EventListener
+            public void onPaid(OrderPaid paid) { Order o = orders.find(paid.id()); o.ship(); }
+            @Scheduled(fixedRate = 60000)
+            public void sweep() { for (Order o : orders.stale()) { o.expire(); } }
+        }
+        record OrderPaid(long id) {}
+    "#;
+    let web = r#"
+        package shop.web;
+        import shop.service.OrderService;
+        @RestController
+        @RequestMapping("/api/orders")
+        class OrderController {
+            private final OrderService service;
+            @PostMapping("/{id}/pay")
+            Order pay(@PathVariable long id) { return service.pay(id); }
+            @RequestMapping(path = "/{id:\\d+}", method = RequestMethod.GET)
+            Order get(@PathVariable long id) { return null; }
+        }
+    "#;
+    let client = r#"export const pay = (id: string) => fetch(`/api/orders/${id}/pay`, { method: "POST" });"#;
+    let g = index_sources(
+        &[
+            ("core/src/main/java/shop/domain/Order.java", order),
+            ("core/src/main/java/shop/service/OrderService.java", service),
+            ("core/src/main/java/shop/web/OrderController.java", web),
+            ("web/api.ts", client),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    assert!(edge("serves", "endpoint:http:POST /api/orders/:id/pay", "OrderController.java:pay"), "route with class prefix");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:GET /api/orders/:id"), "regex path variable and method=");
+    assert!(edge("calls", "OrderController.java:pay", "OrderService.java:pay"), "through the interface to its implementation");
+    assert!(edge("calls", "OrderService.java:pay", "Order.java:pay"), "a local's declared type");
+    assert!(edge("requests", "OrderService.java:pay", "endpoint:event:OrderPaid"), "publishEvent");
+    assert!(edge("serves", "endpoint:event:OrderPaid", "OrderService.java:onPaid"), "@EventListener by parameter type");
+    assert!(edge("calls", "OrderService.java:onPaid", "Order.java:ship"));
+    assert!(edge("serves", "endpoint:schedule:DefaultOrderService.sweep", "OrderService.java:sweep"), "@Scheduled");
+    assert!(edge("calls", "OrderService.java:sweep", "Order.java:expire"), "an enhanced-for variable's type");
+    assert!(edge("calls", "OrderService.java:create", "Order.java:new Order"), "a constructor that sets the state");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("OrderService.java:find")), "calls that reach no state are dropped");
+    assert!(edge("requests", "web/api.ts:pay", "endpoint:http:POST /api/orders/:id/pay"), "a TypeScript client reaches the Spring route");
+}
+
+#[test]
+fn java_jpa_defaults_and_pre_persist_are_initial_states() {
+    let entity = r#"
+        package shop;
+        enum Status { DRAFT, OPEN, CLOSED }
+        enum Stage { NEW, DONE }
+        enum Kind { A, B }
+        @Entity
+        class Ticket {
+            @ColumnDefault("'OPEN'") @Enumerated(EnumType.STRING) private Status status;
+            @Column(columnDefinition = "varchar(8) DEFAULT 'NEW'") private Stage stage;
+            private Kind kind;
+            @PrePersist void onCreate() { if (kind == null) kind = Kind.A; }
+            void close() { status = Status.CLOSED; stage = Stage.DONE; kind = Kind.B; }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/Ticket.java", entity)], &[]).unwrap();
+    assert_eq!(initial(machine(&g, "Status")), vec!["OPEN"], "@ColumnDefault");
+    assert_eq!(initial(machine(&g, "Stage")), vec!["NEW"], "columnDefinition default");
+    let kind = machine(&g, "Kind");
+    assert_eq!(initial(kind), vec!["A"], "@PrePersist creates");
+    assert!(kind.transitions.iter().any(|t| t.initial && t.trigger == "onCreate"));
+}

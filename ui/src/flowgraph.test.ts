@@ -147,3 +147,20 @@ it("walks from where a flow starts down to the state, one sentence per step", ()
   expect(flowRoutes(f, "fn:convex/model.ts:markRead")).toHaveLength(1);
   expect(flowRoutes(f, "domain:ts:BookStatus")).toHaveLength(0);
 });
+
+it("words events and schedules as publishing and running", () => {
+  const f = {
+    nodes: [
+      { id: "fn:a", name: "pay", layer: "server" },
+      { id: "endpoint:event:OrderPaid", name: "event OrderPaid", layer: "endpoint" },
+      { id: "endpoint:schedule:S.sweep", name: "S.sweep (every 60000 ms)", layer: "endpoint" },
+      { id: "fn:b", name: "sweep", layer: "server" },
+    ],
+    edges: [
+      { key: "r", kind: "requests", from: "fn:a", to: "endpoint:event:OrderPaid", label: "publishEvent" },
+      { key: "s", kind: "serves", from: "endpoint:schedule:S.sweep", to: "fn:b", label: "" },
+    ],
+  } as unknown as Parameters<typeof stepText>[0];
+  expect(stepText(f, { type: "edge", key: "r" } as Parameters<typeof stepText>[1])).toBe("pay publishes event OrderPaid");
+  expect(stepText(f, { type: "edge", key: "s" } as Parameters<typeof stepText>[1])).toBe("S.sweep (every 60000 ms) runs sweep");
+});

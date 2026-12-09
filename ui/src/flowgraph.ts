@@ -378,8 +378,10 @@ export function stepText(flow: Flow, step: FlowStep): string {
     case "triggers":
       return `${a} runs ${b}${e.label ? ` on ${e.label}` : ""}`;
     case "requests":
+      if (/^endpoint:(event|topic):/.test(e.to)) return `${a} publishes ${b}`;
       return `${a} requests ${b}${e.label ? ` through ${e.label}` : ""}`;
     case "serves":
+      if (e.from.startsWith("endpoint:schedule:")) return `${a} runs ${b}`;
       return `${a} is handled by ${b}`;
     case "writes":
       return `${a} writes ${b}`;

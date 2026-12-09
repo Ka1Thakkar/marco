@@ -244,7 +244,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             rust: Vec::new(),
-            java: Vec::new(),
+            langs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let transitions: Vec<_> = graph.state_machines.iter().flat_map(|m| &m.transitions).collect();
@@ -275,7 +275,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             rust: Vec::new(),
-            java: Vec::new(),
+            langs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let writes: Vec<_> =

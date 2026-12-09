@@ -1034,7 +1034,11 @@ fn add_node(graph: &mut Graph, ids: &mut BTreeSet<String>, node: GraphNode) {
 
 /// Add endpoints, `requests` and `serves` edges; link the HTTP calls found by
 /// the client recognizer to the routes that serve them.
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, links: Links) {
+pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, mut links: Links, other: &[&crate::lang::HttpRoute]) {
+    // Routes other languages declare take clients too.
+    for r in other {
+        links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone() });
+    }
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut entries: HashMap<usize, BTreeMap<Range, String>> = HashMap::new();
     let mut owner_at = |file: usize, at: Range| {

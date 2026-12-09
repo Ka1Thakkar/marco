@@ -283,7 +283,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, dom
 /// collapsed first; the hash is FNV-1a, stable across runs and builds.
 pub(crate) fn fingerprint<'a>(graph: &mut Graph, files: impl Iterator<Item = &'a SourceFile>) {
     let by_rel: HashMap<&str, &SourceFile> = files.map(|f| (f.rel.as_str(), f)).collect();
-    let function = |n: Node| is_function(n) || matches!(n.kind(), "method_declaration" | "constructor_declaration");
+    let function = |n: Node| is_function(n) || crate::lang::LANGUAGES.iter().any(|l| l.is_function(n));
     for n in graph.nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Function | NodeKind::UiComponent)) {
         let Some(l) = n.locations.first() else { continue };
         let Some(file) = by_rel.get(l.file.as_str()) else { continue };
