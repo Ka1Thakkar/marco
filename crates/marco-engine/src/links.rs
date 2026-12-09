@@ -126,6 +126,7 @@ pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Fact
     convex_references(files, &nodes, &mut links);
     http_routes(files, &nodes, calls, &mut links, &mut entries);
     next_routes(files, &mut links);
+    remix(files, &nodes, &mut links, &mut entries);
     ipc(files, &nodes, calls, &mut links, &mut entries);
     tauri(files, &nodes, rust, &mut links);
     trpc(files, &nodes, calls, &mut links, &mut entries);
@@ -378,7 +379,8 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
     let mut certain = true;
     for (i, r) in route.iter().enumerate() {
         if r.starts_with(':') && r.ends_with('*') {
-            return (client.len() > i).then_some((exact, false));
+            // A catch-all fits anything, so it counts only after a literal match.
+            return (client.len() > i && exact > 0).then_some((exact, false));
         }
         let c = client.get(i)?;
         if r.starts_with(':') {
@@ -552,6 +554,207 @@ fn next_routes(files: &[SourceFile], links: &mut Links) {
                 });
                 add_route(links, "all", &path, loc(file, stmt), handler, "next");
             }
+        }
+    }
+}
+
+// Remix and React Router -----------------------------------------------------
+
+/// A Remix route file's URL path: `app/routes/api.v1.runs.$runId.ts` ->
+/// `/api/v1/runs/:runId`. Pathless layouts (`_app`) and indexes vanish, a
+/// trailing `_` only stops nesting, `$` alone is a splat and `[.]` escapes.
+/// In a folder route only `route.tsx` is the route; other files are helpers.
+fn remix_path(rest: &str) -> Option<String> {
+    let (stem, ext) = rest.rsplit_once('.')?;
+    if !matches!(ext, "ts" | "tsx" | "js" | "jsx") {
+        return None;
+    }
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    if parts.len() > 1 {
+        if parts.last() == Some(&"route") {
+            parts.pop();
+        } else if parts[..parts.len() - 1].iter().any(|p| p.contains('.') || p.starts_with('_')) {
+            return None;
+        }
+    }
+    let mut out = String::new();
+    for part in parts {
+        // Split on dots outside `[...]`.
+        let mut segs: Vec<String> = vec![String::new()];
+        let mut depth = 0;
+        for ch in part.chars() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                '.' if depth == 0 => segs.push(String::new()),
+                c => segs.last_mut().unwrap().push(c),
+            }
+        }
+        for seg in segs {
+            let seg = seg.trim_end_matches('_');
+            let seg = seg.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(seg);
+            if seg.is_empty() || seg == "index" || seg.starts_with('_') {
+                continue;
+            }
+            out.push('/');
+            match seg.strip_prefix('$') {
+                Some("") => out.push_str(":splat*"),
+                Some(name) => out.push_str(&format!(":{name}")),
+                None => out.push_str(seg),
+            }
+        }
+    }
+    Some(if out.is_empty() { "/".into() } else { out })
+}
+
+/// A JSX attribute's value: the expression inside `{...}`, or the string.
+fn jsx_value(v: Node<'_>) -> Option<Node<'_>> {
+    if v.kind() == "jsx_expression" { named_children(v).first().copied() } else { Some(v) }
+}
+
+/// Remix (and React Router framework) routes: a `loader` answers GET, an
+/// `action` every other method. Then the calls into them: `fetcher.load(url)`,
+/// `fetcher.submit(data, { action, method })`, `useSubmit()`, and `<Form>` or
+/// `<fetcher.Form>`; a submit or form without an `action` goes to its own route.
+fn remix(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+    if !nodes.iter().any(|n| n.imports.values().any(|m| m.starts_with("@remix-run/") || m.starts_with("react-router"))) {
+        return;
+    }
+    let mut own: HashMap<usize, String> = HashMap::new();
+    for (fi, file) in files.iter().enumerate() {
+        let Some((_, rest)) = file.rel.rsplit_once("app/routes/") else { continue };
+        let Some(path) = remix_path(rest) else { continue };
+        let src = file.text.as_str();
+        for stmt in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "export_statement") {
+            let Some(decl) = stmt.child_by_field_name("declaration") else { continue };
+            let mut named: Vec<(String, Node)> = Vec::new();
+            if decl.kind() == "function_declaration" {
+                named.extend(decl.child_by_field_name("name").map(|n| (text(n, src).to_string(), decl)));
+            } else if decl.kind() == "lexical_declaration" {
+                for d in named_children(decl).into_iter().filter(|d| d.kind() == "variable_declarator") {
+                    if let (Some(n), Some(v)) = (d.child_by_field_name("name"), d.child_by_field_name("value")) {
+                        named.push((text(n, src).to_string(), unwrap_expr(v)));
+                    }
+                }
+            }
+            for (name, value) in named {
+                let method = match name.as_str() {
+                    "loader" => "GET",
+                    "action" => "ACTION",
+                    _ => continue,
+                };
+                own.insert(fi, path.clone());
+                // `createLoaderApiRoute({...}, async () => ...)`: the function argument handles it.
+                let (function, wrapped) = if is_function(value) {
+                    (Some(value), false)
+                } else if value.kind() == "call_expression" {
+                    (args(value).into_iter().rev().map(unwrap_expr).find(|a| is_function(*a)), true)
+                } else {
+                    (None, false)
+                };
+                let handler = function.map(|f| {
+                    let body = f.child_by_field_name("body").unwrap_or(f);
+                    (body.start_byte(), body.end_byte())
+                });
+                if let (Some(at), true) = (handler, wrapped) {
+                    entries.push((fi, at, format!("{method} {path}")));
+                }
+                add_route(links, method, &path, loc(file, value), handler.map(|at| Handler::Code { file: fi, at }), "remix");
+            }
+        }
+    }
+    if own.is_empty() {
+        return;
+    }
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        if !src.contains("Fetcher") && !src.contains("Submit") && !src.contains("Form") {
+            continue;
+        }
+        // Names bound to `useFetcher()` and `useSubmit()` (and typed variants).
+        let mut fetchers: BTreeSet<&str> = BTreeSet::new();
+        let mut submits: BTreeSet<&str> = BTreeSet::new();
+        for &n in &nodes[fi].calls {
+            let Some(callee) = n.child_by_field_name("function").map(|f| text(f, src)) else { continue };
+            let Some(name) = n.parent().filter(|p| p.kind() == "variable_declarator").and_then(|p| p.child_by_field_name("name")) else { continue };
+            if name.kind() != "identifier" || !callee.starts_with("use") {
+                continue;
+            }
+            if callee.ends_with("Fetcher") {
+                fetchers.insert(text(name, src));
+            } else if callee.ends_with("Submit") {
+                submits.insert(text(name, src));
+            }
+        }
+        let mut found: Vec<(Node, Option<Node>, String, &'static str)> = Vec::new();
+        for &n in &nodes[fi].calls {
+            let a = args(n);
+            if let Some((receiver, method)) = method_call(n, src)
+                && receiver.kind() == "identifier"
+                && fetchers.contains(text(receiver, src))
+            {
+                match method {
+                    "load" => found.push((n, a.first().copied(), "GET".into(), "fetcher.load")),
+                    "submit" => {
+                        let opts = a.get(1).copied();
+                        let m =
+                            opts.and_then(|o| crate::http::property(o, "method", src)).map(|m| crate::http::value(m, src, 0).to_ascii_uppercase());
+                        found.push((
+                            n,
+                            opts.and_then(|o| crate::http::property(o, "action", src)),
+                            m.unwrap_or_else(|| "GET".into()),
+                            "fetcher.submit",
+                        ));
+                    }
+                    _ => {}
+                }
+            } else if n.child_by_field_name("function").is_some_and(|f| f.kind() == "identifier" && submits.contains(text(f, src))) {
+                let opts = a.get(1).copied();
+                let m = opts.and_then(|o| crate::http::property(o, "method", src)).map(|m| crate::http::value(m, src, 0).to_ascii_uppercase());
+                found.push((n, opts.and_then(|o| crate::http::property(o, "action", src)), m.unwrap_or_else(|| "GET".into()), "submit"));
+            }
+        }
+        if src.contains("Form") {
+            walk(file.tree_root(), &mut |n| {
+                if !matches!(n.kind(), "jsx_opening_element" | "jsx_self_closing_element") {
+                    return;
+                }
+                let Some(name) = n.child_by_field_name("name").map(|t| text(t, src)) else { return };
+                if name != "Form" && !name.ends_with(".Form") {
+                    return;
+                }
+                let attr = |key: &str| {
+                    named_children(n).into_iter().filter(|a| a.kind() == "jsx_attribute").find_map(|a| {
+                        let kids = named_children(a);
+                        (kids.first().is_some_and(|k| text(*k, src) == key)).then(|| kids.get(1).copied()).flatten()
+                    })
+                };
+                let method =
+                    attr("method").and_then(jsx_value).map(|m| crate::http::value(m, src, 0).to_ascii_uppercase()).unwrap_or_else(|| "GET".into());
+                let target = n.parent().filter(|_| n.kind() == "jsx_opening_element").unwrap_or(n);
+                found.push((target, attr("action").and_then(jsx_value), method, if name == "Form" { "Form" } else { "fetcher.Form" }));
+            });
+        }
+        for (at, url, method, via) in found {
+            let url = match url {
+                Some(u) => crate::http::value(u, src, 0),
+                None => match own.get(&fi) {
+                    Some(p) => p.clone(),
+                    None => continue,
+                },
+            };
+            if url == "{?}" || !url.starts_with('/') {
+                continue;
+            }
+            let Some((r, certain)) = best_route(&links.routes, &method, &url) else { continue };
+            let endpoint = r.endpoint.clone();
+            links.requests.push(Request {
+                file: fi,
+                at: (at.start_byte(), at.end_byte()),
+                endpoint,
+                via: via.to_string(),
+                confidence: if certain { Confidence::High } else { Confidence::Medium },
+            });
         }
     }
 }
@@ -935,6 +1138,28 @@ fn names_host(url: &str) -> bool {
     !(host.is_empty() || host.contains('{') || matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0"))
 }
 
+/// The one route a client call fits best (the most literal segments in common;
+/// ties are left alone), and whether the fit is certain.
+fn best_route<'r>(routes: &'r [Route], method: &str, url: &str) -> Option<(&'r Route, bool)> {
+    let path = client_path(url)?;
+    let mut best: Vec<(usize, bool, &Route)> = Vec::new();
+    let accepts =
+        |r: &Route| r.method == "*" || method == "{?}" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD");
+    for r in routes.iter().filter(|r| accepts(r)) {
+        if let Some((exact, certain)) = fit(&r.path, &path) {
+            match best.first().map(|b| b.0) {
+                Some(e) if e > exact => {}
+                Some(e) if e == exact => best.push((exact, certain, r)),
+                _ => best = vec![(exact, certain, r)],
+            }
+        }
+    }
+    match best.as_slice() {
+        [(_, certain, r)] => Some((r, *certain && method != "{?}" && !names_host(url))),
+        _ => None,
+    }
+}
+
 /// Point each client HTTP call at the declared route it fits, preferring the
 /// route with the most literal segments in common; ties are left alone.
 fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
@@ -947,19 +1172,8 @@ fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
         let (Some(method), Some(url)) = (n.attrs.get("method").and_then(|m| m.as_str()), n.attrs.get("url").and_then(|u| u.as_str())) else {
             continue;
         };
-        let Some(path) = client_path(url) else { continue };
-        let mut best: Vec<(usize, bool, &Route)> = Vec::new();
-        for r in routes.iter().filter(|r| r.method == "*" || method == "{?}" || r.method == method) {
-            if let Some((exact, certain)) = fit(&r.path, &path) {
-                match best.first().map(|b| b.0) {
-                    Some(e) if e > exact => {}
-                    Some(e) if e == exact => best.push((exact, certain, r)),
-                    _ => best = vec![(exact, certain, r)],
-                }
-            }
-        }
-        if let [(_, certain, r)] = best.as_slice() {
-            moved.insert(n.id.clone(), (r.endpoint.clone(), *certain && method != "{?}" && !names_host(url)));
+        if let Some((r, certain)) = best_route(routes, method, url) {
+            moved.insert(n.id.clone(), (r.endpoint.clone(), certain));
         }
     }
     if moved.is_empty() {

@@ -112,7 +112,7 @@ pub(crate) fn static_string(n: Node<'_>, src: &str) -> Option<String> {
 }
 
 /// Unknown interpolation names are retained; arbitrary expressions are {?}.
-fn value(n: Node<'_>, src: &str, depth: usize) -> String {
+pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
     if depth > 16 {
         return "{?}".into();
     }

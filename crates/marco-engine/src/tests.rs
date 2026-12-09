@@ -1045,6 +1045,59 @@ fn http_calls_link_to_declared_routes() {
 }
 
 #[test]
+fn remix_routes_and_the_fetchers_and_forms_that_call_them() {
+    let cancel = r#"
+        import { json } from "@remix-run/node";
+        export async function action({ params }) { run.status = "canceled"; return json({}); }
+    "#;
+    let page = r#"
+        import { Form, useFetcher } from "@remix-run/react";
+        export async function loader() { return null; }
+        export async function action() { run.status = "queued"; return null; }
+        export default function Run({ id }) {
+            const fetcher = useFetcher();
+            const refresh = () => fetcher.load(`/resources/runs/${id}/logs`);
+            return (
+                <>
+                    <Form method="post" action={`/resources/runs/${id}/cancel`}><button /></Form>
+                    <fetcher.Form method="post"><button /></fetcher.Form>
+                </>
+            );
+        }
+    "#;
+    let logs = r#"
+        export const loader = createLoaderApiRoute({}, async ({ params }) => { return null; });
+    "#;
+    let helper = r#"export function format() { return 1; }"#;
+    let g = index_sources(
+        &[
+            ("app/routes/resources.runs.$runId.cancel.ts", cancel),
+            ("app/routes/_app.runs.$runId/route.tsx", page),
+            ("app/routes/_app.runs.$runId/format.ts", helper),
+            ("app/routes/resources.runs.$runId.logs.ts", logs),
+        ],
+        &["@remix-run/react"],
+    )
+    .unwrap();
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).filter(|i| i.starts_with("endpoint:http:")).collect();
+    assert!(ids.contains(&"endpoint:http:ACTION /resources/runs/:runId/cancel"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:GET /runs/:runId") && ids.contains(&"endpoint:http:ACTION /runs/:runId"), "{ids:?}");
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    let page_fn = "fn:app/routes/_app.runs.$runId/route.tsx:Run";
+    assert!(requests.contains(&(page_fn, "endpoint:http:ACTION /resources/runs/:runId/cancel")), "{requests:?}");
+    assert!(requests.contains(&(page_fn, "endpoint:http:ACTION /runs/:runId")), "a form without an action posts to its own route");
+    assert!(requests.iter().any(|(_, to)| *to == "endpoint:http:GET /resources/runs/:runId/logs"), "{requests:?}");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(
+        serves.contains(&(
+            "endpoint:http:GET /resources/runs/:runId/logs",
+            "fn:app/routes/resources.runs.$runId.logs.ts:loader > GET /resources/runs/:runId/logs"
+        )),
+        "{serves:?}"
+    );
+}
+
+#[test]
 fn ipc_directions_and_trpc_routers_resolve_per_module() {
     let main = r#"
         import { ipcMain } from "electron";
