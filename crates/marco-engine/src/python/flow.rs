@@ -151,6 +151,51 @@ enum Included<'t> {
 /// A router or blueprint: the file and the module-level variable that holds it.
 type Router = (usize, String);
 
+/// A literal or a builtin container: `{}`, `[]`, `"x"`, `dict(...)`, `defaultdict(list)`.
+fn builtin(value: Node, src: &str) -> bool {
+    match value.kind() {
+        "call" => value.child_by_field_name("function").is_some_and(|f| {
+            matches!(
+                last(text(f, src)),
+                "dict"
+                    | "list"
+                    | "set"
+                    | "tuple"
+                    | "frozenset"
+                    | "str"
+                    | "bytes"
+                    | "int"
+                    | "float"
+                    | "bool"
+                    | "defaultdict"
+                    | "OrderedDict"
+                    | "Counter"
+                    | "deque"
+                    | "ChainMap"
+                    | "SimpleNamespace"
+            )
+        }),
+        kind => matches!(
+            kind,
+            "dictionary"
+                | "list"
+                | "set"
+                | "tuple"
+                | "string"
+                | "concatenated_string"
+                | "integer"
+                | "float"
+                | "true"
+                | "false"
+                | "none"
+                | "dictionary_comprehension"
+                | "list_comprehension"
+                | "set_comprehension"
+                | "generator_expression"
+        ),
+    }
+}
+
 /// A function's local bindings by name: (byte where the binding takes effect,
 /// value, bound by a `for` loop).
 type Locals<'t> = HashMap<&'t str, Vec<(usize, Node<'t>, bool)>>;
@@ -668,6 +713,46 @@ impl<'t> Cx<'_, 't> {
         }
     }
 
+    /// The project class a value is named after: `workflow_state` or
+    /// `self.workflow_state` → `WorkflowState`.
+    ///
+    /// Only a name nothing else explains: a local last bound to a literal or a
+    /// builtin container (`data = {}`) is not a project object, and an
+    /// attribute counts only directly on `self` or `cls`.
+    fn named_like(&self, fi: usize, object: Node, locals: &Locals<'t>) -> Option<usize> {
+        let src = self.src(fi);
+        let name = match object.kind() {
+            "identifier" => {
+                let name = text(object, src);
+                let bound = locals.get(name).and_then(|b| b.iter().rev().find(|(from, _, _)| *from <= object.start_byte()));
+                if bound.is_some_and(|(_, value, many)| !many && builtin(*value, src)) {
+                    return None;
+                }
+                name
+            }
+            "attribute" => {
+                let owner = object.child_by_field_name("object")?;
+                if !matches!(text(owner, src), "self" | "cls") {
+                    return None;
+                }
+                text(object.child_by_field_name("attribute")?, src)
+            }
+            _ => return None,
+        };
+        let name = name.trim_start_matches('_');
+        if matches!(name, "self" | "cls") || !name.contains(|c: char| c.is_ascii_lowercase()) {
+            return None;
+        }
+        let class: String = name
+            .split('_')
+            .flat_map(|w| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().chain(c)).into_iter().flatten()
+            })
+            .collect();
+        self.ix.class(&class, fi)
+    }
+
     /// A method of a class or its ancestors.
     fn method(&self, class: usize, name: &str) -> Option<&Def<'t>> {
         let fi = self.ix.classes[class].fi;
@@ -731,21 +816,30 @@ impl<'t> Cx<'_, 't> {
                     ("attribute", "run_in_executor") => positional(1),
                     _ => keyword(n, "target", src).filter(|_| last(text(f, src)) == "Thread"),
                 };
-                let (target, why) = match (f.kind(), handed) {
-                    (_, Some(h)) => (self.function(fi, h), "runs this function in the background"),
+                let sure = |t| (t, Confidence::High, "calls this function");
+                let (target, confidence, why) = match (f.kind(), handed) {
+                    (_, Some(h)) => (self.function(fi, h), Confidence::High, "runs this function in the background"),
                     ("identifier", _) => match self.ix.class(text(f, src), fi) {
-                        Some(c) => (self.method(c, "__init__"), "calls this function"),
-                        None => (self.function(fi, f), "calls this function"),
+                        Some(c) => sure(self.method(c, "__init__")),
+                        None => sure(self.function(fi, f)),
                     },
                     ("attribute", _) => {
                         let object = f.child_by_field_name("object");
-                        let target = object
-                            .and_then(|o| self.class_of(fi, o, caller.node, &locals))
-                            .and_then(|c| self.method(c, method))
-                            .or_else(|| self.function(fi, f));
-                        (target, "calls this function")
+                        match object.and_then(|o| self.class_of(fi, o, caller.node, &locals)) {
+                            Some(c) => sure(self.method(c, method)),
+                            None => match self.function(fi, f) {
+                                Some(d) => sure(Some(d)),
+                                // `self.workflow_state.cancel()`: the receiver's type is unknown, but
+                                // Python names a value after its class.
+                                None => (
+                                    object.and_then(|o| self.named_like(fi, o, &locals)).and_then(|c| self.method(c, method)),
+                                    Confidence::Medium,
+                                    "calls this method on a value named after its class",
+                                ),
+                            },
+                        }
                     }
-                    _ => (None, ""),
+                    _ => (None, Confidence::High, ""),
                 };
                 let Some(target) = target else { return };
                 let to = fn_id(&self.ix.files[target.fi], target);
@@ -754,7 +848,7 @@ impl<'t> Cx<'_, 't> {
                 }
                 flow.function(&from, &self.display(caller), loc(file, caller.node));
                 flow.function(&to, &self.display(target), loc(&self.ix.files[target.fi], target.node));
-                flow.call(&from, &to, loc(file, n), Confidence::High, why);
+                flow.call(&from, &to, loc(file, n), confidence, why);
             });
         }
     }

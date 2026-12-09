@@ -179,6 +179,8 @@ Python flow links what starts a function to the writes it reaches: FastAPI and F
 
 Each Python class that holds a state now carries its data shape, as Java classes do: fields from annotations (dataclasses, Pydantic, SQLAlchemy `Mapped`), Django model fields and SQLAlchemy columns, with project base classes' fields first, foreign keys and nested classes expanded two levels, enums as their members and `Literal[...]` as its strings. A field is optional only when it says so (`Optional`, `| None`, `null=True`, `nullable=True`). A state kept in a plain string column shows the machine's states. SQLAlchemy `server_default=` now counts as an initial state when there is no `default=`. Alembic migrations are still not read: on Dispatch every status column has its default on the model, so they would add nothing there. Scores do not change.
 
+When nothing else gives a receiver's class, Python flow falls back on naming: `workflow_state.cancel()` or `self.workflow_state.cancel()` calls `WorkflowState.cancel`, as a medium-confidence call. A local last bound to a literal or a builtin container (`data = {}`) is not named after a class, and an attribute counts only directly on `self` or `cls`. On wagtail this links the admin views to the workflow writes (19 calls); its routes still do not reach them, because wagtail picks the view class from a registry by name at run time. A client URL with an unknown base (`{?}/accounts/signup/`) was cut at the `?` of the placeholder when the query was stripped, so it matched no route or the root one; healthchecks' signup script now reaches its Django route. Scores do not change.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

@@ -354,7 +354,9 @@ fn segments(path: &str) -> Vec<String> {
 /// The path of a client URL: scheme and host, query and fragment removed, and a
 /// leading unresolved base (`{API_URL}/books`) dropped.
 fn client_path(url: &str) -> Option<Vec<String>> {
-    let mut rest = url;
+    // `{?}` marks an unknown value; its `?` is not where a query starts.
+    let url = url.replace("{?}", "{_}");
+    let mut rest = url.as_str();
     if let Some((_, after)) = rest.split_once("://") {
         rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
     } else if let Some(after) = rest.strip_prefix("//") {

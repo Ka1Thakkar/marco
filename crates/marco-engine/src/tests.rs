@@ -2224,6 +2224,34 @@ def done(id):
     t = Note()
     t.finish()
 
+@child.post("/{id}/close")
+def close(id):
+    current_ticket = lookup(id)
+    current_ticket.finish()
+    note = lookup(id)
+    note.finish()
+
+def lookup(id):
+    return None
+
+@child.post("/{id}/finish")
+def finish_it(id):
+    ticket = lookup(id)
+    ticket.finish()
+
+class Payload:
+    def __init__(self):
+        self.ticket = {}
+
+    def update(self, other):
+        self.ticket.finish()
+
+@child.post("/{id}/merge")
+def merge(id, response):
+    ticket = {}
+    ticket.finish()
+    response.ticket.finish()
+
 @child.post("/{id}/again")
 def again(id):
     t = Note()
@@ -2295,6 +2323,19 @@ urlpatterns = [path("close/", view)]
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /api/tickets/:id/done"), "nested mounts without a doubled slash: {all:#?}");
     assert!(!edge("calls", "shop/api.py:done", "shop/models.py:finish"), "the last binding before the call wins");
     assert!(edge("calls", "shop/api.py:again", "shop/models.py:reopen"), "a nested function's binding is its own");
+    let named = g.edges.iter().find(|e| e.from.ends_with("shop/api.py:close") && e.to.ends_with("shop/models.py:finish")).is_some();
+    assert!(!named, "`current_ticket` is not named after `Ticket`; `note` names `Note`, which writes nothing");
+    let by_name = g
+        .edges
+        .iter()
+        .find(|e| e.from.ends_with("shop/api.py:finish_it") && e.to.ends_with("shop/models.py:finish"))
+        .expect("`ticket` names `Ticket`");
+    assert_eq!(by_name.provenance.confidence, marco_graph::Confidence::Medium);
+    assert!(
+        !edge("calls", "shop/api.py:merge", "shop/models.py:finish"),
+        "a dict literal and another object's attribute are not named after a class"
+    );
+    assert!(edge("calls", "shop/api.py:update", "shop/models.py:finish"), "`self.ticket` is");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /custom/close"), "a Flask mount prefix replaces the blueprint's: {all:#?}");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /plain/open"), "a Flask mount without a prefix keeps the blueprint's");
     assert!(!edge("requests", "shop/tasks.py:plan", "endpoint:topic:shop.tasks.close_later"), "a signature is not a dispatch");
@@ -2428,4 +2469,40 @@ class Both(A, B):
 
     let job = g.state_machines.iter().find(|m| m.name == "Job.status").expect("Job.status");
     assert!(job.states.iter().any(|s| s.value == "queued" && s.initial), "server_default: {:?}", job.states);
+}
+
+#[test]
+fn a_script_with_a_runtime_base_reaches_a_django_route() {
+    let js = r#"
+function submitForm() {
+    var base = document.getElementById("base-url").getAttribute("href").slice(0, -1);
+    return fetch(base + "/accounts/signup/", {method: "POST", body: payload});
+}
+"#;
+    let views = r#"
+from shop.models import Account
+
+def signup(request):
+    account = Account()
+    account.open()
+"#;
+    let models = r#"
+class Account:
+    status: str
+
+    def open(self):
+        self.status = "open"
+
+    def close(self):
+        self.status = "closed"
+"#;
+    let urls = r#"
+from django.urls import path
+from shop import views
+
+urlpatterns = [path("accounts/signup/", views.signup)]
+"#;
+    let g = index_sources(&[("static/js/signup.js", js), ("shop/views.py", views), ("shop/models.py", models), ("shop/urls.py", urls)], &[]).unwrap();
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(g.edges.iter().any(|e| e.from.ends_with("signup.js:submitForm") && e.to == "endpoint:http:* /accounts/signup"), "{all:#?}");
 }
