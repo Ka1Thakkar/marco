@@ -294,3 +294,91 @@ export function flowPath(a: Placed, b: Placed) {
     my = (ay + by) / 2;
   return { d: `M${ax} ${ay} C${ax} ${my},${bx} ${my},${bx} ${by}`, x: (ax + bx) / 2, y: my - 4 };
 }
+
+/** One step of a flow walk: a node, or the edge that leads from one to the next. */
+export type FlowStep = { type: "node"; id: string } | { type: "edge"; key: string };
+export interface FlowRoute {
+  steps: FlowStep[];
+  /** Node ids along the route, first to last. */
+  ids: string[];
+  title: string;
+}
+
+/**
+ * Paths from where a flow starts (a UI event, or code nothing in the flow
+ * calls) down to the state, most layers first. With `through`, only paths
+ * that pass it. Mirrors are left out: they join layers, not steps.
+ */
+export function flowRoutes(flow: Flow, through: string | null = null, limit = 20): FlowRoute[] {
+  const hasIn = new Set<string>();
+  const next = new Map<string, FlowEdge[]>();
+  for (const e of flow.edges) {
+    if (e.kind === "mirrors" || e.from === e.to) continue;
+    hasIn.add(e.to);
+    next.set(e.from, [...(next.get(e.from) ?? []), e]);
+  }
+  const byId = new Map(flow.nodes.map((n) => [n.id, n]));
+  const found: FlowEdge[][] = [];
+  let budget = 20000;
+  const go = (id: string, path: FlowEdge[], seen: Set<string>) => {
+    if (found.length >= 200 || --budget < 0) return;
+    if (byId.get(id)?.layer === "state") {
+      found.push(path);
+      return;
+    }
+    for (const e of next.get(id) ?? []) {
+      if (seen.has(e.to)) continue;
+      seen.add(e.to);
+      go(e.to, [...path, e], seen);
+      seen.delete(e.to);
+    }
+  };
+  const roots = flow.nodes
+    .filter((n) => n.layer !== "state" && !hasIn.has(n.id))
+    .sort((a, b) => LAYERS.indexOf(a.layer) - LAYERS.indexOf(b.layer) || a.name.localeCompare(b.name));
+  for (const r of roots) go(r.id, [], new Set([r.id]));
+  const routes = found
+    .filter((p) => p.length && (!through || p.some((e) => e.from === through || e.to === through)))
+    .map((p) => {
+      const ids = [p[0].from, ...p.map((e) => e.to)];
+      return { p, ids, layers: new Set(ids.map((id) => byId.get(id)?.layer)).size };
+    })
+    .sort((a, b) => b.layers - a.layers || b.ids.length - a.ids.length || a.ids.join().localeCompare(b.ids.join()));
+  const name = (id: string) => byId.get(id)?.name ?? id;
+  return routes.slice(0, limit).map(({ p, ids }) => ({
+    ids,
+    steps: [{ type: "node", id: ids[0] } as FlowStep, ...p.flatMap((e): FlowStep[] => [
+      { type: "edge", key: e.key },
+      { type: "node", id: e.to },
+    ])],
+    title: `${name(ids[0])} → ${name(ids.at(-1)!)}`,
+  }));
+}
+
+/** A sentence for one step of a walk. */
+export function stepText(flow: Flow, step: FlowStep): string {
+  const name = (id: string) => flow.nodes.find((n) => n.id === id)?.name ?? id;
+  if (step.type === "node") {
+    const n = flow.nodes.find((n) => n.id === step.id);
+    if (!n) return step.id;
+    const where = { ui: "a UI component", client: "code", endpoint: "an endpoint", server: "a handler", state: "the state" }[n.layer];
+    return `${n.name} is ${where}`;
+  }
+  const e = flow.edges.find((e) => e.key === step.key);
+  if (!e) return step.key;
+  const [a, b] = [name(e.from), name(e.to)];
+  switch (e.kind) {
+    case "triggers":
+      return `${a} runs ${b}${e.label ? ` on ${e.label}` : ""}`;
+    case "requests":
+      return `${a} requests ${b}${e.label ? ` through ${e.label}` : ""}`;
+    case "serves":
+      return `${a} is handled by ${b}`;
+    case "writes":
+      return `${a} writes ${b}`;
+    case "reads":
+      return `${a} reads ${b}`;
+    default:
+      return `${a} calls ${b}`;
+  }
+}

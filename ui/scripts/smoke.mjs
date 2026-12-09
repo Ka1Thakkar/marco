@@ -171,6 +171,18 @@ try {
   await page.locator(".flowview .fn:not(.state)").first().click();
   assert.equal(await page.locator(".flowview .fn.sel").count(), 1);
   await page.locator(".flowview").screenshot({ path: resolve(screenshots, "flow.png") });
+  console.log("Walking a flow route");
+  await page.locator('.flowview [data-fwalk="start"]').click();
+  assert.equal(await page.locator(".flowview .fn.sel").count(), 1, "the walk starts on one node");
+  const first = await page.locator(".flowwalk .what b").textContent();
+  await page.locator('.flowview [data-fstep="1"]').click();
+  assert.notEqual(await page.locator(".flowwalk .what b").textContent(), first, "a step says what happens next");
+  assert.ok((await page.locator(".flowview .fe.on").count()) >= 1, "the walked call is lit");
+  const at = await page.locator(".flowwalk .what .n").textContent();
+  await page.keyboard.press("]");
+  assert.notEqual(await page.locator(".flowwalk .what .n").textContent(), at, "] steps the flow walk");
+  await page.locator('.flowview [data-fwalk="end"]').click();
+  assert.equal(await page.locator(".flowwalk .timeline").count(), 0);
   await page.locator('.flowview [data-view="states"]').click();
   await page.locator(".cl").first().waitFor();
   await page.locator(".flowlink").first().click();

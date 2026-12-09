@@ -52,6 +52,8 @@ export interface AppState {
   /** The flow node a transition's "Show flow" points at, highlighted with its path. */
   flowFocus: string | null;
   walk: { steps: WalkStep[]; i: number } | null;
+  /** A walk along one flow route: which route, and the current step. */
+  flowWalk: { route: number; i: number } | null;
   playing: boolean;
   ci: number | null;
 }
@@ -93,6 +95,7 @@ export function initialState(): AppState {
     view: params.get("view") === "flow" ? "flow" : "states",
     flowFocus: null,
     walk: null,
+    flowWalk: null,
     playing: false,
     ci: null,
   };
@@ -125,6 +128,7 @@ export function reducer(s: AppState, a: Action): AppState {
         edge: null,
         file: null,
         walk: null,
+        flowWalk: null,
         playing: false,
       };
     case "compare":
@@ -139,6 +143,7 @@ export function reducer(s: AppState, a: Action): AppState {
             state: null,
             edge: null,
             walk: null,
+            flowWalk: null,
             playing: false,
             ci: null,
           }
@@ -152,6 +157,7 @@ export function reducer(s: AppState, a: Action): AppState {
         flowFocus: null,
         query: "",
         walk: null,
+        flowWalk: null,
         playing: false,
       };
     case "pane": {

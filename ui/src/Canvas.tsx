@@ -15,6 +15,8 @@ import type { Change, Machine, Transition } from "./types";
 export interface CanvasAPI {
   zoom(factor: number): void;
   fit(machine?: string): void;
+  /** Step a walk forward or back, or toggle playing it (flow view only). */
+  walk?(action: 1 | -1 | "play"): void;
 }
 export const Canvas = forwardRef<
   CanvasAPI,

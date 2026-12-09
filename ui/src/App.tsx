@@ -193,6 +193,8 @@ export function App() {
     else if (id === "zoom.out") canvas.current?.zoom(0.8);
     else if (id === "zoom.fit") canvas.current?.fit();
     else if (id === "zoom.machine") canvas.current?.fit(machine?.name);
+    else if (id.startsWith("walk.") && s.view === "flow")
+      canvas.current?.walk?.(id === "walk.next" ? 1 : id === "walk.prev" ? -1 : "play");
     else if (id === "walk.next") {
       if (s.mode === "compare") change((s.ci ?? -1) + 1);
       else if (s.walk) step(1);
@@ -242,7 +244,7 @@ export function App() {
       storage.set(k, s[k]);
   }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow]);
   useEffect(() => {
-    if (!s.playing) return;
+    if (!s.playing || s.view === "flow") return;
     const timer = setInterval(() => step(1), 1100);
     return () => clearInterval(timer);
   });

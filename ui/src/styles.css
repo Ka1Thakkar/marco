@@ -387,3 +387,11 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .fe.rem path { stroke: var(--rem); stroke-dasharray: 4 4; } .fe.rem text { fill: var(--rem); }
 .it .meta .flowlink { margin-left: auto; border: 0; background: none; color: var(--acc); padding: 0 2px; }
 .it .meta .flowlink:hover { text-decoration: underline; }
+
+/* flow walk */
+.fn.walked rect { stroke: var(--acc); stroke-width: 1.8; }
+.fn.dim, .fe.dim { opacity: .25; }
+.flowwalk .routes { max-width: 40%; height: 26px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); color: var(--ink); font: 12px var(--ui); padding: 0 6px; }
+.flowwalk .timeline { gap: 8px; }
+.flowwalk .timeline .tick { flex: 1 1 0; min-width: 0; }
+.flowwalk .timeline .tick span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }

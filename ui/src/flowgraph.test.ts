@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { flowDiff, flowOf, layoutFlow, pathThrough } from "./flowgraph";
+import { flowDiff, flowOf, flowRoutes, layoutFlow, pathThrough, stepText } from "./flowgraph";
 import type { Graph } from "./types";
 
 const p = { source: "syntax" as const, confidence: "high" as const };
@@ -105,4 +105,29 @@ it("keeps upstream callers of a node in a cycle with the focus", () => {
     truncated: false,
   } as unknown as Parameters<typeof pathThrough>[0];
   expect(pathThrough(f, "focus").has("caller")).toBe(true);
+});
+
+it("walks from where a flow starts down to the state, one sentence per step", () => {
+  const f = flowOf(graph(), "domain:convex:books.status");
+  const [main, ...rest] = flowRoutes(f);
+  expect(rest).toHaveLength(0);
+  expect(main.ids).toEqual([
+    "fn:other.ts:unrelated",
+    "fn:ui.tsx:Card",
+    "fn:ui.tsx:Card > save",
+    "endpoint:convex:books.finish",
+    "fn:convex/books.ts:mutation:finish > handler",
+    "fn:convex/model.ts:markRead",
+    "domain:convex:books.status",
+  ]);
+  // Nodes and the edges between them alternate.
+  expect(main.steps.map((s) => s.type)).toEqual(["node", ...Array(6).fill(["edge", "node"]).flat()]);
+  const text = main.steps.map((s) => stepText(f, s));
+  expect(text).toContain("Card runs Card > save on onClick");
+  expect(text).toContain("Card > save requests books.finish through useMutation");
+  expect(text).toContain("markRead writes books.status");
+  expect(text.at(-1)).toBe("books.status is the state");
+  // A focus keeps only routes through it.
+  expect(flowRoutes(f, "fn:convex/model.ts:markRead")).toHaveLength(1);
+  expect(flowRoutes(f, "domain:ts:BookStatus")).toHaveLength(0);
 });
