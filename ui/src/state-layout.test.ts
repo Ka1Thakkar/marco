@@ -123,3 +123,14 @@ it("keeps every edge and label inside its card, below the header", () => {
     }
   }
 });
+
+it("colours a shared edge by what changed on it: all added, all removed, or a mix", async () => {
+  const { edgesOf } = await import("./layout");
+  const t = (trigger: string, diff: "add" | "rem" | null) =>
+    ({ from: ["a"], to: ["b"], initial: false, trigger, diff, provenance: { confidence: "high" } }) as never;
+  const m = (ts: unknown[]) => ({ states: [{ value: "a" }, { value: "b" }], transitions: ts }) as never;
+  expect(edgesOf(m([t("x", "add"), t("y", "add")]))[0].diff).toBe("add");
+  expect(edgesOf(m([t("x", "rem"), t("y", "rem")]))[0].diff).toBe("rem");
+  expect(edgesOf(m([t("x", null), t("y", "rem")]))[0].diff).toBe("chg");
+  expect(edgesOf(m([t("x", null), t("y", null)]))[0].diff).toBe(null);
+});

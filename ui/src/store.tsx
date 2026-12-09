@@ -57,6 +57,8 @@ export interface AppState {
   playing: boolean;
   /** Playback speed of walks: 0.5, 1 or 2. */
   speed: number;
+  /** In compare mode, fade everything that did not change. */
+  fadeSame: boolean;
   ci: number | null;
 }
 export function initialState(): AppState {
@@ -100,6 +102,7 @@ export function initialState(): AppState {
     flowWalk: null,
     playing: false,
     speed: 1,
+    fadeSame: false,
     ci: null,
   };
 }

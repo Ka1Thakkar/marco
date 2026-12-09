@@ -145,16 +145,24 @@ export function flowDiff(base: Flow, head: Flow): Flow {
   const headNodes = new Map(head.nodes.map((n) => [n.id, n]));
   const baseNodes = new Map(base.nodes.map((n) => [n.id, n]));
   const headEdges = new Set(head.edges.map((e) => e.key));
-  const baseEdges = new Set(base.edges.map((e) => e.key));
+  const baseEdges = new Map(base.edges.map((e) => [e.key, e]));
+  // An edge in both changed when how sure marco is, or what it says, changed.
+  const edges: FlowEdge[] = [
+    ...head.edges.map((e) => {
+      const was = baseEdges.get(e.key);
+      const diff: Diff = !was ? "add" : was.confidence !== e.confidence || was.label !== e.label ? "chg" : null;
+      return { ...e, diff };
+    }),
+    ...base.edges.filter((e) => !headEdges.has(e.key)).map((e) => ({ ...e, diff: "rem" as Diff })),
+  ];
+  // A node in both changed when something it connects to was added or removed.
+  const touched = new Set(edges.filter((e) => e.diff === "add" || e.diff === "rem").flatMap((e) => [e.from, e.to]));
   return {
     nodes: [
-      ...head.nodes.map((n) => ({ ...n, diff: baseNodes.has(n.id) ? null : ("add" as Diff) })),
+      ...head.nodes.map((n) => ({ ...n, diff: !baseNodes.has(n.id) ? ("add" as Diff) : touched.has(n.id) ? ("chg" as Diff) : null })),
       ...base.nodes.filter((n) => !headNodes.has(n.id)).map((n) => ({ ...n, diff: "rem" as Diff })),
     ],
-    edges: [
-      ...head.edges.map((e) => ({ ...e, diff: baseEdges.has(e.key) ? null : ("add" as Diff) })),
-      ...base.edges.filter((e) => !headEdges.has(e.key)).map((e) => ({ ...e, diff: "rem" as Diff })),
-    ],
+    edges,
     truncated: base.truncated || head.truncated,
   };
 }

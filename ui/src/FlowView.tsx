@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "react";
 import { useCamera } from "./camera";
-import { ZoomBar, type CanvasAPI } from "./Canvas";
+import { DiffKey, ZoomBar, type CanvasAPI } from "./Canvas";
 import {
   FLOW_NODE_H,
   LAYER_NAMES,
@@ -126,6 +126,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
     return () => clearInterval(timer);
   }, [s.playing, s.speed]);
 
+  const fade = s.mode === "compare" && s.fadeSame;
   const only = flow.nodes.length <= 1;
   return (
     <div className="canvas flowview">
@@ -150,6 +151,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
         )}
         {flow.truncated && <span className="note">showing the nearest {flow.nodes.length} steps</span>}
         <ViewSwitch />
+        <DiffKey />
       </div>
       {only && (
         <div className="empty">
@@ -159,9 +161,9 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
       )}
       <svg ref={svg} className="world" {...handlers}>
         <defs>
-          {["n", "on", "add", "rem"].map((id) => (
+          {["n", "on", "add", "rem", "chg"].map((id) => (
             <marker key={id} id={"fa-" + id} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill={`var(--${{ n: "eline", on: "acc", add: "add", rem: "rem" }[id]})`} />
+              <path d="M 0 0 L 10 5 L 0 10 z" fill={`var(--${{ n: "eline", on: "ink", add: "add", rem: "rem", chg: "chg" }[id]})`} />
             </marker>
           ))}
         </defs>
@@ -183,7 +185,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
             const on = route ? walked.keys.has(e.key) : onPath;
             const off = route
               ? !route.steps.some((st) => st.type === "edge" && st.key === e.key)
-              : lit !== null && !onPath;
+              : lit !== null ? !onPath : fade && !e.diff;
             const marker = s.mode === "compare" && e.diff ? e.diff : on ? "on" : "n";
             return (
               <g
@@ -203,7 +205,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
           {[...L.placed.values()].map(({ node, x, y, w, text }) => (
             <g
               key={node.id}
-              className={`fn ${node.layer} ${s.flowFocus === node.id && !route ? "sel" : ""} ${s.mode === "compare" ? (node.diff ?? "") : ""} ${route ? (current?.type === "node" && current.id === node.id ? "sel" : walked.ids.has(node.id) ? "walked" : walked.on.has(node.id) ? "" : "dim") : lit && !lit.has(node.id) ? "dim" : ""}`}
+              className={`fn ${node.layer} ${s.flowFocus === node.id && !route ? "sel" : ""} ${s.mode === "compare" ? (node.diff ?? "") : ""} ${route ? (current?.type === "node" && current.id === node.id ? "sel" : walked.ids.has(node.id) ? "walked" : walked.on.has(node.id) ? "" : "dim") : lit ? (lit.has(node.id) ? "" : "dim") : fade && !node.diff ? "dim" : ""}`}
               data-node={node.id}
               onClick={() =>
                 dispatch({

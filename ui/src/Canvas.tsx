@@ -11,7 +11,9 @@ import { useCamera } from "./camera";
 import { ViewSwitch } from "./FlowView";
 import { packClusters } from "./layout";
 import { useStore } from "./store";
-import type { Change, Machine, Transition } from "./types";
+import type { Change, Diff, Machine, Transition } from "./types";
+import { label } from "./model";
+import type { LayoutEdge } from "./layout";
 export interface CanvasAPI {
   zoom(factor: number): void;
   fit(machine?: string): void;
@@ -44,6 +46,7 @@ export const Canvas = forwardRef<
   function select(m: Machine, t: Transition, key: string) {
     dispatch({ type: "transition", machine: m.name, transition: t, edge: key });
   }
+  const fade = s.mode === "compare" && s.fadeSame;
   return (
     <div className="canvas">
       <div className="crumbs">
@@ -66,6 +69,7 @@ export const Canvas = forwardRef<
             machines[0]?.name}
         </button>
         <ViewSwitch />
+        <DiffKey />
       </div>
       <svg
         ref={svg}
@@ -101,6 +105,8 @@ export const Canvas = forwardRef<
                 ((s.walk || focusChange) && c.m.name !== s.machine
                   ? " dim"
                   : "") +
+                (s.mode === "compare" && c.m.diff ? " " + c.m.diff : "") +
+                (fade && !c.m.diff ? " dim" : "") +
                 (c.m.name ===
                 (s.machine ??
                   machines.find((m) => m.lifecycle)?.name ??
@@ -124,7 +130,8 @@ export const Canvas = forwardRef<
                 {c.m.name}
               </text>
               <text className="sub" x="22" y="48">
-                {c.m.app} {c.m.diff}
+                {c.m.app}
+                {s.mode === "compare" && c.m.diff && <tspan className={c.m.diff}> · {DIFF_WORDS[c.m.diff]}</tspan>}
               </text>
               <line className="div" x2={c.w} y1="60" y2="60" />
               <g transform={`translate(${c.ox},${c.oy})`}>
@@ -137,7 +144,7 @@ export const Canvas = forwardRef<
                   return (
                     <g
                       key={e.key}
-                      className={`ed ${e.low ? "low" : ""} ${focusChange && !(focusChange.t && e.transitions.includes(focusChange.t)) && !(focusChange.target?.state === e.to) ? "dim2" : ""} ${s.mode === "compare" ? (e.diff ?? "") : ""} ${s.edge === e.key && s.machine === c.m.name ? "sel" : s.walk && s.machine === c.m.name && s.walk.steps.slice(0, s.walk.i + 1).some((step) => step.type === "edge" && step.edge.key === e.key) ? "walked" : ""}`}
+                      className={`ed ${e.low ? "low" : ""} ${fade && !e.diff ? "dim2" : ""} ${focusChange && !(focusChange.t && e.transitions.includes(focusChange.t)) && !(focusChange.target?.state === e.to) ? "dim2" : ""} ${s.mode === "compare" ? (e.diff ?? "") : ""} ${s.edge === e.key && s.machine === c.m.name ? "sel" : s.walk && s.machine === c.m.name && s.walk.steps.slice(0, s.walk.i + 1).some((step) => step.type === "edge" && step.edge.key === e.key) ? "walked" : ""}`}
                       data-edge={e.key}
                       onClick={() => select(c.m, e.transitions.find(t=>t.diff!=="rem")??e.transitions[0], e.key)}
                     >
@@ -161,7 +168,9 @@ export const Canvas = forwardRef<
                         rx="3"
                       />
                       <text x={p.x} y={p.y} textAnchor="middle">
-                        {t}
+                        {s.mode === "compare" && e.diff ? labelParts(e, t.length).map((part, k) => (
+                          <tspan key={k} className={part.diff ?? "same"}>{part.text}</tspan>
+                        )) : t}
                       </text>
                     </g>
                   );
@@ -178,7 +187,7 @@ export const Canvas = forwardRef<
                   ) : (
                     <g
                       key={id}
-                      className={`st ${c.m.states.find(v=>v.value===id)?.initial?"ini":""} ${c.m.states.find(v=>v.value===id)?.neverWritten?"nev":""} ${id === "*" ? "any" : ""} ${focusChange?.target?.state && focusChange.target.state !== id ? "dim2" : ""} ${s.mode === "compare" ? (c.m.states.find((v) => v.value === id)?.diff ?? "") : ""} ${s.state === id && s.machine === c.m.name ? "sel" : s.walk && s.machine === c.m.name && s.walk.steps.slice(0, s.walk.i + 1).some((step) => step.type === "state" && step.state === id) ? "walked" : ""}`}
+                      className={`st ${fade && !c.m.states.find((v) => v.value === id)?.diff && !c.L.edges.some((e) => e.diff && (e.from === id || e.to === id)) ? "dim2" : ""} ${c.m.states.find(v=>v.value===id)?.initial?"ini":""} ${c.m.states.find(v=>v.value===id)?.neverWritten?"nev":""} ${id === "*" ? "any" : ""} ${focusChange?.target?.state && focusChange.target.state !== id ? "dim2" : ""} ${s.mode === "compare" ? (c.m.states.find((v) => v.value === id)?.diff ?? "") : ""} ${s.state === id && s.machine === c.m.name ? "sel" : s.walk && s.machine === c.m.name && s.walk.steps.slice(0, s.walk.i + 1).some((step) => step.type === "state" && step.state === id) ? "walked" : ""}`}
                       onClick={() => {
                         const t = c.m.transitions.find((t) =>
                           t.to.includes(id),
@@ -236,6 +245,53 @@ export const Canvas = forwardRef<
     </div>
   );
 });
+
+export const DIFF_WORDS = { add: "added", rem: "removed", chg: "changed" } as const;
+
+/** An edge's label split by transition, so each name keeps its own change colour, cut at `max` characters like the plain label. */
+function labelParts(e: LayoutEdge, max: number) {
+  const parts: { text: string; diff: Diff }[] = [];
+  const seen = new Set<string>();
+  for (const t of e.transitions) {
+    const text = label(t);
+    if (seen.has(text)) continue;
+    seen.add(text);
+    parts.push({ text: (parts.length ? ", " : "") + text, diff: t.diff ?? null });
+  }
+  let left = max;
+  const out: typeof parts = [];
+  for (const part of parts) {
+    if (left <= 0) break;
+    out.push(part.text.length > left ? { ...part, text: part.text.slice(0, Math.max(0, left - 1)) + "…" } : part);
+    left -= part.text.length;
+  }
+  return out;
+}
+
+/** What the change colours mean, and a switch to fade everything that did not change. */
+export function DiffKey() {
+  const { s, dispatch } = useStore();
+  if (s.mode !== "compare") return null;
+  return (
+    <span className="diffkey">
+      {(["add", "rem", "chg"] as const).map((d) => (
+        <span key={d} className={d}>
+          <i />
+          {DIFF_WORDS[d]}
+        </span>
+      ))}
+      <button
+        className={s.fadeSame ? "on" : ""}
+        aria-pressed={s.fadeSame}
+        data-fade="same"
+        onClick={() => dispatch({ type: "patch", value: { fadeSame: !s.fadeSame } })}
+        title="Fade everything that did not change"
+      >
+        Fade unchanged
+      </button>
+    </span>
+  );
+}
 
 type Fit = readonly [action: string, icon: ComponentProps<typeof Icon>["name"], label: string, run: () => void];
 

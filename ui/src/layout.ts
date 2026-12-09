@@ -36,11 +36,12 @@ export function edgesOf(m: Machine) {
       }
   for (const e of map.values()) {
     const d = e.transitions.map((t) => t.diff);
-    e.diff = d.every((x) => x === "rem")
-      ? "rem"
-      : d.includes("add")
-        ? "add"
-        : d.includes("chg")
+    // All added or all removed keeps that colour; any other mix is a change.
+    e.diff = d.every((x) => x === "add")
+      ? "add"
+      : d.every((x) => x === "rem")
+        ? "rem"
+        : d.some((x) => x)
           ? "chg"
           : null;
     e.low = e.transitions.every((t) => t.provenance.confidence === "low");

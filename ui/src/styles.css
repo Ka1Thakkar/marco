@@ -416,3 +416,20 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .scrub .stop:hover { color: var(--ink); }
 .scrub .stop.done { color: var(--muted); }
 .scrub .stop.cur { color: var(--mark-ink); background: var(--mark); font-weight: 500; max-width: none; z-index: 1; }
+
+/* compare: what changed */
+.cl.chg rect.frame { stroke: var(--chg); stroke-dasharray: 5 4; }
+.cl text.sub tspan.add { fill: var(--add); } .cl text.sub tspan.rem { fill: var(--rem); } .cl text.sub tspan.chg { fill: var(--chg); }
+.ed text tspan.same { fill: var(--muted); text-decoration: none; }
+.ed text tspan.add { fill: var(--add); } .ed text tspan.chg { fill: var(--chg); }
+.ed text tspan.rem { fill: var(--rem); text-decoration: line-through; }
+.ed.chg text { text-decoration: none; }
+.fn.chg rect { stroke: var(--chg); stroke-width: 1.8; } .fn.chg text { fill: var(--chg); }
+.fe.chg path { stroke: var(--chg); stroke-width: 1.6; } .fe.chg text { fill: var(--chg); }
+.diffkey { display: inline-flex; align-items: center; gap: 10px; margin-left: 12px; font: 11.5px var(--ui); color: var(--muted); }
+.diffkey > span { display: inline-flex; align-items: center; gap: 5px; }
+.diffkey i { width: 14px; height: 0; border-top: 2px solid; display: inline-block; }
+.diffkey .add i { border-color: var(--add); } .diffkey .rem i { border-color: var(--rem); border-top-style: dashed; } .diffkey .chg i { border-color: var(--chg); }
+.diffkey button { border: 1px solid var(--line); background: var(--panel); border-radius: var(--r); padding: 1px 8px; font: 11.5px var(--ui); color: var(--muted); }
+.diffkey button:hover { color: var(--ink); background: var(--hover); }
+.diffkey button.on { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); }

@@ -215,6 +215,10 @@ try {
   assert.equal(await page.locator(".refmenu button:visible").count(), 1);
   await page.locator("#refq").press("Enter");
   await page.locator(".refmenu").waitFor({ state: "detached" });
+  assert.equal(await page.locator(".diffkey span").count(), 3, "compare explains its colours");
+  await page.locator('[data-fade="same"]').click();
+  assert.equal(await page.locator('[data-fade="same"]').getAttribute("aria-pressed"), "true");
+  await page.locator('[data-fade="same"]').click();
   await page.locator('[data-cw="1"]').first().click();
   await page.locator('[data-ltab="files"]').click();
   await page.locator("[data-file]").first().click();

@@ -84,6 +84,14 @@ it("marks what a change added and removed, matching edges by kind and ends", () 
   expect(added.edges.filter((e) => e.diff === "add")).toHaveLength(2);
   const removed = flowDiff(head, base);
   expect(removed.edges.filter((e) => e.diff === "rem")).toHaveLength(2);
+  // Nodes in both refs whose connections changed are changed, not unchanged.
+  expect(added.nodes.find((n) => n.id === "fn:convex/books.ts:mutation:finish > handler")?.diff).toBe("chg");
+  expect(added.nodes.find((n) => n.id === "domain:convex:books.status")?.diff).toBe("chg");
+  expect(added.nodes.find((n) => n.id === "fn:ui.tsx:Card")?.diff).toBe(null);
+  // An edge in both whose confidence changed is changed.
+  const unsure = flowOf(graph(), "domain:convex:books.status");
+  unsure.edges[0] = { ...unsure.edges[0], confidence: "low" };
+  expect(flowDiff(base, unsure).edges.find((e) => e.key === unsure.edges[0].key)?.diff).toBe("chg");
 });
 
 it("lights the path through a focused node", () => {
