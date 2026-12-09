@@ -1,12 +1,16 @@
 //! The Python adapter: enums and Django `choices` fields as state domains,
-//! the fields that hold them, and the writes that move them (`domains.rs`).
+//! the fields that hold them, and the writes that move them (`domains.rs`);
+//! routes, jobs and calls that lead to those writes (`flow.rs`).
 
 mod domains;
+mod flow;
 
 use ast_grep_language::SupportLang;
 use tree_sitter::Node;
 
-use crate::lang::{LangFiles, Language};
+use marco_graph::Graph;
+
+use crate::lang::{Flow, LangFiles, Language};
 use crate::model::Domain;
 
 pub(crate) struct Python;
@@ -39,6 +43,9 @@ impl Language for Python {
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
         domains::domains(&files.sources)
+    }
+    fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
+        flow::flow(&files.sources, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         n.kind() == "function_definition"

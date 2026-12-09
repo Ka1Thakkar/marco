@@ -29,11 +29,11 @@ use crate::syntax::{loc, named_children, one_line, text, walk};
 /// Base classes that make a class an enum.
 const ENUM_BASES: &[&str] = &["Enum", "StrEnum", "IntEnum", "Flag", "IntFlag", "TextChoices", "IntegerChoices", "Choices"];
 
-struct Class<'t> {
-    fi: usize,
-    name: String,
-    bases: Vec<String>,
-    body: Node<'t>,
+pub(super) struct Class<'t> {
+    pub fi: usize,
+    pub name: String,
+    pub bases: Vec<String>,
+    pub body: Node<'t>,
 }
 
 /// What a domain is: an enum class, or a field's literal choices on a class.
@@ -45,24 +45,24 @@ enum Kind {
     Open(usize),
 }
 
-struct Index<'t> {
-    files: &'t [SourceFile],
-    classes: Vec<Class<'t>>,
+pub(super) struct Index<'t> {
+    pub files: &'t [SourceFile],
+    pub classes: Vec<Class<'t>>,
     by_name: HashMap<String, Vec<usize>>,
     /// Module-level assignments: name → (file, value).
     module: HashMap<String, Vec<(usize, Node<'t>)>>,
     /// Per file: an imported name → the files it may come from.
-    imports: Vec<HashMap<String, Vec<usize>>>,
+    pub imports: Vec<HashMap<String, Import>>,
     /// Per class: its name and its project ancestors' names.
     families: Vec<Vec<String>>,
 }
 
-fn last(s: &str) -> &str {
+pub(super) fn last(s: &str) -> &str {
     s.rsplit('.').next().unwrap_or(s)
 }
 
 /// The text of a plain string literal (no f-string parts).
-fn string(n: Node, src: &str) -> Option<String> {
+pub(super) fn string(n: Node, src: &str) -> Option<String> {
     if n.kind() != "string" {
         return None;
     }
@@ -78,7 +78,7 @@ fn string(n: Node, src: &str) -> Option<String> {
 }
 
 /// The top-level `name = value` assignments of a block or module.
-fn assignments<'t>(block: Node<'t>) -> Vec<Node<'t>> {
+pub(super) fn assignments<'t>(block: Node<'t>) -> Vec<Node<'t>> {
     named_children(block)
         .into_iter()
         .filter(|s| s.kind() == "expression_statement")
@@ -97,7 +97,7 @@ fn unparen(mut n: Node) -> Node {
     n
 }
 
-fn enclosing<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(super) fn enclosing<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if p.kind() == kind {
@@ -108,12 +108,12 @@ fn enclosing<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     None
 }
 
-fn name_of<'s>(n: Node, src: &'s str) -> &'s str {
+pub(super) fn name_of<'s>(n: Node, src: &'s str) -> &'s str {
     n.child_by_field_name("name").map(|v| text(v, src)).unwrap_or("")
 }
 
 impl<'t> Index<'t> {
-    fn new(files: &'t [SourceFile]) -> Self {
+    pub fn new(files: &'t [SourceFile]) -> Self {
         let mut classes = Vec::new();
         let mut module: HashMap<String, Vec<(usize, Node<'t>)>> = HashMap::new();
         for (fi, file) in files.iter().enumerate() {
@@ -151,18 +151,18 @@ impl<'t> Index<'t> {
         ix
     }
 
-    fn src(&self, fi: usize) -> &'t str {
+    pub fn src(&self, fi: usize) -> &'t str {
         self.files[fi].text.as_str()
     }
 
     /// The project class `name` means: the only one, or the one in this file.
-    fn class(&self, name: &str, fi: usize) -> Option<usize> {
+    pub fn class(&self, name: &str, fi: usize) -> Option<usize> {
         let found = self.by_name.get(last(name))?;
         match found.as_slice() {
             [c] => Some(*c),
             many => many.iter().copied().find(|&c| self.classes[c].fi == fi).or_else(|| {
                 let from = self.imports[fi].get(last(name))?;
-                let hits: Vec<usize> = many.iter().copied().filter(|c| from.contains(&self.classes[*c].fi)).collect();
+                let hits: Vec<usize> = many.iter().copied().filter(|c| from.files.contains(&self.classes[*c].fi)).collect();
                 (hits.len() == 1).then(|| hits[0])
             }),
         }
@@ -175,7 +175,7 @@ impl<'t> Index<'t> {
     }
 
     /// The class and its project ancestors, by name.
-    fn family(&self, ci: usize) -> &[String] {
+    pub fn family(&self, ci: usize) -> &[String] {
         &self.families[ci]
     }
 
@@ -233,49 +233,77 @@ impl<'t> Index<'t> {
     }
 }
 
-/// `from .enums import Status` and `from pkg.enums import Status as S`: each
-/// name the file imports, and the files its module may be.
-fn imports(file: &SourceFile, files: &[SourceFile]) -> HashMap<String, Vec<usize>> {
+/// A name a file imports: the files of the module it comes from, the files
+/// it is when it is itself a module (`from . import views`), and its own name.
+#[derive(Clone, Default)]
+pub(super) struct Import {
+    pub files: Vec<usize>,
+    pub modules: Vec<usize>,
+    pub name: String,
+}
+
+/// `from .enums import Status`, `from pkg.enums import Status as S`,
+/// `from . import views` and `import pkg.views as views`: each name a file
+/// imports, and where it may come from.
+fn imports(file: &SourceFile, files: &[SourceFile]) -> HashMap<String, Import> {
     let src = file.text.as_str();
     let dir: Vec<&str> = file.rel.split('/').collect();
     let dir = &dir[..dir.len().saturating_sub(1)];
-    let mut out = HashMap::new();
-    walk(file.tree_root(), &mut |n| {
-        if n.kind() != "import_from_statement" {
-            return;
-        }
-        let Some(module) = n.child_by_field_name("module_name").map(|m| text(m, src)) else { return };
-        let dots = module.chars().take_while(|c| *c == '.').count();
-        let rest: Vec<&str> = module[dots..].split('.').filter(|p| !p.is_empty()).collect();
-        // A relative module is under this file's package; an absolute one ends a path.
-        let candidates: Vec<usize> = files
+    // The files a dotted module may be: relative to this file's package, or ending a path.
+    let find = |dots: usize, rest: &[&str]| -> Vec<usize> {
+        let want: String = if dots > 0 {
+            let base = &dir[..dir.len().saturating_sub(dots - 1)];
+            base.iter().copied().chain(rest.iter().copied()).collect::<Vec<_>>().join("/")
+        } else {
+            rest.join("/")
+        };
+        files
             .iter()
             .enumerate()
             .filter(|(_, f)| {
                 let path = f.rel.trim_end_matches(".py").trim_end_matches("/__init__");
-                if dots > 0 {
-                    let base = &dir[..dir.len().saturating_sub(dots - 1)];
-                    let want: Vec<&str> = base.iter().copied().chain(rest.iter().copied()).collect();
-                    path == want.join("/")
-                } else {
-                    let want = rest.join("/");
-                    path == want || path.ends_with(&format!("/{want}"))
-                }
+                !want.is_empty() && (path == want || dots == 0 && path.ends_with(&format!("/{want}")))
             })
             .map(|(i, _)| i)
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        for name in n.children_by_field_name("name", &mut n.walk()) {
-            let (imported, local) = match name.kind() {
-                "aliased_import" => (name.child_by_field_name("name"), name.child_by_field_name("alias")),
-                _ => (Some(name), Some(name)),
-            };
-            if let (Some(_), Some(local)) = (imported, local) {
-                out.insert(last(text(local, src)).to_string(), candidates.clone());
+            .collect()
+    };
+    let mut out = HashMap::new();
+    walk(file.tree_root(), &mut |n| match n.kind() {
+        "import_from_statement" => {
+            let Some(module) = n.child_by_field_name("module_name").map(|m| text(m, src)) else { return };
+            let dots = module.chars().take_while(|c| *c == '.').count();
+            let rest: Vec<&str> = module[dots..].split('.').filter(|p| !p.is_empty()).collect();
+            let from = find(dots, &rest);
+            for name in n.children_by_field_name("name", &mut n.walk()) {
+                let (imported, local) = match name.kind() {
+                    "aliased_import" => (name.child_by_field_name("name"), name.child_by_field_name("alias")),
+                    _ => (Some(name), Some(name)),
+                };
+                let (Some(imported), Some(local)) = (imported, local) else { continue };
+                let original = text(imported, src);
+                let sub: Vec<&str> = rest.iter().copied().chain(original.split('.')).collect();
+                let modules = find(dots, &sub);
+                if from.is_empty() && modules.is_empty() {
+                    continue;
+                }
+                out.insert(last(text(local, src)).to_string(), Import { files: from.clone(), modules, name: last(original).to_string() });
             }
         }
+        "import_statement" => {
+            for name in n.children_by_field_name("name", &mut n.walk()) {
+                let (dotted, local) = match name.kind() {
+                    "aliased_import" => (name.child_by_field_name("name"), name.child_by_field_name("alias")),
+                    _ => (Some(name), Some(name)),
+                };
+                let (Some(dotted), Some(local)) = (dotted, local) else { continue };
+                let parts: Vec<&str> = text(dotted, src).split('.').collect();
+                let modules = find(0, &parts);
+                if !modules.is_empty() {
+                    out.insert(text(local, src).to_string(), Import { files: vec![], modules, name: parts.last().unwrap_or(&"").to_string() });
+                }
+            }
+        }
+        _ => {}
     });
     out
 }
@@ -466,7 +494,7 @@ fn module_of(rel: &str) -> String {
 }
 
 /// The value of a keyword argument of a call.
-fn keyword<'t>(call: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
+pub(super) fn keyword<'t>(call: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
     keyword_arg_named(call, name, src).and_then(|a| a.child_by_field_name("value"))
 }
 

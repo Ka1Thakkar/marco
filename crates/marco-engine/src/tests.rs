@@ -1992,3 +1992,312 @@ def move(a: Address):
     assert!(!names.contains(&"Bag.status"), "a list of strings is not a state");
     assert!(m.transitions.iter().all(|t| t.trigger != "close"), "an object of unknown class takes no write on a str field");
 }
+
+#[test]
+fn python_flow_from_routes_tasks_and_schedules_to_writes() {
+    let models = r#"
+from enum import Enum
+
+class Status(str, Enum):
+    NEW = "new"
+    PAID = "paid"
+    SHIPPED = "shipped"
+    EXPIRED = "expired"
+
+class Order:
+    status: Status
+
+    def __init__(self):
+        self.status = Status.NEW
+
+    def pay(self):
+        self.status = Status.PAID
+
+    def ship(self):
+        self.status = Status.SHIPPED
+
+    def expire(self):
+        self.status = Status.EXPIRED
+"#;
+    let service = r#"
+from shop.models import Order
+
+class OrderService:
+    def pay(self, order: Order):
+        order.pay()
+        ship_order.delay(order.id)
+
+    def create(self):
+        return Order()
+
+def lookup(id):
+    return None
+
+@shared_task
+def ship_order(id):
+    order = Order()
+    order.ship()
+
+@app.task(name="orders.sweep")
+def sweep():
+    for o in []:
+        lookup(o)
+    expire_all()
+
+def expire_all():
+    Order().expire()
+"#;
+    let api = r#"
+from fastapi import APIRouter, Depends
+from shop.service import OrderService, expire_all
+
+router = APIRouter(prefix="/orders")
+
+@router.post("/{order_id}/pay")
+def pay(order_id: int, service: OrderService = Depends()):
+    service.pay(None)
+
+@router.post("/sweep")
+def sweep_now(background_tasks: BackgroundTasks):
+    background_tasks.add_task(expire_all)
+
+@router.api_route("/new", methods=["PUT", "POST"])
+def create(service: OrderService = Depends()):
+    return service.create()
+"#;
+    let main = r#"
+from fastapi import FastAPI
+from shop import api
+
+app = FastAPI()
+app.include_router(api.router, prefix="/api")
+"#;
+    let flask = r#"
+from flask import Blueprint
+from shop.service import expire_all
+
+bp = Blueprint("admin", __name__, url_prefix="/admin")
+
+@bp.route("/expire/<int:id>", methods=["POST"])
+def expire(id):
+    expire_all()
+"#;
+    let flask_app = r#"
+from flask import Flask
+from shop.admin import bp
+
+app = Flask(__name__)
+app.register_blueprint(bp, url_prefix="/v1")
+"#;
+    let views = r#"
+from django.views import View
+from shop.models import Order
+from shop.service import expire_all
+
+class ExpireView(View):
+    def post(self, request):
+        expire_all()
+
+def ship(request, pk):
+    from shop.service import OrderService
+    OrderService().pay(None)
+
+def cancel(request, pk, order: Order | None = None):
+    order.expire()
+
+def expire_one(request, pk):
+    order = get_object_or_404(Order, pk=pk)
+    order.expire()
+
+def expire_many(request):
+    for order in Order.objects.filter(status="paid"):
+        order.expire()
+"#;
+    let app_urls = r#"
+from django.urls import path
+from shop import views
+
+one = [
+    re_path(r"^cancel/$", views.cancel),
+    path("expire/", views.expire_one),
+]
+
+urlpatterns = [
+    path("expire/", views.ExpireView.as_view()),
+    path("<int:pk>/ship/", views.ship),
+    path("<int:pk>/", include(one)),
+]
+urlpatterns += [path("expire-all/", views.expire_many)]
+"#;
+    let root_urls = r#"
+from django.urls import include, path
+
+base = "shop/"
+
+urlpatterns = [path(f"{base}", include("shop.urls"))]
+"#;
+    let beat = r#"
+app.conf.beat_schedule = {
+    "sweep-every-hour": {"task": "orders.sweep", "schedule": crontab(minute=0)},
+}
+"#;
+    let g = index_sources(
+        &[
+            ("shop/models.py", models),
+            ("shop/service.py", service),
+            ("shop/api.py", api),
+            ("shop/main.py", main),
+            ("shop/admin.py", flask),
+            ("shop/web.py", flask_app),
+            ("shop/views.py", views),
+            ("shop/urls.py", app_urls),
+            ("site/urls.py", root_urls),
+            ("site/celery.py", beat),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(edge("serves", "endpoint:http:POST /api/orders/:order_id/pay", "shop/api.py:pay"), "router prefix under include_router: {all:#?}");
+    assert!(edge("serves", "endpoint:http:PUT /api/orders/new", "shop/api.py:create"), "api_route methods");
+    assert!(edge("calls", "shop/api.py:sweep_now", "shop/service.py:expire_all"), "a background task");
+    assert!(edge("calls", "shop/api.py:pay", "shop/service.py:pay"), "a Depends() parameter's class");
+    assert!(edge("calls", "shop/service.py:pay", "shop/models.py:pay"), "an annotated parameter");
+    assert!(edge("calls", "shop/service.py:create", "shop/models.py:__init__"), "a constructor that sets the state");
+    assert!(edge("requests", "shop/service.py:pay", "endpoint:topic:shop.service.ship_order"), ".delay queues the task");
+    assert!(edge("serves", "endpoint:topic:shop.service.ship_order", "shop/service.py:ship_order"), "@shared_task");
+    assert!(edge("calls", "shop/service.py:ship_order", "shop/models.py:ship"), "a local made from a class");
+    assert!(edge("serves", "endpoint:schedule:orders.sweep", "shop/service.py:sweep"), "a beat schedule: {all:#?}");
+    assert!(edge("calls", "shop/service.py:sweep", "shop/service.py:expire_all"));
+    assert!(edge("serves", "endpoint:http:POST /v1/expire/:id", "shop/admin.py:expire"), "register_blueprint's url_prefix replaces the blueprint's");
+    assert!(edge("serves", "endpoint:http:POST /shop/expire", "shop/views.py:post"), "a Django class view through include()");
+    assert!(edge("serves", "endpoint:http:* /shop/:pk/ship", "shop/views.py:ship"), "a Django function view");
+    assert!(edge("serves", "endpoint:http:* /shop/:pk/cancel", "shop/views.py:cancel"), "include() of a list, re_path anchors: {all:#?}");
+    assert!(edge("serves", "endpoint:http:* /shop/expire-all", "shop/views.py:expire_many"), "urlpatterns +=");
+    assert!(edge("calls", "shop/views.py:cancel", "shop/models.py:expire"), "an optional annotated parameter");
+    assert!(edge("calls", "shop/views.py:expire_one", "shop/models.py:expire"), "get_object_or_404");
+    assert!(edge("calls", "shop/views.py:expire_many", "shop/models.py:expire"), "a loop over a manager query");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("service.py:lookup")), "calls that reach no state are dropped");
+}
+
+#[test]
+fn python_flow_mounts_receivers_and_signatures() {
+    let models = r#"
+from enum import Enum
+
+class Status(Enum):
+    OPEN = "open"
+    DONE = "done"
+
+class Ticket:
+    status: Status
+
+    def finish(self):
+        self.status = Status.DONE
+
+    def reopen(self):
+        self.status = Status.OPEN
+"#;
+    let notes = r#"
+class Note:
+    def finish(self):
+        pass
+
+    def reopen(self):
+        pass
+"#;
+    let api = r#"
+from fastapi import APIRouter
+from shop.models import Ticket
+from shop.notes import Note
+
+parent = APIRouter(prefix="/api")
+child = APIRouter(prefix="/tickets")
+parent.include_router(child)
+
+@child.post("/{id}/done")
+def done(id):
+    t = Ticket()
+    t = Note()
+    t.finish()
+
+@child.post("/{id}/again")
+def again(id):
+    t = Note()
+    def inner():
+        t = Ticket()
+    t = Ticket()
+    t.reopen()
+"#;
+    let flask = r#"
+from flask import Blueprint, Flask
+from shop.models import Ticket
+
+bp = Blueprint("t", __name__, url_prefix="/default")
+plain = Blueprint("p", __name__, url_prefix="/plain")
+app = Flask(__name__)
+app.register_blueprint(bp, url_prefix="/custom")
+app.register_blueprint(plain)
+
+@bp.route("/close", methods=["POST"])
+def close():
+    Ticket().finish()
+
+@plain.route("/open", methods=["POST"])
+def reopen():
+    Ticket().reopen()
+"#;
+    let tasks = r#"
+from shop.models import Ticket
+
+@shared_task
+def close_later():
+    Ticket().finish()
+
+def plan():
+    return close_later.s()
+"#;
+    let urls = r#"
+from django.urls import include, path
+from shop import child_urls as child
+
+urlpatterns = [path("t/", include(child))]
+"#;
+    let child_urls = r#"
+from django.urls import path
+from shop.tasks import close_later
+
+def view(request):
+    close_later.delay()
+
+urlpatterns = [path("close/", view)]
+"#;
+    let g = index_sources(
+        &[
+            ("shop/models.py", models),
+            ("shop/notes.py", notes),
+            ("shop/api.py", api),
+            ("shop/flaskapp.py", flask),
+            ("shop/tasks.py", tasks),
+            ("shop/urls.py", urls),
+            ("shop/child_urls.py", child_urls),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /api/tickets/:id/done"), "nested mounts without a doubled slash: {all:#?}");
+    assert!(!edge("calls", "shop/api.py:done", "shop/models.py:finish"), "the last binding before the call wins");
+    assert!(edge("calls", "shop/api.py:again", "shop/models.py:reopen"), "a nested function's binding is its own");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /custom/close"), "a Flask mount prefix replaces the blueprint's: {all:#?}");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /plain/open"), "a Flask mount without a prefix keeps the blueprint's");
+    assert!(!edge("requests", "shop/tasks.py:plan", "endpoint:topic:shop.tasks.close_later"), "a signature is not a dispatch");
+    assert!(edge("requests", "shop/child_urls.py:view", "endpoint:topic:shop.tasks.close_later"), "include() of an imported module alias: {all:#?}");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:* /t/close"));
+}

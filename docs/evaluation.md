@@ -175,6 +175,8 @@ On Netflix Dispatch (`dd2837e8`, not a golden), resolving classes through `from 
 
 Python `str` fields named like a state (`status`, `job_state`, …; annotated `str`, a `CharField`, or a `Column(String)`) follow the Java rule: a machine `Class.field` whose states are the literals and string constants written, kept only with two or more values and a write that moves an existing object. Because such a field accepts any word, a write reaches it only when the written object's class is known (`self`, a typed parameter, a local made from the class). Both Python goldens are unchanged by it.
 
+Python flow links what starts a function to the writes it reaches: FastAPI and Flask route decorators under `APIRouter(prefix=)` or `Blueprint(url_prefix=)` and their `include_router`/`register_blueprint` mounts; Django `urlpatterns` from each root URLconf down through `include()` of modules and lists, with prefixes held in module-level strings and f-strings; Celery tasks, the `.delay`/`.apply_async`/`send_task` calls that queue them, and beat and APScheduler schedules; and calls resolved through `self`, imports, annotated parameters (`Depends()`, `X | None`), constructors, `X.objects` queries, `get_object_or_404` and background hand-offs such as `background_tasks.add_task`. Scores do not change, since the goldens score states and transitions. On healthchecks the ping routes now reach `Check.ping`, and on Dispatch 290 FastAPI routes resolve with their nested prefixes, six of which reach a state write, mostly through `add_task` hand-offs. Dispatch's own `@scheduler.add` jobs are not read.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08
