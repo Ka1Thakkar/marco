@@ -148,6 +148,11 @@ impl Facts {
         self.writes.get(&(file, range))
     }
 
+    /// Name the code in `range` as an entry point, unless a recognizer already did.
+    pub fn add_entry(&mut self, file: usize, range: Range, name: String) {
+        self.entries.entry(file).or_default().entry(range).or_insert(name);
+    }
+
     /// Every write context: file, document byte range, context.
     pub fn writes(&self) -> impl Iterator<Item = (usize, Range, &WriteContext)> {
         self.writes.iter().map(|((file, range), ctx)| (*file, *range, ctx))

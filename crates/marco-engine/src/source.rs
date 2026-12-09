@@ -32,6 +32,13 @@ impl SourceFile {
     }
 }
 
+/// A file kept as text because marco reads it without a TypeScript parse tree
+/// (Prisma schemas, Rust sources with Tauri commands).
+pub(crate) struct TextFile {
+    pub rel: String,
+    pub text: String,
+}
+
 /// A loaded workspace: source files plus the npm packages its manifests depend on.
 pub(crate) struct Workspace {
     pub files: Vec<SourceFile>,
@@ -39,7 +46,9 @@ pub(crate) struct Workspace {
     pub npm_dependencies: BTreeSet<String>,
     pub has_package_json: bool,
     /// Schema files in other languages (`*.prisma`).
-    pub schemas: Vec<crate::prisma::SchemaFile>,
+    pub schemas: Vec<TextFile>,
+    /// Rust files that may declare Tauri commands.
+    pub rust: Vec<TextFile>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -49,6 +58,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut npm_dependencies = BTreeSet::new();
     let mut has_package_json = false;
     let mut schemas = Vec::new();
+    let mut rust = Vec::new();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
         let path = entry.path();
@@ -63,7 +73,15 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
         if ext == "prisma" && !is_excluded(&rel) {
             if let Ok(text) = std::fs::read_to_string(path) {
-                schemas.push(crate::prisma::SchemaFile { rel, text });
+                schemas.push(TextFile { rel, text });
+            }
+            continue;
+        }
+        if ext == "rs" && !is_excluded(&rel) && !rel.starts_with("target/") && !rel.contains("/target/") {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && text.contains("command")
+            {
+                rust.push(TextFile { rel, text });
             }
             continue;
         }
@@ -78,7 +96,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(Workspace { files, npm_dependencies, has_package_json, schemas })
+    rust.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

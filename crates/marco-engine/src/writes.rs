@@ -92,6 +92,14 @@ pub(crate) fn is_initializer(node: Node) -> bool {
     false
 }
 
+/// True when a call is given a function anywhere in its arguments.
+fn wraps_function(call: Node) -> bool {
+    let Some(args) = call.child_by_field_name("arguments") else { return false };
+    let mut found = false;
+    walk(args, &mut |n| found |= is_function(n) || n.kind() == "method_definition");
+    found
+}
+
 /// A readable name for the code that performs a write: the chain of named
 /// enclosing functions, with entry points named by recognizers
 /// (`mutation:setStatus`, `fetchBooks.pending`) in place of anonymous code.
@@ -116,8 +124,10 @@ pub(crate) fn trigger_name(node: Node, src: &str, entries: &BTreeMap<(usize, usi
                 n.child_by_field_name("name").map(|x| text(x, src).to_string())
             }
             "variable_declarator" => {
-                let value = n.child_by_field_name("value");
-                let is_fn = value.map(|v| is_function(v) || v.kind() == "call_expression").unwrap_or(false);
+                // `const add = mutation({ handler })` and `const useStore = create((set) => ...)`
+                // wrap a function; `const books = useQuery(...)` names a value.
+                let value = n.child_by_field_name("value").map(unwrap_expr);
+                let is_fn = value.is_some_and(|v| is_function(v) || (v.kind() == "call_expression" && wraps_function(v)));
                 if is_fn { n.child_by_field_name("name").filter(|x| x.kind() == "identifier").map(|x| text(x, src).to_string()) } else { None }
             }
             "pair" => {
@@ -930,6 +940,11 @@ pub(crate) fn collect_writes(
             let mut candidates: Vec<(usize, Vec<String>)> = Vec::new();
             for (di, d) in domains.iter().enumerate() {
                 if d.explicit || !d.holders.iter().any(|h| h.field == raw.field) {
+                    continue;
+                }
+                // A component's local state changes only through its setter, never
+                // through an object elsewhere that happens to share the field.
+                if raw.holder.is_none() && d.holders.iter().all(|h| h.local) {
                     continue;
                 }
                 // A state variable's writes belong only to its own holder.

@@ -314,14 +314,24 @@
           "const": "handles"
         },
         {
-          "description": "Client call to an endpoint.",
+          "description": "Code that calls an endpoint in another layer: a client request, a\nConvex `api.x.y` reference, an IPC or Tauri `invoke`.",
           "type": "string",
           "const": "requests"
         },
         {
-          "description": "Endpoint implementation.",
+          "description": "From an endpoint to the function that handles it.",
           "type": "string",
           "const": "serves"
+        },
+        {
+          "description": "From a UI component to the function one of its events runs\n(`onClick={save}`); the event is the `event` attribute.",
+          "type": "string",
+          "const": "triggers"
+        },
+        {
+          "description": "Between two state domains that declare the same states in different\nlayers (a database validator and the TypeScript type the client uses).",
+          "type": "string",
+          "const": "mirrors"
         },
         {
           "description": "A holder's type, or a domain used by a holder.",

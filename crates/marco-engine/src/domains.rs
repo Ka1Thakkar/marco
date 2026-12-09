@@ -549,12 +549,12 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                         match f {
                             ZodField::Values(values, pair) => {
                                 let mut d = new_domain(&format!("{prefix}{owner}.{field}"), Realm::Typescript, values, loc(file, pair));
-                                d.holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None });
+                                d.holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None, local: false });
                                 domains.push(d);
                             }
                             ZodField::Named(schema, pair) => {
                                 if let Some(&idx) = named.get(&schema) {
-                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None });
+                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None, local: false });
                                 }
                             }
                         }
@@ -563,7 +563,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 // `useState<Status>(...)` or `useState<"a" | "b">(...)`.
                 let Some(state) = use_state(node, src) else { return };
                 let Some(ty) = state.ty else { return };
-                let holder = Holder { owner: state.owner.clone(), field: state.value.clone(), location: loc(file, node), default: None };
+                let holder = Holder { owner: state.owner.clone(), field: state.value.clone(), location: loc(file, node), default: None, local: true };
                 if ty.kind() == "type_identifier"
                     && let Some(&idx) = named.get(text(ty, src))
                 {
@@ -578,7 +578,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let Some(table) = enclosing_table(node, src) else { return };
                 let (Some(key), Some(value)) = (node.child_by_field_name("key"), node.child_by_field_name("value")) else { return };
                 let field = property_name(key, src);
-                let holder = Holder { owner: table.clone(), field: field.clone(), location: loc(file, node), default: None };
+                let holder = Holder { owner: table.clone(), field: field.clone(), location: loc(file, node), default: None, local: false };
                 let value = unwrap_expr(value);
                 // `status: readingStatus` or `status: v.optional(readingStatus)`
                 let ident = if value.kind() == "identifier" {
@@ -605,7 +605,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let alias = text(alias, src).to_string();
                 for (field, values, prop) in discriminated_fields(value, src) {
                     let mut d = new_domain(&format!("{}{alias}.{field}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node));
-                    d.holders.push(Holder { owner: alias.clone(), field, location: loc(file, prop), default: None });
+                    d.holders.push(Holder { owner: alias.clone(), field, location: loc(file, prop), default: None, local: false });
                     domains.push(d);
                 }
             }
@@ -616,7 +616,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let (Some(name), Some(ty)) = (node.child_by_field_name("name"), node.child_by_field_name("type")) else { return };
                 let field = property_name(name, src);
                 let owner = enclosing_type_name(node, src);
-                let holder = Holder { owner: owner.clone(), field: field.clone(), location: loc(file, node), default: decorator_default(node, src) };
+                let holder = Holder { owner: owner.clone(), field: field.clone(), location: loc(file, node), default: decorator_default(node, src), local: false };
                 let inner = ty.named_child(0);
                 if let Some(idx) = inner.filter(|t| t.kind() == "type_identifier").and_then(|t| named.get(text(t, src)).copied()) {
                     domains[idx].holders.push(holder);

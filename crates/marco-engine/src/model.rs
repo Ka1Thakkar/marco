@@ -28,6 +28,8 @@ pub(crate) struct Holder {
     /// The value a new record gets when a create leaves the field out: a
     /// column default (`@default(DRAFT)`, `@Column({ default: "open" })`).
     pub default: Option<String>,
+    /// A variable local to a component (`useState`): only its own setter writes it.
+    pub local: bool,
 }
 
 #[derive(Debug, Clone)]

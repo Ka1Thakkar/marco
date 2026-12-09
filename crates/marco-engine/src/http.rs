@@ -104,6 +104,13 @@ fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
     value
 }
 
+/// A string known without running code: a literal, or a `const` (followed
+/// through other constants and concatenation) that resolves fully.
+pub(crate) fn static_string(n: Node<'_>, src: &str) -> Option<String> {
+    let v = value(n, src, 0);
+    (!v.contains('{')).then_some(v)
+}
+
 /// Unknown interpolation names are retained; arbitrary expressions are {?}.
 fn value(n: Node<'_>, src: &str, depth: usize) -> String {
     if depth > 16 {

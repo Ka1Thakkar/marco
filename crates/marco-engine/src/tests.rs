@@ -431,7 +431,7 @@ fn http_clients_resolve_routes_and_keep_callsite_provenance() {
     assert_eq!(route("PATCH /api/books/{id}").provenance.confidence, Confidence::Medium);
     assert_eq!(route("GET {?}").provenance.confidence, Confidence::Low);
     assert_eq!(route("GET https://example.com/v1/books/{id}").provenance.rule.as_deref(), Some("http/axios"));
-    assert!(crate::export::markdown(&g, false).contains("## HTTP calls"));
+    assert!(crate::export::markdown(&g, false).contains("## Calls across layers"));
 }
 
 #[test]
@@ -941,4 +941,156 @@ fn typeorm_column_default_and_repository_writes() {
     assert_eq!(create.provenance.rule.as_deref(), Some("typeorm/create"));
     let done = m.transitions.iter().find(|t| t.to == vec!["completed".to_string()]).expect("update");
     assert_eq!((done.kind, done.trigger.as_str()), (marco_graph::WriteKind::Update, "registerCartCompletion"));
+}
+
+fn edges<'a>(g: &'a Graph, kind: marco_graph::EdgeKind) -> Vec<(&'a str, &'a str)> {
+    g.edges.iter().filter(|e| e.kind == kind).map(|e| (e.from.as_str(), e.to.as_str())).collect()
+}
+
+#[test]
+fn convex_references_link_to_their_functions() {
+    let server = r#"
+        import { mutation, query } from "./_generated/server";
+        import { v } from "convex/values";
+        export const list = query({ args: {}, handler: async (ctx) => ctx.db.query("books").collect() });
+        export const setStatus = mutation({
+            args: { id: v.id("books"), status: v.union(v.literal("unread"), v.literal("read")) },
+            handler: async (ctx, args) => { await ctx.db.patch(args.id, { status: args.status }); },
+        });
+    "#;
+    let schema = r#"
+        import { defineSchema, defineTable } from "convex/server";
+        import { v } from "convex/values";
+        export default defineSchema({ books: defineTable({ status: v.union(v.literal("unread"), v.literal("read")) }) });
+    "#;
+    let client = r#"
+        import { useMutation, useQuery } from "convex/react";
+        import { api } from "../convex/_generated/api";
+        export type BookStatus = "unread" | "read";
+        export function Shelf() {
+            const books = useQuery(api.books.list);
+            const setStatus = useMutation(api.books.setStatus);
+            const [filter, setFilter] = useState<BookStatus>("unread");
+            return null;
+        }
+        export const reference = () => makeFunctionReference("books:list");
+        export const unrelated = () => format("time:hours");
+    "#;
+    let g = index_sources(&[("convex/books.ts", server), ("convex/schema.ts", schema), ("src/Shelf.tsx", client)], &["convex"]).unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:src/Shelf.tsx:Shelf", "endpoint:convex:books.setStatus")), "{requests:?}");
+    assert!(requests.contains(&("fn:src/Shelf.tsx:Shelf", "endpoint:convex:books.list")));
+    assert!(requests.contains(&("fn:src/Shelf.tsx:reference", "endpoint:convex:books.list")), "{requests:?}");
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(serves.contains(&("endpoint:convex:books.setStatus", "fn:convex/books.ts:mutation:setStatus > handler")), "{serves:?}");
+    // The handler is the same node the write comes from.
+    let writes = edges(&g, marco_graph::EdgeKind::Writes);
+    assert!(writes.iter().any(|(from, _)| *from == "fn:convex/books.ts:mutation:setStatus > handler"), "{writes:?}");
+    // The client's union mirrors the table's validator.
+    let mirrors = edges(&g, marco_graph::EdgeKind::Mirrors);
+    assert_eq!(mirrors.len(), 1, "{mirrors:?}");
+}
+
+#[test]
+fn http_calls_link_to_declared_routes() {
+    let index = r#"
+        import express from "express";
+        import books from "./routes/books";
+        const app = express();
+        app.use("/api", books);
+    "#;
+    let routes = r#"
+        import { Router } from "express";
+        const router = Router();
+        router.get("/books/:id", async (req, res) => { res.json({}); });
+        router.post("/books/:id/finish", finish);
+        async function finish(req, res) { book.status = "read"; }
+        export default router;
+    "#;
+    let next = r#"
+        export async function GET(request: Request) { return Response.json([]); }
+    "#;
+    let client = r#"
+        import axios from "axios";
+        export async function load(id: string) { return axios.get(`/api/books/${id}`); }
+        export async function done(id: string) { return axios.post(`/api/books/${id}/finish`, {}); }
+        export async function shelves() { return fetch("https://example.com/api/shelves?all=1"); }
+        export async function unknown() { return fetch("/api/nowhere"); }
+    "#;
+    let g = index_sources(
+        &[("server/index.ts", index), ("server/routes/books.ts", routes), ("web/app/api/shelves/route.ts", next), ("web/client.ts", client)],
+        &["express", "axios"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:web/client.ts:load", "endpoint:http:GET /api/books/:id")), "{requests:?}");
+    assert!(requests.contains(&("fn:web/client.ts:done", "endpoint:http:POST /api/books/:id/finish")));
+    assert!(requests.contains(&("fn:web/client.ts:shelves", "endpoint:http:GET /api/shelves")));
+    assert!(requests.contains(&("fn:web/client.ts:unknown", "endpoint:http:GET /api/nowhere")), "unmatched calls keep their own endpoint");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(serves.contains(&("endpoint:http:GET /api/books/:id", "fn:server/routes/books.ts:GET /api/books/:id")), "{serves:?}");
+    assert!(serves.contains(&("endpoint:http:POST /api/books/:id/finish", "fn:server/routes/books.ts:finish")));
+    assert!(serves.contains(&("endpoint:http:GET /api/shelves", "fn:web/app/api/shelves/route.ts:GET")));
+    // A client call is not a route: `axios.post(url, {})` names no handler.
+    assert!(!g.nodes.iter().any(|n| n.id.starts_with("endpoint:http:POST /api/books/{id}")));
+}
+
+#[test]
+fn ipc_tauri_and_trpc_link_across_processes() {
+    let main = r#"
+        import { ipcMain } from "electron";
+        const SAVE = "notes:save";
+        ipcMain.handle(SAVE, async (_event, note) => { note.state = "saved"; });
+    "#;
+    let preload = r#"
+        import { ipcRenderer } from "electron";
+        export function save(note) { return ipcRenderer.invoke("notes:save", note); }
+        export function dynamic(channel) { return ipcRenderer.invoke(channel); }
+    "#;
+    let rust = r#"
+        /// Opens a book.
+        #[tauri::command]
+        #[allow(unused)]
+        pub async fn open_book(path: String) -> Result<(), String> { Ok(()) }
+        fn helper() {}
+    "#;
+    let ui = r#"
+        import { invoke } from "@tauri-apps/api/core";
+        export async function open(path: string) { await invoke("open_book", { path }); }
+        export async function missing() { await invoke("not_a_command"); }
+    "#;
+    let router = r#"
+        import { createTRPCRouter, publicProcedure } from "../trpc";
+        export const booksRouter = createTRPCRouter({
+            finish: publicProcedure.input(z.string()).mutation(async ({ input }) => { return input; }),
+        });
+        export const appRouter = createTRPCRouter({ books: booksRouter });
+    "#;
+    let page = r#"
+        import { api } from "~/trpc/react";
+        export function Finish() { const m = api.books.finish.useMutation(); return null; }
+    "#;
+    let g = index_sources(
+        &[
+            ("desktop/main.ts", main),
+            ("desktop/preload.ts", preload),
+            ("src-tauri/src/lib.rs", rust),
+            ("src/open.ts", ui),
+            ("server/api/root.ts", router),
+            ("app/Finish.tsx", page),
+        ],
+        &["electron", "@tauri-apps/api", "@trpc/server"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(requests.contains(&("fn:desktop/preload.ts:save", "endpoint:ipc:notes:save")), "{requests:?}");
+    assert!(serves.contains(&("endpoint:ipc:notes:save", "fn:desktop/main.ts:ipc:notes:save")), "{serves:?}");
+    assert!(requests.contains(&("fn:src/open.ts:open", "endpoint:tauri:open_book")));
+    assert!(serves.contains(&("endpoint:tauri:open_book", "fn:src-tauri/src/lib.rs:open_book")));
+    assert!(!requests.iter().any(|(_, to)| to.contains("not_a_command") || to.ends_with(":ipc:")));
+    assert!(requests.contains(&("fn:app/Finish.tsx:Finish", "endpoint:trpc:books.finish")));
+    assert!(serves.iter().any(|(from, _)| *from == "endpoint:trpc:books.finish"), "{serves:?}");
+    assert!(!g.nodes.iter().any(|n| n.id == "endpoint:tauri:helper"));
 }

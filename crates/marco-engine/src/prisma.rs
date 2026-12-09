@@ -9,10 +9,7 @@ use marco_graph::Location;
 use crate::model::{Domain, Holder, Realm};
 
 /// A schema file, kept as text; it is not TypeScript.
-pub(crate) struct SchemaFile {
-    pub rel: String,
-    pub text: String,
-}
+pub(crate) type SchemaFile = crate::source::TextFile;
 
 struct Block<'a> {
     kind: &'a str,
@@ -95,6 +92,7 @@ pub(crate) fn domains(schemas: &[SchemaFile]) -> Vec<Domain> {
                         field: field.to_string(),
                         location: Location { file: s.rel.clone(), line: *line, column: *column },
                         default,
+                        local: false,
                     });
                 }
             }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Version of the graph format. Bump the minor version for additive changes.
-pub const SCHEMA_VERSION: &str = "0.1";
+pub const SCHEMA_VERSION: &str = "0.2";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -136,10 +136,17 @@ pub enum EdgeKind {
     Emits,
     /// Topic consumer.
     Handles,
-    /// Client call to an endpoint.
+    /// Code that calls an endpoint in another layer: a client request, a
+    /// Convex `api.x.y` reference, an IPC or Tauri `invoke`.
     Requests,
-    /// Endpoint implementation.
+    /// From an endpoint to the function that handles it.
     Serves,
+    /// From a UI component to the function one of its events runs
+    /// (`onClick={save}`); the event is the `event` attribute.
+    Triggers,
+    /// Between two state domains that declare the same states in different
+    /// layers (a database validator and the TypeScript type the client uses).
+    Mirrors,
     /// A holder's type, or a domain used by a holder.
     TypeOf,
     PersistsTo,

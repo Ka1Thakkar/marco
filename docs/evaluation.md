@@ -138,6 +138,8 @@ After column defaults become initial states (Prisma `@default`, decorator `defau
 | --- | --- | --- | --- | --- |
 | medusa | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 80.00% | 100.00% / 80.00% |
 
+Flow slice 2 (links across layers) also changed trigger naming: a `const x = call(...)` names a function only when the call is given one (`mutation({ handler })`), and anonymous route handlers are named by their route (`POST /login`). Named that way, Actual's sync-server response bodies (`res.send({ status: "error" })`) showed up as separate false triggers on a component's `useState`, so a component's local state now changes only through its own setter. Actual's triggers go from 33.33% to 85.71% precision; the other five repositories are unchanged.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

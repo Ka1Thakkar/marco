@@ -1,0 +1,923 @@
+//! Links across layers: code in one layer that calls code running in another.
+//! A client references an endpoint (`requests`), and the endpoint is handled by
+//! a function (`serves`), so a flow can be followed from a button in the UI to
+//! the backend function that writes a state.
+//!
+//! Endpoints come from what the server side declares, never from guesses:
+//! Convex functions (`api.books.add`), HTTP routes (Express-style routers,
+//! Next.js route files, Convex `http.route`), Electron IPC channels, Tauri
+//! commands and tRPC procedures. Names must be static (a literal or a `const`);
+//! anything computed at runtime is left unlinked.
+//!
+//! Discovery runs before writes are collected, so anonymous handlers
+//! (`app.post("/books", async (req) => ...)`) get entry names (`POST /books`)
+//! that the writes inside them share.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
+use serde_json::{Value, json};
+use tree_sitter::Node;
+
+use crate::callers::CallIndex;
+use crate::flow::owner;
+use crate::http::static_string;
+use crate::model::Domain;
+use crate::recognize::Facts;
+use crate::source::{SourceFile, TextFile};
+use crate::syntax::{is_function, loc, named_children, property_name, string_value, text, unwrap_expr, walk};
+
+type Range = (usize, usize);
+
+const CONVEX_KINDS: [&str; 7] = ["query", "mutation", "action", "internalQuery", "internalMutation", "internalAction", "httpAction"];
+const HTTP_METHODS: [&str; 6] = ["get", "post", "put", "patch", "delete", "all"];
+const NEXT_METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+const TRPC_CLIENT: [&str; 17] = [
+    "useQuery",
+    "useSuspenseQuery",
+    "useInfiniteQuery",
+    "useSuspenseInfiniteQuery",
+    "useMutation",
+    "useSubscription",
+    "query",
+    "mutate",
+    "mutation",
+    "subscribe",
+    "fetch",
+    "prefetch",
+    "ensureData",
+    "invalidate",
+    "queryOptions",
+    "mutationOptions",
+    "infiniteQueryOptions",
+];
+
+/// Where an endpoint's handler is: code inside it (a function body or the
+/// entry's scope), in a source file, or a Rust function.
+#[derive(Clone)]
+enum Handler {
+    Code { file: usize, at: Range },
+    Rust { id: String, name: String, location: Location },
+}
+
+struct Endpoint {
+    id: String,
+    name: String,
+    protocol: &'static str,
+    location: Location,
+    attrs: BTreeMap<String, Value>,
+    handler: Option<Handler>,
+}
+
+struct Request {
+    file: usize,
+    at: Range,
+    endpoint: String,
+    /// The call that makes the request (`useMutation`, `ipcRenderer.invoke`).
+    via: String,
+    confidence: Confidence,
+}
+
+/// An HTTP route a server declares.
+struct Route {
+    method: String,
+    path: Vec<String>,
+    endpoint: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Links {
+    endpoints: BTreeMap<String, Endpoint>,
+    requests: Vec<Request>,
+    routes: Vec<Route>,
+}
+
+/// Find endpoints and the code that requests them, and name anonymous handlers
+/// as entries in `facts`.
+pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Facts, calls: &CallIndex) -> Links {
+    let mut links = Links::default();
+    let mut entries: Vec<(usize, Range, String)> = Vec::new();
+    convex_functions(files, facts, &mut links);
+    convex_references(files, &mut links);
+    http_routes(files, calls, &mut links, &mut entries);
+    next_routes(files, &mut links);
+    ipc(files, calls, &mut links, &mut entries);
+    tauri(files, rust, &mut links);
+    trpc(files, &mut links, &mut entries);
+    for (file, range, name) in entries {
+        facts.add_entry(file, range, name);
+    }
+    links
+}
+
+fn endpoint(links: &mut Links, protocol: &'static str, key: &str, name: String, location: Location, attrs: BTreeMap<String, Value>, handler: Option<Handler>) -> String {
+    let id = format!("endpoint:{protocol}:{key}");
+    links.endpoints.entry(id.clone()).or_insert(Endpoint { id: id.clone(), name, protocol, location, attrs, handler });
+    id
+}
+
+/// The handler of a function-valued argument: its own body, or the function an
+/// identifier names (in this file or through a relative import).
+fn handler_of(file: usize, arg: Node, calls: &CallIndex) -> Option<Handler> {
+    let arg = unwrap_expr(arg);
+    if is_function(arg) {
+        let body = arg.child_by_field_name("body").unwrap_or(arg);
+        return Some(Handler::Code { file, at: (body.start_byte(), body.end_byte()) });
+    }
+    if matches!(arg.kind(), "identifier" | "member_expression") {
+        let (f, node) = calls.function_for(file, arg)?;
+        let body = node.child_by_field_name("body").unwrap_or(node);
+        return Some(Handler::Code { file: f, at: (body.start_byte(), body.end_byte()) });
+    }
+    None
+}
+
+fn args(call: Node) -> Vec<Node> {
+    call.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
+}
+
+/// `receiver.method(...)`: the receiver's text and the method name.
+fn method_call<'t>(call: Node<'t>, src: &'t str) -> Option<(Node<'t>, &'t str)> {
+    let f = call.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
+    Some((f.child_by_field_name("object")?, text(f.child_by_field_name("property")?, src)))
+}
+
+/// The module an imported name comes from (`import { invoke } from "@tauri-apps/api/core"`).
+fn import_source(file: &SourceFile, name: &str) -> Option<String> {
+    let src = file.text.as_str();
+    let mut found = None;
+    for stmt in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "import_statement") {
+        let binds = named_children(stmt).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children).any(|c| match c.kind() {
+            "identifier" => text(c, src) == name,
+            "namespace_import" => named_children(c).last().is_some_and(|i| text(*i, src) == name),
+            "named_imports" => named_children(c)
+                .iter()
+                .any(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")).is_some_and(|v| text(v, src) == name)),
+            _ => false,
+        });
+        if binds {
+            found = stmt.child_by_field_name("source").and_then(|s| string_value(s, src));
+        }
+    }
+    found
+}
+
+/// The enclosing call's callee, shown as how a reference is used (`useQuery`).
+fn via(node: Node, src: &str) -> String {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == "call_expression"
+            && let Some(f) = n.child_by_field_name("function")
+        {
+            return crate::syntax::one_line(text(f, src), 40);
+        }
+        if is_function(n) || n.kind().ends_with("statement") {
+            break;
+        }
+        cur = n.parent();
+    }
+    String::new()
+}
+
+// Convex ----------------------------------------------------------------------
+
+fn imports(file: &SourceFile) -> Vec<String> {
+    let src = file.text.as_str();
+    named_children(file.tree_root())
+        .into_iter()
+        .filter(|n| n.kind() == "import_statement")
+        .filter_map(|n| n.child_by_field_name("source").and_then(|s| string_value(s, src)))
+        .collect()
+}
+
+/// Convex functions folders: where the generated code lives, found from the
+/// files that import `./_generated/server` (or `../_generated/server`).
+fn convex_roots(files: &[SourceFile]) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    for file in files {
+        for import in imports(file).into_iter().filter(|s| s.starts_with('.') && s.ends_with("_generated/server")) {
+            let mut root: Vec<&str> = file.rel.split('/').collect();
+            root.pop();
+            let ok = import.trim_end_matches("_generated/server").split('/').all(|part| match part {
+                ".." => root.pop().is_some(),
+                "." | "" => true,
+                _ => false,
+            });
+            if ok {
+                roots.insert(root.join("/"));
+            }
+        }
+    }
+    roots
+}
+
+/// The Convex module path of a file in a functions folder (`convex/books.ts` -> `books`).
+fn convex_module(file: &SourceFile, roots: &BTreeSet<String>) -> Option<String> {
+    let root = roots.iter().filter(|r| r.is_empty() || file.rel.starts_with(&format!("{r}/"))).max_by_key(|r| r.len())?;
+    let rel = file.rel[root.len()..].trim_start_matches('/');
+    let module = rel.rsplit_once('.').map(|(m, _)| m).unwrap_or(rel);
+    (!module.is_empty()).then(|| module.to_string())
+}
+
+fn convex_functions(files: &[SourceFile], facts: &Facts, links: &mut Links) {
+    let roots = convex_roots(files);
+    for (fi, file) in files.iter().enumerate() {
+        let Some(module) = convex_module(file, &roots) else { continue };
+        for ((a, b), name) in facts.entries_for(fi) {
+            let Some((kind, function)) = name.split_once(':') else { continue };
+            if !CONVEX_KINDS.contains(&kind) {
+                continue;
+            }
+            let Some(scope) = file.tree_root().descendant_for_byte_range(a, b) else { continue };
+            let key = format!("{}.{function}", module.replace('/', "."));
+            let attrs = BTreeMap::from([("kind".into(), json!(kind))]);
+            // The function given to the wrapper (`handler: async (ctx) => ...`), where
+            // writes inside are attributed; the whole declaration if there is none.
+            let src = file.text.as_str();
+            let mut functions = Vec::new();
+            walk(scope, &mut |n| {
+                if is_function(n) {
+                    let named_handler = n.parent().is_some_and(|p| {
+                        p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == "handler")
+                    });
+                    functions.push((!named_handler, n.start_byte(), n));
+                }
+            });
+            functions.sort_by_key(|(not_handler, start, _)| (*not_handler, *start));
+            let at = functions.first().map(|(_, _, f)| f.child_by_field_name("body").unwrap_or(*f)).map(|b| (b.start_byte(), b.end_byte()));
+            let handler = Handler::Code { file: fi, at: at.unwrap_or((a, b)) };
+            endpoint(links, "convex", &key, format!("api.{key}"), loc(file, scope), attrs, Some(handler));
+        }
+    }
+}
+
+/// `api.books.add` and `internal.books.add`, imported from Convex's generated
+/// API, and the string form `"books:add"` (`makeFunctionReference("books:add")`,
+/// `client.mutation("books:add")`) when it names a function the server declares.
+fn convex_references(files: &[SourceFile], links: &mut Links) {
+    let any_convex = links.endpoints.keys().any(|k| k.starts_with("endpoint:convex:"));
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        let roots: Vec<&str> =
+            ["api", "internal"].into_iter().filter(|r| import_source(file, r).is_some_and(|s| s.contains("_generated/api"))).collect();
+        if any_convex {
+            walk(file.tree_root(), &mut |n| {
+                if n.kind() != "string" || n.parent().is_none_or(|p| p.kind() != "arguments") {
+                    return;
+                }
+                let Some((module, function)) = string_value(n, src).and_then(|s| s.split_once(':').map(|(m, f)| (m.to_string(), f.to_string()))) else {
+                    return;
+                };
+                let id = format!("endpoint:convex:{}.{function}", module.replace('/', "."));
+                if links.endpoints.contains_key(&id) {
+                    links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
+                }
+            });
+        }
+        if roots.is_empty() {
+            continue;
+        }
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "member_expression" || n.parent().is_some_and(|p| p.kind() == "member_expression") {
+                return;
+            }
+            let path = text(n, src);
+            let mut parts = path.split('.');
+            if !parts.next().is_some_and(|r| roots.contains(&r)) {
+                return;
+            }
+            let key: Vec<&str> = parts.collect();
+            if key.len() < 2 || key.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')) {
+                return;
+            }
+            let id = format!("endpoint:convex:{}", key.join("."));
+            if links.endpoints.contains_key(&id) {
+                links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: via(n, src), confidence: Confidence::High });
+            }
+        });
+    }
+}
+
+// HTTP routes -----------------------------------------------------------------
+
+/// Split a route or URL path into segments; `:id`, `[id]` and `{id}` become `:`.
+fn segments(path: &str) -> Vec<String> {
+    path.split('/').filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+/// The path of a client URL: scheme and host, query and fragment removed, and a
+/// leading unresolved base (`{API_URL}/books`) dropped.
+fn client_path(url: &str) -> Option<Vec<String>> {
+    let mut rest = url;
+    if let Some((_, after)) = rest.split_once("://") {
+        rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
+    } else if let Some(after) = rest.strip_prefix("//") {
+        rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let mut parts = segments(rest);
+    if !rest.starts_with('/') {
+        // `{base}/books`: only an unresolved base may come before the first slash.
+        if !parts.first().is_some_and(|p| p.starts_with('{') && p.ends_with('}')) {
+            return None;
+        }
+        parts.remove(0);
+    }
+    Some(parts)
+}
+
+/// How well a client path fits a route: the number of literal segments that
+/// match exactly, or `None` when it does not fit.
+fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
+    let mut exact = 0;
+    let mut certain = true;
+    for (i, r) in route.iter().enumerate() {
+        if r.starts_with(':') && r.ends_with('*') {
+            return (client.len() > i).then_some((exact, false));
+        }
+        let c = client.get(i)?;
+        if r.starts_with(':') {
+            continue;
+        }
+        if c.contains('{') {
+            certain = false;
+        } else if c == r {
+            exact += 1;
+        } else {
+            return None;
+        }
+    }
+    (route.len() == client.len()).then_some((exact, certain))
+}
+
+/// `/books/[id]` -> `/books/:id`; `[...slug]` -> `:slug*`; `(group)` and `@slot` folders vanish.
+fn next_path(dir: &str) -> String {
+    let mut out = String::new();
+    for part in dir.split('/').filter(|p| !p.is_empty()) {
+        if (part.starts_with('(') && part.ends_with(')')) || part.starts_with('@') {
+            continue;
+        }
+        out.push('/');
+        let inner = part.trim_start_matches('[').trim_end_matches(']');
+        if part.starts_with('[') {
+            match inner.strip_prefix("...") {
+                Some(rest) => out.push_str(&format!(":{rest}*")),
+                None => out.push_str(&format!(":{inner}")),
+            }
+        } else {
+            out.push_str(part);
+        }
+    }
+    if out.is_empty() { "/".into() } else { out }
+}
+
+fn add_route(links: &mut Links, method: &str, path: &str, location: Location, handler: Option<Handler>, framework: &str) {
+    let method = method.to_ascii_uppercase();
+    let method = if method == "ALL" { "*".to_string() } else { method };
+    let route = format!("{method} {path}");
+    let attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
+    let id = endpoint(links, "http", &route, route.clone(), location, attrs, handler);
+    links.routes.push(Route { method, path: segments(path), endpoint: id });
+}
+
+/// Express-style routers (Express, Fastify, Hono, Koa Router): `app.get("/x", handler)`,
+/// with prefixes from `app.use("/api", router)`. A route must name a handler
+/// function, which tells it apart from a client call such as `axios.get("/x", config)`.
+fn http_routes(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+    // Prefixes: a router mounted from another module applies to every route in
+    // that module; a local router only to routes registered on its own name.
+    let mut file_prefix: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    let mut local_prefix: HashMap<(usize, String), String> = HashMap::new();
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            let Some((_, "use")) = (n.kind() == "call_expression").then(|| method_call(n, src)).flatten() else { return };
+            let a = args(n);
+            let (Some(path), Some(router)) = (a.first().and_then(|p| string_value(*p, src)), a.last()) else { return };
+            if a.len() < 2 || !path.starts_with('/') || router.kind() != "identifier" {
+                return;
+            }
+            let name = text(*router, src);
+            match import_source(file, name).and_then(|m| calls.relative_file(fi, &m)) {
+                Some(target) => file_prefix.entry(target).or_default().push((fi, path)),
+                None => {
+                    local_prefix.insert((fi, name.to_string()), path);
+                }
+            }
+        });
+    }
+    let prefix_of = |file: usize| -> String {
+        // Follow mounts upward; a module mounted more than once keeps its first mount.
+        let (mut out, mut cur, mut seen) = (String::new(), file, BTreeSet::new());
+        while let Some((parent, p)) = file_prefix.get(&cur).and_then(|v| v.first()) {
+            if !seen.insert(cur) {
+                break;
+            }
+            out = format!("{}{out}", p.trim_end_matches('/'));
+            cur = *parent;
+        }
+        out
+    };
+
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        let mut found: Vec<(String, String, Node, Option<Handler>, &'static str)> = Vec::new();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "call_expression" {
+                return;
+            }
+            let Some((receiver, method)) = method_call(n, src) else { return };
+            let a = args(n);
+            // `http.route({ path: "/x", method: "POST", handler })` (Convex HTTP actions).
+            if method == "route" && imports(file).iter().any(|s| s.ends_with("_generated/server") || s == "convex/server") {
+                let Some(config) = a.first().filter(|c| c.kind() == "object") else { return };
+                let get = |key: &str| {
+                    named_children(*config)
+                        .into_iter()
+                        .find(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == key))
+                        .and_then(|p| p.child_by_field_name("value"))
+                };
+                let (Some(path), Some(m)) = (get("path").and_then(|p| string_value(p, src)), get("method").and_then(|m| string_value(m, src))) else {
+                    return;
+                };
+                let handler = get("handler").and_then(|h| handler_of(fi, h, calls));
+                found.push((m, path, n, handler, "convex"));
+                return;
+            }
+            if !HTTP_METHODS.contains(&method) || a.len() < 2 {
+                return;
+            }
+            let Some(path) = string_value(a[0], src).filter(|p| p.starts_with('/')) else { return };
+            let Some(handler) = handler_of(fi, *a.last().unwrap(), calls) else { return };
+            let name = text(receiver, src);
+            let prefix = local_prefix.get(&(fi, name.to_string())).cloned().unwrap_or_default();
+            found.push((method.to_string(), format!("{}{path}", prefix.trim_end_matches('/')), n, Some(handler), "router"));
+        });
+        let base = prefix_of(fi);
+        for (method, path, call, handler, framework) in found {
+            let path = format!("{}{}", base, path);
+            let path = if path.len() > 1 { path.trim_end_matches('/').to_string() } else { path };
+            if let Some(Handler::Code { file: hf, at }) = &handler
+                && *hf == fi
+                && call.start_byte() <= at.0
+                && at.1 <= call.end_byte()
+            {
+                entries.push((fi, *at, format!("{} {path}", method.to_ascii_uppercase())));
+            }
+            add_route(links, &method, &path, loc(file, call), handler, framework);
+        }
+    }
+}
+
+/// Next.js route handlers (`app/**/route.ts` exporting `GET`, `POST`, ...) and
+/// API routes (`pages/api/**`, any method).
+fn next_routes(files: &[SourceFile], links: &mut Links) {
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        let rel = file.rel.as_str();
+        let stem = rel.rsplit_once('.').map(|(s, _)| s).unwrap_or(rel);
+        let app = stem.strip_suffix("/route").and_then(|d| d.rsplit_once("app/").filter(|(b, _)| b.is_empty() || b.ends_with('/')).map(|(_, a)| a));
+        let app = app.or_else(|| (stem == "app/route" || stem.ends_with("/app/route")).then_some(""));
+        let pages = stem.rsplit_once("pages/api").filter(|(b, _)| b.is_empty() || b.ends_with('/')).map(|(_, a)| a);
+        if let Some(dir) = app {
+            let path = next_path(dir);
+            for stmt in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "export_statement") {
+                let Some(decl) = stmt.child_by_field_name("declaration") else { continue };
+                let mut named: Vec<(String, Node)> = Vec::new();
+                if decl.kind() == "function_declaration" {
+                    named.extend(decl.child_by_field_name("name").map(|n| (text(n, src).to_string(), decl)));
+                } else if decl.kind() == "lexical_declaration" {
+                    for d in named_children(decl).into_iter().filter(|d| d.kind() == "variable_declarator") {
+                        if let (Some(n), Some(v)) = (d.child_by_field_name("name"), d.child_by_field_name("value")) {
+                            named.push((text(n, src).to_string(), v));
+                        }
+                    }
+                }
+                for (name, f) in named.into_iter().filter(|(n, _)| NEXT_METHODS.contains(&n.as_str())) {
+                    let body = f.child_by_field_name("body").unwrap_or(f);
+                    add_route(links, &name, &path, loc(file, f), Some(Handler::Code { file: fi, at: (body.start_byte(), body.end_byte()) }), "next");
+                }
+            }
+        } else if let Some(rest) = pages {
+            let path = format!("/api{}", next_path(rest.strip_suffix("/index").unwrap_or(rest)).trim_end_matches('/'));
+            let path = if path == "/api/" { "/api".to_string() } else { path };
+            for stmt in named_children(file.tree_root()).into_iter().filter(|n| n.kind() == "export_statement") {
+                if !text(stmt, src).starts_with("export default") {
+                    continue;
+                }
+                let target = stmt.child_by_field_name("declaration").or_else(|| stmt.child_by_field_name("value"));
+                let handler = target.filter(|t| is_function(*t)).map(|t| {
+                    let body = t.child_by_field_name("body").unwrap_or(t);
+                    Handler::Code { file: fi, at: (body.start_byte(), body.end_byte()) }
+                });
+                add_route(links, "all", &path, loc(file, stmt), handler, "next");
+            }
+        }
+    }
+}
+
+// Electron IPC and Tauri ------------------------------------------------------
+
+fn ipc(files: &[SourceFile], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+    // Handlers first, so requests only link to channels something handles.
+    let mut pending: Vec<(usize, Range, String, String)> = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "call_expression" {
+                return;
+            }
+            let Some((receiver, method)) = method_call(n, src) else { return };
+            let receiver = text(receiver, src);
+            let a = args(n);
+            let Some(channel) = a.first().and_then(|c| static_string(*c, src)) else { return };
+            let main = receiver == "ipcMain" || receiver.ends_with(".ipcMain");
+            let renderer = receiver == "ipcRenderer" || receiver.ends_with(".ipcRenderer");
+            if (main && matches!(method, "handle" | "handleOnce" | "on" | "once")) || (renderer && matches!(method, "on" | "once")) {
+                let handler = a.get(1).and_then(|h| handler_of(fi, *h, calls));
+                if let Some(Handler::Code { file: hf, at }) = &handler
+                    && *hf == fi
+                    && n.start_byte() <= at.0
+                    && at.1 <= n.end_byte()
+                {
+                    entries.push((fi, *at, format!("ipc:{channel}")));
+                }
+                let attrs = BTreeMap::from([("channel".into(), json!(channel)), ("process".into(), json!(if main { "main" } else { "renderer" }))]);
+                endpoint(links, "ipc", &channel, channel.clone(), loc(file, n), attrs, handler);
+            } else if (renderer && matches!(method, "invoke" | "send" | "sendSync")) || receiver.ends_with("webContents") && method == "send" {
+                pending.push((fi, (n.start_byte(), n.end_byte()), channel, format!("{receiver}.{method}")));
+            }
+        });
+    }
+    for (file, at, channel, via) in pending {
+        let id = format!("endpoint:ipc:{channel}");
+        if links.endpoints.contains_key(&id) {
+            links.requests.push(Request { file, at, endpoint: id, via, confidence: Confidence::High });
+        }
+    }
+}
+
+/// `#[tauri::command] fn name(...)` in Rust, called by `invoke("name")` from
+/// `@tauri-apps/api`. Rust is read line by line: an attribute, then the next `fn`.
+fn tauri(files: &[SourceFile], rust: &[TextFile], links: &mut Links) {
+    for f in rust {
+        let mut pending = false;
+        for (i, line) in f.text.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with("#[tauri::command") || t.starts_with("#[command") {
+                pending = true;
+                continue;
+            }
+            if !pending {
+                continue;
+            }
+            let Some((_, after)) = t.split_once("fn ") else {
+                // Other attributes and doc comments may sit between.
+                pending = t.starts_with("#[") || t.starts_with("//");
+                continue;
+            };
+            pending = false;
+            let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if name.is_empty() {
+                continue;
+            }
+            let column = line.len() - line.trim_start().len() + 1;
+            let location = Location { file: f.rel.clone(), line: i + 1, column };
+            let handler = Handler::Rust { id: format!("fn:{}:{name}", f.rel), name: name.clone(), location: location.clone() };
+            endpoint(links, "tauri", &name, name.clone(), location, BTreeMap::from([("command".into(), json!(name))]), Some(handler));
+        }
+    }
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        let tauri_invoke = |callee: Node| match callee.kind() {
+            "identifier" => import_source(file, text(callee, src)).is_some_and(|s| s.starts_with("@tauri-apps/api")),
+            "member_expression" => {
+                callee.child_by_field_name("property").is_some_and(|p| text(p, src) == "invoke")
+                    && callee.child_by_field_name("object").is_some_and(|o| {
+                        let o = text(o, src);
+                        o.contains("__TAURI__") || import_source(file, o.split('.').next().unwrap_or(o)).is_some_and(|s| s.starts_with("@tauri-apps/api"))
+                    })
+            }
+            _ => false,
+        };
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "call_expression" {
+                return;
+            }
+            let Some(callee) = n.child_by_field_name("function") else { return };
+            let named_invoke = callee.kind() == "identifier" && text(callee, src) == "invoke" || callee.kind() == "member_expression";
+            if !named_invoke || !tauri_invoke(callee) {
+                return;
+            }
+            let Some(command) = args(n).first().and_then(|c| static_string(*c, src)) else { return };
+            let id = format!("endpoint:tauri:{command}");
+            if links.endpoints.contains_key(&id) {
+                links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: text(callee, src).into(), confidence: Confidence::High });
+            }
+        });
+    }
+}
+
+// tRPC ------------------------------------------------------------------------
+
+struct Router<'t> {
+    file: usize,
+    name: Option<String>,
+    object: Node<'t>,
+}
+
+/// Routers (`createTRPCRouter({...})`, `t.router({...})`), their procedures
+/// (`add: publicProcedure.input(...).mutation(fn)`) and nested routers, joined
+/// into dotted paths, then the client calls that name them
+/// (`api.books.add.useMutation()`).
+fn trpc(files: &[SourceFile], links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+    let mut routers: Vec<Router> = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "call_expression" {
+                return;
+            }
+            let Some(f) = n.child_by_field_name("function") else { return };
+            let callee = text(f, src);
+            let last = callee.rsplit('.').next().unwrap_or(callee);
+            if !(last == "router" || last.ends_with("Router")) || last == "Router" {
+                return;
+            }
+            let Some(object) = args(n).first().copied().filter(|o| o.kind() == "object") else { return };
+            let name = n
+                .parent()
+                .filter(|p| p.kind() == "variable_declarator")
+                .and_then(|p| p.child_by_field_name("name"))
+                .map(|v| text(v, src).to_string());
+            routers.push(Router { file: fi, name, object });
+        });
+    }
+    if routers.is_empty() {
+        return;
+    }
+    // Children of each router: nested routers by index, and procedures.
+    let by_name: HashMap<&str, usize> = routers.iter().enumerate().filter_map(|(i, r)| r.name.as_deref().map(|n| (n, i))).collect();
+    let by_node: HashMap<usize, usize> = routers.iter().enumerate().map(|(i, r)| (r.object.id(), i)).collect();
+    let mut nested: Vec<Vec<(String, usize)>> = vec![Vec::new(); routers.len()];
+    let mut procedures: Vec<Vec<(String, Node, &'static str)>> = vec![Vec::new(); routers.len()];
+    let mut mounted = vec![false; routers.len()];
+    for (ri, r) in routers.iter().enumerate() {
+        let src = files[r.file].text.as_str();
+        for pair in named_children(r.object).into_iter().filter(|p| p.kind() == "pair") {
+            let (Some(k), Some(v)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { continue };
+            let key = property_name(k, src);
+            let v = unwrap_expr(v);
+            let child = match v.kind() {
+                "identifier" => by_name.get(text(v, src)).copied(),
+                "call_expression" => args(v).first().and_then(|o| by_node.get(&o.id()).copied()),
+                _ => None,
+            };
+            if let Some(c) = child {
+                nested[ri].push((key, c));
+                mounted[c] = true;
+                continue;
+            }
+            if v.kind() == "call_expression"
+                && let Some((object, method)) = method_call(v, src)
+                && let Some(kind) = ["query", "mutation", "subscription"].into_iter().find(|m| *m == method)
+                && text(object, src).to_ascii_lowercase().contains("procedure")
+            {
+                procedures[ri].push((key, v, kind));
+            }
+        }
+    }
+    let mut paths: Vec<(String, usize, Node, &'static str)> = Vec::new();
+    let mut stack: Vec<(usize, String, usize)> = (0..routers.len()).filter(|i| !mounted[*i]).map(|i| (i, String::new(), 0)).collect();
+    while let Some((ri, prefix, depth)) = stack.pop() {
+        for (key, proc_, kind) in &procedures[ri] {
+            paths.push((format!("{prefix}{key}"), routers[ri].file, *proc_, kind));
+        }
+        if depth < 8 {
+            for (key, child) in &nested[ri] {
+                stack.push((*child, format!("{prefix}{key}."), depth + 1));
+            }
+        }
+    }
+    for (path, fi, proc_, kind) in paths {
+        let file = &files[fi];
+        let handler = args(proc_).last().copied().filter(|h| is_function(unwrap_expr(*h))).map(|h| {
+            let body = unwrap_expr(h).child_by_field_name("body").unwrap_or(h);
+            (body.start_byte(), body.end_byte())
+        });
+        if let Some(at) = handler {
+            entries.push((fi, at, format!("{kind}:{path}")));
+        }
+        let attrs = BTreeMap::from([("kind".into(), json!(kind))]);
+        endpoint(links, "trpc", &path, path.clone(), loc(file, proc_), attrs, handler.map(|at| Handler::Code { file: fi, at }));
+    }
+
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() != "call_expression" {
+                return;
+            }
+            let Some((object, method)) = method_call(n, src) else { return };
+            if !TRPC_CLIENT.contains(&method) || object.kind() != "member_expression" {
+                return;
+            }
+            let chain = text(object, src);
+            if !chain.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') {
+                return;
+            }
+            let parts: Vec<&str> = chain.split('.').collect();
+            // Drop the client's own name (`api`, `trpc`, `utils.client`).
+            for skip in 1..parts.len().min(3) {
+                let id = format!("endpoint:trpc:{}", parts[skip..].join("."));
+                if links.endpoints.contains_key(&id) {
+                    links.requests.push(Request { file: fi, at: (n.start_byte(), n.end_byte()), endpoint: id, via: method.into(), confidence: Confidence::Medium });
+                    break;
+                }
+            }
+        });
+    }
+}
+
+// Graph -----------------------------------------------------------------------
+
+fn provenance(rule: String, confidence: Confidence, reason: &str) -> Provenance {
+    Provenance { source: Source::Recognizer, rule: Some(rule), confidence, reason: Some(reason.into()) }
+}
+
+fn add_node(graph: &mut Graph, ids: &mut BTreeSet<String>, node: GraphNode) {
+    if ids.insert(node.id.clone()) {
+        graph.nodes.push(node);
+    }
+}
+
+/// Add endpoints, `requests` and `serves` edges; link the HTTP calls found by
+/// the client recognizer to the routes that serve them.
+pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, links: Links) {
+    let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
+    let mut entries: HashMap<usize, BTreeMap<Range, String>> = HashMap::new();
+    let mut owner_at = |file: usize, at: Range| {
+        let f = &files[file];
+        let node = f.tree_root().descendant_for_byte_range(at.0, at.1)?;
+        // Start inside the range, so an entry whose scope is exactly `at` names it.
+        let inside = node.child(0).unwrap_or(node);
+        Some(owner(inside, f, entries.entry(file).or_insert_with(|| facts.entries_for(file))))
+    };
+
+    for e in links.endpoints.values() {
+        add_node(
+            graph,
+            &mut ids,
+            GraphNode {
+                id: e.id.clone(),
+                kind: NodeKind::Endpoint,
+                name: e.name.clone(),
+                locations: vec![e.location.clone()],
+                attrs: {
+                    let mut a = e.attrs.clone();
+                    a.insert("protocol".into(), json!(e.protocol));
+                    a
+                },
+                provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "declared by the server side"),
+            },
+        );
+        let target = match &e.handler {
+            Some(Handler::Code { file, at }) => owner_at(*file, *at).map(|(id, name, location, kind)| (id, name, location, kind)),
+            Some(Handler::Rust { id, name, location }) => Some((id.clone(), name.clone(), location.clone(), NodeKind::Function)),
+            None => None,
+        };
+        let Some((id, name, location, kind)) = target else { continue };
+        add_node(
+            graph,
+            &mut ids,
+            GraphNode {
+                id: id.clone(),
+                kind,
+                name,
+                locations: vec![location.clone()],
+                attrs: BTreeMap::new(),
+                provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "found in syntax"),
+            },
+        );
+        graph.edges.push(Edge {
+            id: format!("serves:{}->{id}", e.id),
+            kind: EdgeKind::Serves,
+            from: e.id.clone(),
+            to: id,
+            locations: vec![location],
+            attrs: BTreeMap::new(),
+            provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "the server registers this function for the endpoint"),
+        });
+    }
+
+    let mut seen = BTreeSet::new();
+    for r in &links.requests {
+        let Some((from, name, location, kind)) = owner_at(r.file, r.at) else { continue };
+        let file = &files[r.file];
+        let Some(at) = file.tree_root().descendant_for_byte_range(r.at.0, r.at.1) else { continue };
+        let id = format!("requests:{}:{}", file.rel, r.at.0);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        add_node(
+            graph,
+            &mut ids,
+            GraphNode { id: from.clone(), kind, name, locations: vec![location], attrs: BTreeMap::new(), provenance: provenance("links".into(), Confidence::High, "found in syntax") },
+        );
+        let protocol = r.endpoint.split(':').nth(1).unwrap_or("");
+        graph.edges.push(Edge {
+            id,
+            kind: EdgeKind::Requests,
+            from,
+            to: r.endpoint.clone(),
+            locations: vec![loc(file, at)],
+            attrs: BTreeMap::from([("via".into(), json!(r.via)), ("code".into(), json!(crate::syntax::one_line(text(at, &file.text), 100)))]),
+            provenance: provenance(format!("links/{protocol}"), r.confidence, "the name matches an endpoint the server declares"),
+        });
+    }
+
+    link_http_calls(graph, &links.routes);
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// Point each client HTTP call at the declared route it fits, preferring the
+/// route with the most literal segments in common; ties are left alone.
+fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
+    if routes.is_empty() {
+        return;
+    }
+    let route_ids: BTreeSet<&str> = routes.iter().map(|r| r.endpoint.as_str()).collect();
+    let mut moved: HashMap<String, (String, bool)> = HashMap::new();
+    for n in graph.nodes.iter().filter(|n| n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:") && !route_ids.contains(n.id.as_str())) {
+        let (Some(method), Some(url)) = (n.attrs.get("method").and_then(|m| m.as_str()), n.attrs.get("url").and_then(|u| u.as_str())) else { continue };
+        let Some(path) = client_path(url) else { continue };
+        let mut best: Vec<(usize, bool, &Route)> = Vec::new();
+        for r in routes.iter().filter(|r| r.method == "*" || method == "{?}" || r.method == method) {
+            if let Some((exact, certain)) = fit(&r.path, &path) {
+                match best.first().map(|b| b.0) {
+                    Some(e) if e > exact => {}
+                    Some(e) if e == exact => best.push((exact, certain, r)),
+                    _ => best = vec![(exact, certain, r)],
+                }
+            }
+        }
+        if let [(_, certain, r)] = best.as_slice() {
+            moved.insert(n.id.clone(), (r.endpoint.clone(), *certain && method != "{?}"));
+        }
+    }
+    if moved.is_empty() {
+        return;
+    }
+    for e in graph.edges.iter_mut().filter(|e| e.kind == EdgeKind::Requests) {
+        if let Some((to, certain)) = moved.get(&e.to) {
+            e.attrs.insert("url".into(), json!(e.to.trim_start_matches("endpoint:http:")));
+            e.to = to.clone();
+            if !certain && e.provenance.confidence == Confidence::High {
+                e.provenance.confidence = Confidence::Medium;
+            }
+            e.provenance.reason = Some(format!("{}; matched to the route the server declares", e.provenance.reason.clone().unwrap_or_default()));
+        }
+    }
+    let used: BTreeSet<String> = graph.edges.iter().map(|e| e.to.clone()).collect();
+    graph.nodes.retain(|n| !moved.contains_key(&n.id) || used.contains(&n.id));
+}
+
+/// `mirrors` edges between state domains in different layers that declare the
+/// same states: a Convex validator and the TypeScript union the client uses,
+/// a Prisma enum and a frontend copy of it.
+pub(crate) fn mirrors(graph: &mut Graph, domains: &[Domain]) {
+    let sets: Vec<(&Domain, BTreeSet<&str>)> =
+        domains.iter().filter(|d| !d.explicit && d.values.len() >= 2).map(|d| (d, d.values.iter().map(String::as_str).collect())).collect();
+    for (i, (a, va)) in sets.iter().enumerate() {
+        for (b, vb) in &sets[i + 1..] {
+            if a.realm == b.realm || va != vb {
+                continue;
+            }
+            let (from, to) = if a.id < b.id { (a, b) } else { (b, a) };
+            let normalize = |s: &str| s.rsplit('.').next().unwrap_or(s).replace('_', "").to_ascii_lowercase();
+            let same_name = normalize(&from.name) == normalize(&to.name)
+                || from.holders.iter().any(|h| to.holders.iter().any(|g| g.field == h.field));
+            let confidence = if same_name { Confidence::High } else { Confidence::Medium };
+            graph.edges.push(Edge {
+                id: format!("mirrors:domain:{}->domain:{}", from.id, to.id),
+                kind: EdgeKind::Mirrors,
+                from: format!("domain:{}", from.id),
+                to: format!("domain:{}", to.id),
+                locations: vec![from.location.clone(), to.location.clone()],
+                attrs: BTreeMap::from([("values".into(), json!(from.values))]),
+                provenance: Provenance {
+                    source: Source::Inference,
+                    rule: None,
+                    confidence,
+                    reason: Some(if same_name {
+                        "the same states under the same name, declared in two layers".into()
+                    } else {
+                        "the same states, declared in two layers under different names".into()
+                    }),
+                },
+            });
+        }
+    }
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+}

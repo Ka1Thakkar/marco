@@ -129,15 +129,23 @@ pub fn markdown(g: &Graph, all: bool) -> String {
     }
     let calls: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect();
     if !calls.is_empty() {
-        out.push_str("## HTTP calls\n\n| Caller | Route | Location | Confidence |\n|---|---|---|---|\n");
+        out.push_str("## Calls across layers\n\n| Caller | Endpoint | Handled by | Location | Confidence |\n|---|---|---|---|---|\n");
         for e in calls {
             let caller = g.node(&e.from).map(|n| n.name.as_str()).unwrap_or(&e.from);
             let route = g.node(&e.to).map(|n| n.name.as_str()).unwrap_or(&e.to);
+            let handlers: Vec<&str> = g
+                .edges
+                .iter()
+                .filter(|s| s.kind == marco_graph::EdgeKind::Serves && s.from == e.to)
+                .map(|s| g.node(&s.to).map(|n| n.name.as_str()).unwrap_or(&s.to))
+                .collect();
+            let handled = if handlers.is_empty() { "(not found)".to_string() } else { handlers.join(", ") };
             if let Some(l) = e.locations.first() {
                 out.push_str(&format!(
-                    "| `{}` | `{}` | `{}:{}` | {} |\n",
+                    "| `{}` | `{}` | `{}` | `{}:{}` | {} |\n",
                     caller.replace('|', "\\|"),
                     route.replace('|', "\\|"),
+                    handled.replace('|', "\\|"),
                     l.file,
                     l.line,
                     confidence_name(e.provenance.confidence)

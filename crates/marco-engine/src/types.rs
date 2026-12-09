@@ -238,7 +238,7 @@ mod tests {
     fn compiler_targets_cross_imports_aliases_properties_and_scopes() {
         let files = fixture();
         let types = TypeIndex::parse(include_bytes!("../tests/types-fixture/index.scip"), &files).unwrap();
-        let ws = crate::source::Workspace { files, npm_dependencies: Default::default(), has_package_json: true, schemas: Vec::new() };
+        let ws = crate::source::Workspace { files, npm_dependencies: Default::default(), has_package_json: true, schemas: Vec::new(), rust: Vec::new() };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let transitions: Vec<_> = graph.state_machines.iter().flat_map(|m| &m.transitions).collect();
         // Each resolved write is listed once, under its compiler-selected owner.
@@ -262,7 +262,7 @@ mod tests {
         let file = &files[1];
         let offset = file.text.find("b.status").unwrap() + 2;
         types.occurrences.get_mut(&(file.rel.clone(), offset)).unwrap().insert(job);
-        let ws = crate::source::Workspace { files, npm_dependencies: Default::default(), has_package_json: true, schemas: Vec::new() };
+        let ws = crate::source::Workspace { files, npm_dependencies: Default::default(), has_package_json: true, schemas: Vec::new(), rust: Vec::new() };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let writes: Vec<_> =
             graph.state_machines.iter().flat_map(|m| &m.transitions).filter(|t| t.write.file == "writes.ts" && t.write.line == 3).collect();

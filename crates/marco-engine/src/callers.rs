@@ -369,7 +369,15 @@ impl<'a> CallIndex<'a> {
         (targets.len() == 1).then(|| *targets.first().unwrap())
     }
 
-    fn relative_file(&self, file: usize, path: &str) -> Option<usize> {
+    /// The function a name or `obj.method` refers to, by scope or a relative
+    /// import: (file, function node).
+    pub(crate) fn function_for(&self, file: usize, reference: Node) -> Option<(usize, Node<'a>)> {
+        let f = &self.functions[self.resolve(file, reference)?];
+        Some((f.file, f.node))
+    }
+
+    /// The workspace file a relative import path (`./books`) names, when exactly one does.
+    pub(crate) fn relative_file(&self, file: usize, path: &str) -> Option<usize> {
         if !path.starts_with('.') {
             return None;
         }
