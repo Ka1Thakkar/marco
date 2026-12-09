@@ -158,6 +158,7 @@ fn machine_section(out: &mut String, g: &Graph, m: &StateMachine) {
     let realm = domain.and_then(|d| d.attrs.get("realm")).and_then(|r| r.as_str()).unwrap_or("");
     let kind = match realm {
         "convex" => "Convex validator",
+        "prisma" => "Prisma enum",
         "xstate" => "XState machine",
         _ => "TypeScript union",
     };

@@ -6,8 +6,17 @@ use marco_graph::{Confidence, DataShape, FromSource, Location, WriteKind};
 pub(crate) enum Realm {
     /// Declared as a Convex validator (database documents).
     Convex,
+    /// Declared as a Prisma schema enum (database rows).
+    Prisma,
     /// Declared as a TypeScript type.
     Typescript,
+}
+
+impl Realm {
+    /// Declared by a database schema: the values live in stored records.
+    pub fn is_database(self) -> bool {
+        matches!(self, Realm::Convex | Realm::Prisma)
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -17,9 +17,10 @@ use crate::source::SourceFile;
 use crate::syntax::one_line;
 
 /// The built-in recognizers.
-pub(crate) const BUILTIN: [(&str, &str); 7] = [
+pub(crate) const BUILTIN: [(&str, &str); 8] = [
     ("http", include_str!("../recognizers/http.yml")),
     ("convex", include_str!("../recognizers/convex.yml")),
+    ("prisma", include_str!("../recognizers/prisma.yml")),
     ("react", include_str!("../recognizers/react.yml")),
     ("zustand", include_str!("../recognizers/zustand.yml")),
     ("redux-toolkit", include_str!("../recognizers/redux-toolkit.yml")),

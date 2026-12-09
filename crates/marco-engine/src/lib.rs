@@ -11,6 +11,7 @@ pub mod export;
 mod flow;
 mod http;
 mod model;
+mod prisma;
 mod recognize;
 mod shape;
 pub mod snippet;
@@ -54,16 +55,22 @@ pub fn index_with_options(root: &Path, options: &IndexOptions) -> Result<Graph> 
 /// Index in-memory sources (path, text), as if the workspace depended on the
 /// given npm packages. Used by tests and by clients that hold files in memory.
 pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
+    let (schemas, sources): (Vec<_>, Vec<_>) = sources.iter().partition(|(rel, _)| rel.ends_with(".prisma"));
     let files = sources.iter().map(|(rel, text)| SourceFile::parse(rel, text.to_string())).collect();
-    let ws = Workspace { files, npm_dependencies: npm.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(), has_package_json: !npm.is_empty() };
+    let schemas = schemas.iter().map(|(rel, text)| prisma::SchemaFile { rel: rel.to_string(), text: text.to_string() }).collect();
+    let ws =
+        Workspace { files, npm_dependencies: npm.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(), has_package_json: !npm.is_empty(), schemas };
     analyze("(memory)".into(), ws, &types::TypeIndex::default())
 }
 
 fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Graph> {
     let recognizers = recognize::builtin_for(&ws.npm_dependencies, ws.has_package_json)?;
     let facts = recognize::run(&recognizers, &ws.files);
-    let _enums = syntax::EnumScope::new(domains::enums(&ws.files));
+    let mut enums = domains::enums(&ws.files);
+    enums.extend(prisma::enums(&ws.schemas));
+    let _enums = syntax::EnumScope::new(enums);
     let mut domains = domains::discover_domains(&ws.files);
+    domains.extend(prisma::domains(&ws.schemas));
     let calls = callers::CallIndex::new(&ws.files);
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     shape::attach_shapes(&ws.files, &mut domains);

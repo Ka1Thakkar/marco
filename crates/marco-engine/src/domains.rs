@@ -419,6 +419,7 @@ pub(crate) fn new_domain(name: &str, realm: Realm, values: Vec<String>, location
             "{}:{}",
             match realm {
                 Realm::Convex => "convex",
+                Realm::Prisma => "prisma",
                 Realm::Typescript => "ts",
             },
             name

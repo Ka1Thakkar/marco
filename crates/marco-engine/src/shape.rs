@@ -509,6 +509,8 @@ pub(crate) fn attach_shapes(files: &[SourceFile], domains: &mut [Domain]) {
                     Some(decl) => (convex_object(decl.node, decl.file, &index, 1, &mut seen), decl),
                     None => continue,
                 },
+                // Prisma models are not TypeScript; their shape is not read yet.
+                Realm::Prisma => continue,
                 Realm::Typescript => match index.types.get(&h.owner) {
                     Some(decl) => {
                         seen.insert(h.owner.clone());

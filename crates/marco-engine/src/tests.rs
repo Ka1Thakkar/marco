@@ -772,3 +772,42 @@ fn const_arrays_and_zod_enums_name_states() {
     assert_eq!(invoice.holders, vec!["holder:Invoice.status"]);
     assert_eq!(updates(invoice)[0].from, vec!["open"]);
 }
+
+#[test]
+fn prisma_enum_with_client_writes() {
+    let schema = r#"
+        enum DocumentStatus {
+          DRAFT
+          PENDING
+          COMPLETED
+        }
+        model Document {
+          id     Int            @id
+          status DocumentStatus @default(DRAFT)
+        }
+    "#;
+    let code = r#"
+        import { DocumentStatus, prisma } from "@documenso/prisma";
+        export async function createDocument(title: string) {
+            return prisma.document.create({ data: { title, status: DocumentStatus.DRAFT } });
+        }
+        export async function sendDocument(id: number) {
+            const doc = await prisma.document.findUniqueOrThrow({ where: { id } });
+            if (doc.status !== DocumentStatus.DRAFT) throw new Error("already sent");
+            await prisma.document.update({ where: { id }, data: { status: DocumentStatus.PENDING } });
+        }
+        export async function complete(id: number) {
+            await prisma.document.update({ where: { id }, data: { status: "COMPLETED" } });
+        }
+    "#;
+    let g = index_sources(&[("prisma/schema.prisma", schema), ("document.ts", code)], &["@prisma/client"]).unwrap();
+    let m = machine(&g, "DocumentStatus");
+    assert_eq!(values(m), vec!["DRAFT", "PENDING", "COMPLETED"]);
+    assert_eq!(m.holders, vec!["holder:Document.status"]);
+    assert_eq!(initial(m), vec!["DRAFT"]);
+    let to = |v: &str| m.transitions.iter().find(|t| t.to == vec![v.to_string()] && t.kind == WriteKind::Update).unwrap();
+    assert_eq!(to("PENDING").from, vec!["DRAFT"]);
+    assert_eq!(to("PENDING").provenance.rule.as_deref(), Some("prisma/update"));
+    assert_eq!(to("COMPLETED").from, vec!["*"]);
+    assert!(g.nodes.iter().any(|n| n.id == "table:Document"));
+}

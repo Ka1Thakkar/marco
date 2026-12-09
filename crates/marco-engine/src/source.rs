@@ -38,6 +38,8 @@ pub(crate) struct Workspace {
     /// Dependencies from every `package.json` (empty when there is none).
     pub npm_dependencies: BTreeSet<String>,
     pub has_package_json: bool,
+    /// Schema files in other languages (`*.prisma`).
+    pub schemas: Vec<crate::prisma::SchemaFile>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -46,6 +48,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut files = Vec::new();
     let mut npm_dependencies = BTreeSet::new();
     let mut has_package_json = false;
+    let mut schemas = Vec::new();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
         let path = entry.path();
@@ -58,6 +61,12 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else { continue };
+        if ext == "prisma" && !is_excluded(&rel) {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                schemas.push(crate::prisma::SchemaFile { rel, text });
+            }
+            continue;
+        }
         if !SOURCE_EXTENSIONS.contains(&ext) || is_excluded(&rel) {
             continue;
         }
@@ -68,7 +77,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
         files.push(SourceFile::parse(&rel, text));
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(Workspace { files, npm_dependencies, has_package_json })
+    schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

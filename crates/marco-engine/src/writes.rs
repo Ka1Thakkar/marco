@@ -6,7 +6,7 @@ use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
 use crate::domains::{convex_union_values, enclosing_table};
-use crate::model::{Domain, Guard, Realm, Transition};
+use crate::model::{Domain, Guard, Transition};
 use crate::recognize::{Facts, Store, WriteContext};
 use crate::source::SourceFile;
 use crate::syntax::{children, is_function, loc, named_children, one_line, property_name, state_value, string_value, text, unwrap_expr, walk};
@@ -279,7 +279,9 @@ fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[SourceFile]) ->
     let src = file.text.as_str();
     let root = file.tree_root();
     if let Some((a, b)) = ctx.table {
-        return string_value(root.descendant_for_byte_range(a, b)?, src);
+        // A string (`ctx.db.insert("books", ...)`) or a client property (`prisma.book.update`).
+        let node = root.descendant_for_byte_range(a, b)?;
+        return string_value(node, src).or_else(|| matches!(node.kind(), "identifier" | "property_identifier").then(|| text(node, src).to_string()));
     }
     let (a, b) = ctx.target?;
     let first = unwrap_expr(root.descendant_for_byte_range(a, b)?);
@@ -829,13 +831,13 @@ pub(crate) fn collect_writes(
                     continue;
                 }
                 // Database writes belong to database domains, not to look-alike TS types.
-                if database && d.realm == Realm::Typescript {
+                if database && !d.realm.is_database() {
                     continue;
                 }
                 // A write to a known table only touches that table's holders.
-                if d.realm == Realm::Convex
+                if d.realm.is_database()
                     && let Some(t) = &table
-                    && !d.holders.iter().any(|h| &h.owner == t && h.field == raw.field)
+                    && !d.holders.iter().any(|h| h.owner.eq_ignore_ascii_case(t) && h.field == raw.field)
                 {
                     continue;
                 }
@@ -845,7 +847,7 @@ pub(crate) fn collect_writes(
                     Some(_) => continue,
                     // Dynamic values only count in a database write, and only when the
                     // table or the argument's validator ties them to this domain.
-                    None if d.realm == Realm::Convex && database => {
+                    None if d.realm.is_database() && database => {
                         let by_arg = match &arg_type {
                             Some(ArgType::Named(n)) => *n == d.name,
                             Some(ArgType::Values(v)) => *v == domain_set,
@@ -858,7 +860,7 @@ pub(crate) fn collect_writes(
                     }
                     None => continue,
                 };
-                if d.realm == Realm::Convex && !database && raw.node.kind() == "pair" {
+                if d.realm.is_database() && !database && raw.node.kind() == "pair" {
                     // A literal in an object that is not written to the database is a
                     // value shape, not a state change.
                     continue;
