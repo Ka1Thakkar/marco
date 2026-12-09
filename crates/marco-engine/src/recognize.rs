@@ -17,10 +17,11 @@ use crate::source::SourceFile;
 use crate::syntax::one_line;
 
 /// The built-in recognizers.
-pub(crate) const BUILTIN: [(&str, &str); 8] = [
+pub(crate) const BUILTIN: [(&str, &str); 9] = [
     ("http", include_str!("../recognizers/http.yml")),
     ("convex", include_str!("../recognizers/convex.yml")),
     ("prisma", include_str!("../recognizers/prisma.yml")),
+    ("typeorm", include_str!("../recognizers/typeorm.yml")),
     ("react", include_str!("../recognizers/react.yml")),
     ("zustand", include_str!("../recognizers/zustand.yml")),
     ("redux-toolkit", include_str!("../recognizers/redux-toolkit.yml")),
@@ -145,6 +146,11 @@ impl Facts {
     /// The write context whose document is exactly this node.
     pub fn write_context(&self, file: usize, range: Range) -> Option<&WriteContext> {
         self.writes.get(&(file, range))
+    }
+
+    /// Every write context: file, document byte range, context.
+    pub fn writes(&self) -> impl Iterator<Item = (usize, Range, &WriteContext)> {
+        self.writes.iter().map(|((file, range), ctx)| (*file, *range, ctx))
     }
 
     /// Entry names by scope byte range, for one file.

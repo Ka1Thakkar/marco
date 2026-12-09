@@ -5,6 +5,7 @@
 
 mod build;
 mod callers;
+mod defaults;
 mod domains;
 mod explicit;
 pub mod export;
@@ -85,6 +86,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let calls = callers::CallIndex::new(&ws.files);
     lap("calls");
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
+    defaults::apply(&ws.files, &facts, &mut domains);
     lap("writes");
     shape::attach_shapes(&ws.files, &mut domains);
     lap("shapes");

@@ -88,10 +88,13 @@ pub(crate) fn domains(schemas: &[SchemaFile]) -> Vec<Domain> {
                     continue;
                 }
                 if let Some(&idx) = by_name.get(ty.trim_end_matches('?')) {
+                    // `status Status @default(DRAFT)`
+                    let default = l.split("@default(").nth(1).and_then(|r| r.split(')').next()).map(|v| v.trim().to_string());
                     domains[idx].holders.push(Holder {
                         owner: b.name.to_string(),
                         field: field.to_string(),
                         location: Location { file: s.rel.clone(), line: *line, column: *column },
+                        default,
                     });
                 }
             }
@@ -127,5 +130,6 @@ mod tests {
         assert_eq!(d[0].holders.len(), 1);
         assert_eq!((d[0].holders[0].owner.as_str(), d[0].holders[0].field.as_str(), d[0].holders[0].location.line), ("Document", "status", 10));
         assert_eq!(enums(&schemas)["DocumentStatus"]["PENDING"], "PENDING");
+        assert_eq!(d[0].holders[0].default.as_deref(), Some("DRAFT"));
     }
 }

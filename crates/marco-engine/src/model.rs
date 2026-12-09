@@ -25,6 +25,9 @@ pub(crate) struct Holder {
     pub owner: String,
     pub field: String,
     pub location: Location,
+    /// The value a new record gets when a create leaves the field out: a
+    /// column default (`@default(DRAFT)`, `@Column({ default: "open" })`).
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone)]

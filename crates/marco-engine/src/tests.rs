@@ -874,3 +874,71 @@ fn zod_object_fields_and_unions_hold_states() {
     assert_eq!(updates(info)[0].to, vec!["exited"]);
     assert_eq!(values(machine(&g, "Status.type")), vec!["idle", "retry", "busy"]);
 }
+
+#[test]
+fn prisma_create_without_the_field_starts_at_its_default() {
+    let schema = r#"
+        enum Status {
+          DRAFT
+          SENT
+        }
+        model Invoice {
+          id     Int    @id
+          status Status @default(DRAFT)
+        }
+    "#;
+    let code = r#"
+        import { prisma } from "./db";
+        export async function draft(total: number) {
+            return prisma.invoice.create({ data: { total } });
+        }
+        export async function copy(source: object) {
+            return prisma.invoice.create({ data: { ...source } });
+        }
+        export async function send(id: number) {
+            await prisma.invoice.update({ where: { id, status: "DRAFT" }, data: { status: "SENT" } });
+        }
+    "#;
+    let g = index_sources(&[("prisma/schema.prisma", schema), ("invoice.ts", code)], &["@prisma/client"]).unwrap();
+    let m = machine(&g, "Status");
+    assert_eq!(initial(m), vec!["DRAFT"]);
+    let creates: Vec<_> = m.transitions.iter().filter(|t| t.initial).collect();
+    // The spread may set the status, so only `draft` is known to use the default.
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert_eq!((creates[0].trigger.as_str(), creates[0].to.clone()), ("draft", vec!["DRAFT".to_string()]));
+    assert!(creates[0].provenance.reason.as_deref().unwrap().contains("column default"));
+}
+
+#[test]
+fn typeorm_column_default_and_repository_writes() {
+    let entity = r#"
+        export enum DraftOrderStatus { OPEN = "open", COMPLETED = "completed" }
+        @Entity()
+        export class DraftOrder {
+          @Column({ type: "enum", enum: DraftOrderStatus, default: "open" })
+          status: DraftOrderStatus
+        }
+    "#;
+    let service = r#"
+        import { DraftOrder, DraftOrderStatus } from "../models/draft-order";
+        export class DraftOrderService {
+          async create(cartId: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            const draft = draftOrderRepo.create({ cart_id: cartId });
+            return draftOrderRepo.save(draft);
+          }
+          async registerCartCompletion(id: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            return draftOrderRepo.update({ id }, { status: DraftOrderStatus.COMPLETED });
+          }
+        }
+    "#;
+    let g = index_sources(&[("models/draft-order.ts", entity), ("services/draft-order.ts", service)], &["typeorm"]).unwrap();
+    let m = machine(&g, "DraftOrderStatus");
+    assert_eq!(initial(m), vec!["open"]);
+    let create = m.transitions.iter().find(|t| t.initial).expect("create from the default");
+    assert_eq!((create.trigger.as_str(), create.to.clone()), ("create", vec!["open".to_string()]));
+    assert_eq!(create.provenance.rule.as_deref(), Some("typeorm/create"));
+    let done = m.transitions.iter().find(|t| t.to == vec!["completed".to_string()]).expect("update");
+    assert_eq!((done.kind, done.trigger.as_str()), (marco_graph::WriteKind::Update, "registerCartCompletion"));
+}

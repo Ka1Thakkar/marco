@@ -132,6 +132,12 @@ All six repositories after general detection (TS enums, `as const`, Zod objects 
 | trigger | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 90.00% |
 | opencode | 100.00% / 100.00% | 100.00% / 100.00% | 66.67% / 80.00% | 66.67% / 85.71% |
 
+After column defaults become initial states (Prisma `@default`, decorator `default:` options such as TypeORM `@Column`, and creates that leave the field out), plus TypeORM repository writes (`orderRepo.create`, `orderRepo.update`), only medusa changes; the other five are identical:
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| medusa | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 80.00% | 100.00% / 80.00% |
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

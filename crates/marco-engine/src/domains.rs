@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use crate::model::{Domain, Holder, Realm};
 use crate::source::SourceFile;
-use crate::syntax::{loc, named_children, property_name, string_value, text, unwrap_expr, walk};
+use crate::syntax::{loc, named_children, property_name, state_value, string_value, text, unwrap_expr, walk};
 
 /// Values of a Convex validator: `v.union(v.literal("a"), ...)`, possibly in `v.optional(...)`.
 pub(crate) fn convex_union_values(node: Node, src: &str) -> Option<Vec<String>> {
@@ -184,6 +184,21 @@ pub(crate) fn enclosing_table(node: Node, src: &str) -> Option<String> {
 }
 
 /// Name of the interface, type alias or class that declares a property.
+/// The `default` a field decorator gives a class field: TypeORM and MikroORM
+/// columns (`@Column({ type: "enum", enum: Status, default: Status.Open })`),
+/// Mongoose `@Prop({ default: "draft" })`. Any decorator counts, since the
+/// option means the same in each of them.
+fn decorator_default(field: Node, src: &str) -> Option<String> {
+    named_children(field).into_iter().filter(|c| c.kind() == "decorator").find_map(|d| {
+        let call = d.named_child(0).filter(|c| c.kind() == "call_expression")?;
+        let options = named_children(call.child_by_field_name("arguments")?).into_iter().find(|a| a.kind() == "object")?;
+        let pair = named_children(options)
+            .into_iter()
+            .find(|p| p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == "default"))?;
+        state_value(pair.child_by_field_name("value")?, src)
+    })
+}
+
 pub(crate) fn enclosing_type_name(node: Node, src: &str) -> String {
     // A class field belongs to its class; only fields declared on the class body count.
     if node.kind() == "public_field_definition" {
@@ -534,12 +549,12 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                         match f {
                             ZodField::Values(values, pair) => {
                                 let mut d = new_domain(&format!("{prefix}{owner}.{field}"), Realm::Typescript, values, loc(file, pair));
-                                d.holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair) });
+                                d.holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None });
                                 domains.push(d);
                             }
                             ZodField::Named(schema, pair) => {
                                 if let Some(&idx) = named.get(&schema) {
-                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair) });
+                                    domains[idx].holders.push(Holder { owner: owner.clone(), field, location: loc(file, pair), default: None });
                                 }
                             }
                         }
@@ -548,7 +563,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 // `useState<Status>(...)` or `useState<"a" | "b">(...)`.
                 let Some(state) = use_state(node, src) else { return };
                 let Some(ty) = state.ty else { return };
-                let holder = Holder { owner: state.owner.clone(), field: state.value.clone(), location: loc(file, node) };
+                let holder = Holder { owner: state.owner.clone(), field: state.value.clone(), location: loc(file, node), default: None };
                 if ty.kind() == "type_identifier"
                     && let Some(&idx) = named.get(text(ty, src))
                 {
@@ -563,7 +578,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let Some(table) = enclosing_table(node, src) else { return };
                 let (Some(key), Some(value)) = (node.child_by_field_name("key"), node.child_by_field_name("value")) else { return };
                 let field = property_name(key, src);
-                let holder = Holder { owner: table.clone(), field: field.clone(), location: loc(file, node) };
+                let holder = Holder { owner: table.clone(), field: field.clone(), location: loc(file, node), default: None };
                 let value = unwrap_expr(value);
                 // `status: readingStatus` or `status: v.optional(readingStatus)`
                 let ident = if value.kind() == "identifier" {
@@ -590,7 +605,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let alias = text(alias, src).to_string();
                 for (field, values, prop) in discriminated_fields(value, src) {
                     let mut d = new_domain(&format!("{}{alias}.{field}", namespace_prefix(node, src)), Realm::Typescript, values, loc(file, node));
-                    d.holders.push(Holder { owner: alias.clone(), field, location: loc(file, prop) });
+                    d.holders.push(Holder { owner: alias.clone(), field, location: loc(file, prop), default: None });
                     domains.push(d);
                 }
             }
@@ -601,7 +616,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 let (Some(name), Some(ty)) = (node.child_by_field_name("name"), node.child_by_field_name("type")) else { return };
                 let field = property_name(name, src);
                 let owner = enclosing_type_name(node, src);
-                let holder = Holder { owner: owner.clone(), field: field.clone(), location: loc(file, node) };
+                let holder = Holder { owner: owner.clone(), field: field.clone(), location: loc(file, node), default: decorator_default(node, src) };
                 let inner = ty.named_child(0);
                 if let Some(idx) = inner.filter(|t| t.kind() == "type_identifier").and_then(|t| named.get(text(t, src)).copied()) {
                     domains[idx].holders.push(holder);

@@ -273,15 +273,31 @@ pub(crate) fn dominating_conditions<'t>(node: Node<'t>) -> Vec<(Node<'t>, bool)>
     out
 }
 
+/// The entity a repository variable is named for: `draftOrderRepo` and
+/// `this.draftOrderRepository_` hold `DraftOrder` records. Other names pass through.
+fn repository_entity(name: &str) -> &str {
+    let trimmed = name.trim_end_matches('_');
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["repository", "repo"] {
+        if lower.ends_with(suffix) && lower.len() > suffix.len() {
+            return &trimmed[..trimmed.len() - suffix.len()];
+        }
+    }
+    name
+}
+
 /// The table a database write targets: the `table` capture (`insert("books", ...)`),
 /// or for `patch(x._id, ...)` the table `x` was loaded from in the same function.
-fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[SourceFile]) -> Option<String> {
+pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[SourceFile]) -> Option<String> {
     let src = file.text.as_str();
     let root = file.tree_root();
     if let Some((a, b)) = ctx.table {
-        // A string (`ctx.db.insert("books", ...)`) or a client property (`prisma.book.update`).
-        let node = root.descendant_for_byte_range(a, b)?;
-        return string_value(node, src).or_else(|| matches!(node.kind(), "identifier" | "property_identifier").then(|| text(node, src).to_string()));
+        // A string (`ctx.db.insert("books", ...)`), a client property (`prisma.book.update`)
+        // or a repository named for its entity (`orderRepo`, `this.orderRepository_`).
+        let node = unwrap_expr(root.descendant_for_byte_range(a, b)?);
+        let node = if node.kind() == "member_expression" { node.child_by_field_name("property")? } else { node };
+        return string_value(node, src)
+            .or_else(|| matches!(node.kind(), "identifier" | "property_identifier").then(|| repository_entity(text(node, src)).to_string()));
     }
     let (a, b) = ctx.target?;
     let first = unwrap_expr(root.descendant_for_byte_range(a, b)?);
@@ -922,15 +938,15 @@ pub(crate) fn collect_writes(
                 {
                     continue;
                 }
-                // Database writes belong to database domains, not to look-alike TS types.
-                if database && !d.realm.is_database() {
+                // A write to a known table only touches that table's holders. Database
+                // writes otherwise belong to database domains, not to look-alike TS types;
+                // an entity class whose fields are typed with a TS enum (TypeORM) is
+                // the table itself, so its holders count.
+                let holds = |t: &String| d.holders.iter().any(|h| h.owner.eq_ignore_ascii_case(t) && h.field == raw.field);
+                if database && !d.realm.is_database() && !table.as_ref().is_some_and(holds) {
                     continue;
                 }
-                // A write to a known table only touches that table's holders.
-                if d.realm.is_database()
-                    && let Some(t) = &table
-                    && !d.holders.iter().any(|h| h.owner.eq_ignore_ascii_case(t) && h.field == raw.field)
-                {
+                if d.realm.is_database() && table.as_ref().is_some_and(|t| !holds(t)) {
                     continue;
                 }
                 let domain_set: BTreeSet<String> = d.values.iter().cloned().collect();
