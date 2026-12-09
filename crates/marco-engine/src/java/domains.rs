@@ -107,7 +107,10 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
     for (fi, file) in files.iter().enumerate() {
         let mine: Vec<&Field> = fields.iter().filter(|(f, _)| *f == fi).map(|(_, f)| f).collect();
         let src = file.text.as_str();
+        let package = package_of(file);
         walk(file.tree_root(), &mut |n| {
+            // Set on an object this method just made (`x = new Order(); x.setState(A)`): a create.
+            let mut fresh = false;
             let (target, value) = match n.kind() {
                 "assignment_expression" if text(n.child_by_field_name("operator").unwrap_or(n), src) == "=" => {
                     let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
@@ -129,11 +132,19 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
                     let field = format!("{}{}", field[..1].to_ascii_lowercase(), &field[1..]);
                     let Some(arg) = n.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next()) else { return };
                     let Some(v) = constant(arg, src, &[]) else { return };
+                    // `OrderState.PAID` names its enum; a bare constant leaves only the value.
+                    let named = (arg.kind() == "field_access")
+                        .then(|| arg.child_by_field_name("object"))
+                        .flatten()
+                        .and_then(|o| super::resolve(&decls, file, &package, text(o, src)))
+                        .map(|i| enums[i].domain);
                     // The one domain with a holder of that name and that value.
                     let candidates: Vec<usize> = (0..domains.len())
+                        .filter(|&d| named.is_none_or(|x| x == d))
                         .filter(|&d| domains[d].values.contains(&v) && domains[d].holders.iter().any(|h| h.field == field))
                         .collect();
                     let [d] = candidates.as_slice() else { return };
+                    fresh = n.child_by_field_name("object").is_some_and(|o| o.kind() == "identifier" && made_here(n, text(o, src), src));
                     (*d, arg)
                 }
                 _ => return,
@@ -154,7 +165,8 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
             }
             let Some(method) = enclosing_method(n) else { return };
             // A constructor, or JPA's `@PrePersist` hook that runs before the first insert.
-            let creates = method.kind() == "constructor_declaration" || super::annotations(method, src).iter().any(|(a, _)| a == "PrePersist");
+            let creates =
+                fresh || method.kind() == "constructor_declaration" || super::annotations(method, src).iter().any(|(a, _)| a == "PrePersist");
             let (from, from_source, guards) = if creates {
                 (vec![], FromSource::None, vec![])
             } else {
@@ -177,7 +189,7 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
                 (Some(f), _) => format!("restores `{f}`, which is only saved while the state is one of these"),
                 (None, from_source) => match from_source {
                     FromSource::Guard => format!("the write is guarded by a check of `{}`", field_names.join("`/`")),
-                    FromSource::None => "set when the record is created".to_string(),
+                    FromSource::None => "set when the object is created".to_string(),
                     _ => "no check of the state guards this write".to_string(),
                 },
             };
@@ -199,6 +211,10 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
             });
         });
     }
+    // Repository queries that UPDATE a state field.
+    let domain_of_type = |file: &SourceFile, ty: &str| super::resolve(&decls, file, &package_of(file), ty.trim()).map(|i| enums[i].domain);
+    super::queries::add(sources, &consts, &mut domains, &domain_of_type);
+
     // Two held enums with one name keep apart by package; unused copies (an API
     // client's, a test's) are dropped first so they never force that.
     let mut held: Vec<(Domain, &Enum)> = domains.into_iter().zip(&enums).filter(|(d, _)| !d.holders.is_empty()).collect();
@@ -244,6 +260,27 @@ fn column_default(field: Node, src: &str, values: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Is `name` a local this method set to a new object before `at`
+/// (`Order order = new Order();`, `order = new Order();`)?
+fn made_here(at: Node, name: &str, src: &str) -> bool {
+    let Some(method) = enclosing_method(at) else { return false };
+    let mut made = false;
+    walk(method, &mut |n| {
+        if n.start_byte() >= at.start_byte() {
+            return;
+        }
+        let value = match n.kind() {
+            "variable_declarator" if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) => n.child_by_field_name("value"),
+            "assignment_expression" if n.child_by_field_name("left").is_some_and(|l| text(l, src) == name) => n.child_by_field_name("right"),
+            _ => None,
+        };
+        if let Some(v) = value {
+            made = v.kind() == "object_creation_expression";
+        }
+    });
+    made
 }
 
 /// `OrderLine` → `order_line`, as Spring Boot names tables and columns.

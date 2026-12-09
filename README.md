@@ -4,7 +4,7 @@ An open-source tool that maps any codebase, or a folder of microservices, into s
 
 Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and every service answers "Polo!".
 
-Status: early. The engine indexes TypeScript (Convex, Prisma, React, Redux, Zustand, XState; states declared as string unions, enums, `as const` arrays, Zod enums and objects, or React state variables) and Java (enums, the fields they type, guarded writes, the data shape of the classes that hold them, initial states from JPA, Liquibase and Flyway; Spring routes, event and message listeners and schedules, linked through resolved calls to the writes), and infers state machines. Python and Rust come next, and every popular language before 1.0. Each language besides TypeScript is an adapter: one module implementing `Language` in `crates/marco-engine/src/lang.rs`, registered in `LANGUAGES`.
+Status: early. The engine indexes TypeScript (Convex, Prisma, React, Redux, Zustand, XState; states declared as string unions, enums, `as const` arrays, Zod enums and objects, or React state variables) and Java (enums, the fields they type, guarded writes and repository `@Query` UPDATEs, the data shape of the classes that hold them, initial states from JPA, Liquibase and Flyway; Spring routes, event and message listeners and schedules, linked through resolved calls to the writes), and infers state machines. Python and Rust come next, and every popular language before 1.0. Each language besides TypeScript is an adapter: one module implementing `Language` in `crates/marco-engine/src/lang.rs`, registered in `LANGUAGES`.
 
 ## Download
 

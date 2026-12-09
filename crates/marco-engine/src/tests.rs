@@ -1563,3 +1563,62 @@ fn java_holders_have_a_data_shape() {
     assert_eq!(optional, vec!["customer", "note"]);
     assert_eq!(shape.examples["*"]["state"], "NEW");
 }
+
+#[test]
+fn java_repository_updates_are_transitions() {
+    let entity = r#"
+        package shop;
+        public enum JobStatus { PENDING, RUNNING, DONE, FAILED }
+        @Entity(name = "job") class Job { private JobStatus status = JobStatus.PENDING; }
+    "#;
+    let repo = r#"
+        package shop;
+        interface JobRepository extends JpaRepository<Job, UUID> {
+            @Modifying
+            @Query("UPDATE job j SET j.status = :newStatus, j.updatedAt = :now "
+                    + "WHERE j.id = :id AND j.status = :expectedStatus")
+            int move(@Param("id") UUID id, @Param("expectedStatus") JobStatus expectedStatus,
+                    @Param("newStatus") JobStatus newStatus, @Param("now") Date now);
+            @Modifying @Query("UPDATE job j SET j.status = shop.JobStatus.PENDING WHERE j.status IN :stuck")
+            int reset(@Param("stuck") List<JobStatus> stuck);
+        }
+    "#;
+    let service = r#"
+        package shop;
+        class Jobs {
+            private final JobRepository jobs;
+            void start(UUID id) { jobs.move(id, JobStatus.PENDING, JobStatus.RUNNING, new Date()); }
+            void finish(UUID id, JobStatus result) { jobs.move(id, JobStatus.RUNNING, result, new Date()); }
+            void sweep() { jobs.reset(List.of(JobStatus.RUNNING, JobStatus.FAILED)); }
+        }
+        class Mailer {
+            void finish(UUID id, JobStatus result) {}
+            void send(UUID id) { finish(id, JobStatus.PENDING); }
+        }
+        class Worker {
+            private final Jobs jobs;
+            void run(UUID id) {
+                JobStatus outcome;
+                try { work(); outcome = JobStatus.DONE; } catch (Exception e) { outcome = JobStatus.FAILED; }
+                jobs.finish(id, outcome);
+            }
+        }
+    "#;
+    let g = index_sources(
+        &[("src/main/java/shop/Job.java", entity), ("src/main/java/shop/JobRepository.java", repo), ("src/main/java/shop/Jobs.java", service)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "JobStatus");
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("start"), vec![(v(&["PENDING"]), v(&["RUNNING"]))], "SET and WHERE parameters bound by @Param");
+    assert_eq!(
+        t("finish"),
+        vec![(v(&["RUNNING"]), v(&["DONE", "FAILED"]))],
+        "a parameter followed to a caller's local, not to Mailer.finish's caller"
+    );
+    assert_eq!(t("sweep"), vec![(v(&["FAILED", "RUNNING"]), v(&["PENDING"]))], "a literal SET and an IN list");
+}

@@ -5,6 +5,7 @@ mod constants;
 mod domains;
 mod flow;
 mod migrations;
+mod queries;
 mod shape;
 
 use ast_grep_language::SupportLang;

@@ -1,0 +1,35 @@
+repo: terrakube
+commit: 25af7600fdb0b8e316b9e6714769e2483696ef0c
+notes: "Source: https://github.com/terrakube-io/terrakube, Apache 2.0. Scope: the three Java outbox state machines in the api module (run trigger events, repo webhook deliveries, notification outbox); written from source review before looking at marco's output. JobStatus and VcsStatus are left out: each name is declared both as a Java enum and in the TypeScript UI, and a golden name must match one machine. Each machine is created PENDING on a new object (a field initializer and an explicit setStatus), so creates have no prior state. Every later move is a Spring Data @Modifying @Query UPDATE whose expected and new states are passed as arguments (WHERE status = :expectedStatus); the write is the repository call and the trigger is the method making it. recordResult/recordDeliveryResult take the new state as a parameter; its callers pass exactly the three listed end states, so the closed set is expected rather than '*'."
+machines:
+  - name: "RunTriggerEventStatus"
+    states: ["PENDING", "PROCESSING", "PROCESSED", "FAILED"]
+    initial: ["PENDING"]
+    transitions:
+      - {from: [], to: ["PENDING"], trigger: "enqueueIfQualifying", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventWriter.java", line: 63}}
+      - {from: ["PENDING"], to: ["PROCESSING"], trigger: "claim", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventTransactions.java", line: 38}}
+      - {from: ["PROCESSING"], to: ["FAILED", "PENDING", "PROCESSED"], trigger: "recordResult", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventTransactions.java", line: 57}}
+      - {from: ["PROCESSING"], to: ["PENDING"], trigger: "sweepStuckProcessingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventTransactions.java", line: 69}}
+      - {from: ["PROCESSING"], to: ["FAILED"], trigger: "sweepStuckProcessingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventTransactions.java", line: 71}}
+      - {from: ["FAILED"], to: ["PENDING"], trigger: "rearmForRetry", write: {file: "api/src/main/java/io/terrakube/api/plugin/scheduler/trigger/RunTriggerEventTransactions.java", line: 94}}
+  - name: "RepoWebhookDeliveryStatus"
+    states: ["PENDING", "PROCESSING", "PROCESSED", "FAILED"]
+    initial: ["PENDING"]
+    transitions:
+      - {from: [], to: ["PENDING"], trigger: "enqueue", write: {file: "api/src/main/java/io/terrakube/api/plugin/vcs/RepoWebhookDeliveryTransactions.java", line: 47}}
+      - {from: ["PENDING"], to: ["PROCESSING"], trigger: "claim", write: {file: "api/src/main/java/io/terrakube/api/plugin/vcs/RepoWebhookDeliveryTransactions.java", line: 59}}
+      - {from: ["PROCESSING"], to: ["FAILED", "PENDING", "PROCESSED"], trigger: "recordResult", write: {file: "api/src/main/java/io/terrakube/api/plugin/vcs/RepoWebhookDeliveryTransactions.java", line: 87}}
+      - {from: ["PROCESSING"], to: ["PENDING"], trigger: "sweepStuckProcessingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/vcs/RepoWebhookDeliveryTransactions.java", line: 102}}
+      - {from: ["PROCESSING"], to: ["FAILED"], trigger: "sweepStuckProcessingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/vcs/RepoWebhookDeliveryTransactions.java", line: 104}}
+  - name: "NotificationOutboxStatus"
+    states: ["PENDING", "SENDING", "SENT", "FAILED", "SKIPPED"]
+    initial: ["PENDING"]
+    transitions:
+      - {from: [], to: ["PENDING"], trigger: "saveOutboxRow", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/JobNotificationTrigger.java", line: 126}}
+      - {from: [], to: ["PENDING"], trigger: "sendPolicyViolationNotification", write: {file: "api/src/main/java/io/terrakube/api/plugin/policy/PolicyNotificationService.java", line: 71}}
+      - {from: ["PENDING"], to: ["SENDING"], trigger: "claim", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 45}}
+      - {from: ["SENDING"], to: ["SKIPPED"], trigger: "skipSupersededRow", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 86}}
+      - {from: ["SENDING"], to: ["FAILED", "PENDING", "SENT"], trigger: "recordResult", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 103}}
+      - {from: ["FAILED"], to: ["PENDING"], trigger: "rearmForRetry", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 117}}
+      - {from: ["SENDING"], to: ["PENDING"], trigger: "sweepStuckSendingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 129}}
+      - {from: ["SENDING"], to: ["FAILED"], trigger: "sweepStuckSendingRows", write: {file: "api/src/main/java/io/terrakube/api/plugin/notification/NotificationOutboxTransactions.java", line: 131}}

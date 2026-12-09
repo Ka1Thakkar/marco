@@ -149,6 +149,15 @@ Java support (enums with two or more constants, the fields typed by them, and wr
 
 These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Linking Spring routes, listeners and schedules through resolved calls to the writes (flow only) leaves all eight scores unchanged. So do routes and topics named by constants, routes kept apart per service in multi-module repositories, and initial states from Liquibase and Flyway column defaults. On Terrakube (`25af7600`, not a golden) the changelogs add one initial state, `Step.logStatus` = `UNKNOWN`, which source review confirms: the field has no initializer and the `log_status` column defaults to `UNKNOWN`. Migrations run in the order the database runs them: a Liquibase master changelog's includes as written, then other files by version, so a later default or `dropDefaultValue` wins. Java holders now carry a data shape (fields, superclass fields, record components); scores are unchanged.
 
+A third Java golden, Terrakube (`25af7600`), covers three outbox state machines in a large Spring app (run trigger events, repo webhook deliveries, notification outbox). It was written from source review before marco's output was read. Its moves are what real Spring code does: creates via `setStatus` on a new entity, and every later move through Spring Data `@Modifying @Query` UPDATEs whose expected and new states are call arguments.
+
+| Engine | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| before | 100.00% / 100.00% | 100.00% / 100.00% | 0.00% / 0.00% (0 of 18) | 0.00% / 0.00% (0 of 19) |
+| after | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+Two changes closed the gap. A setter's constant names its enum (`RepoWebhookDeliveryStatus.PENDING`), which picks one domain among several with a `status` field, and a set on an object the method just made is a create. Repository UPDATEs are read: the JPQL or SQL `SET field = :param` and `WHERE field = :param` (or `IN :list`) are bound to each call's arguments by `@Param` name or position; an argument that is a parameter of the calling method is followed to the callers of that method, matched by the receiver's declared type, so `recordResult(newStatus)` gets the three states its callers pass. The other eight goldens are unchanged. These rules were built after the golden showed the gap, so the score is not an independent test of them; the unscored Terrakube machines were reviewed by hand instead (`CliAuthSessionStatus` CODE_ISSUED→EXCHANGED, `JobStatus` queue/running→failed on heartbeat expiry, both confirmed in source). A guard held in a `List` constant (`ACTIVE_STATUSES`) is left as `*`. `JobStatus` and `VcsStatus` are not scored: each name is a Java enum and a TypeScript type, and a golden name must match one machine.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08
