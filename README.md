@@ -69,6 +69,11 @@ cd crates/marco-app && cargo tauri build --bundles app
 
 To put the CLI on your PATH from source: `cargo install --path crates/marco-cli`.
 
+## Research basis and references
+
+- **State-machine inference background:** [Mining Specifications](https://www.cs.purdue.edu/homes/xyzhang/spring07/Papers/p4-ammons.pdf) (Ammons, Bodik and Larus, POPL 2002) learns API protocol state machines from execution traces. Specification mining and the related idea of typestate inform marco's approach to recovering state-dependent behaviour. The current engine instead uses static analysis of TypeScript state values, writes and guards; it does not implement the paper's trace-learning algorithm.
+- **Planned system-map evaluation:** [Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications](https://arxiv.org/abs/2412.08352) (Schneider et al., 2024) compares recovered architecture against ground truth. Its method and dataset are proposed benchmarks for marco's service and connection recovery; marco has not yet been evaluated on that dataset.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
