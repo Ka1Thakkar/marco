@@ -1,11 +1,25 @@
 import { Icon } from "./Icon";
 import { keyHint } from "./shortcuts";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { layout } from "./layout";
 import { guardsOf, label } from "./model";
 import { SchemaView } from "./SourcePane";
 import { useStore } from "./store";
 import type { Machine } from "./types";
+import {
+  isFiltering,
+  matches,
+  noFilter,
+  toggle,
+  type Confidence,
+  type Kind,
+} from "./transitionFilter";
+
+const CONFIDENCES: Confidence[] = ["high", "medium", "low"];
+const KINDS: [Kind, string][] = [
+  ["starts", "Starts"],
+  ["moves", "Moves"],
+];
 export function Inspector({ machine }: { machine: Machine }) {
   const { s, dispatch } = useStore();
   const L=useMemo(()=>layout(machine),[machine]);
@@ -15,6 +29,11 @@ export function Inspector({ machine }: { machine: Machine }) {
     (s.state
       ? machine.transitions.filter((t) => t.to.includes(s.state!))
       : machine.transitions);
+  const [chosen, setFilter] = useState(noFilter);
+  const comparing = machine.transitions.some((t) => t.diff || t.edited);
+  // "Changed" means nothing outside compare mode, even if it was left on.
+  const filter = comparing ? chosen : { ...chosen, changedOnly: false };
+  const shown = ts.filter((t) => matches(t, filter));
   const shape = machine.shapes?.[0],
     selected = s.state ?? edge?.to ?? "*";
   const example = shape?.examples[selected] ?? shape?.examples["*"];
@@ -74,7 +93,59 @@ export function Inspector({ machine }: { machine: Machine }) {
             <h4>Arrives from</h4>
           </>
         )}
-        {ts.map((t, i) => (
+        <div className="tfilter">
+          <input
+            type="search"
+            placeholder="Filter transitions"
+            aria-label="Filter transitions by trigger, state, guard, file or code"
+            value={filter.text}
+            onChange={(e) => setFilter({ ...filter, text: e.target.value })}
+          />
+          <div className="chips">
+            {CONFIDENCES.map((c) => (
+              <button
+                key={c}
+                className={"chip " + c + (filter.confidence.has(c) ? " on" : "")}
+                aria-pressed={filter.confidence.has(c)}
+                onClick={() => setFilter({ ...filter, confidence: toggle(filter.confidence, c) })}
+              >
+                {c}
+              </button>
+            ))}
+            <span className="sep" />
+            {KINDS.map(([k, name]) => (
+              <button
+                key={k}
+                className={"chip" + (filter.kind.has(k) ? " on" : "")}
+                aria-pressed={filter.kind.has(k)}
+                onClick={() => setFilter({ ...filter, kind: toggle(filter.kind, k) })}
+              >
+                {name}
+              </button>
+            ))}
+            {comparing && (
+              <button
+                className={"chip" + (filter.changedOnly ? " on" : "")}
+                aria-pressed={filter.changedOnly}
+                onClick={() => setFilter({ ...filter, changedOnly: !filter.changedOnly })}
+              >
+                Changed
+              </button>
+            )}
+          </div>
+          {isFiltering(filter) && (
+            <div className="count">
+              {shown.length} of {ts.length}
+              <button className="clear" onClick={() => setFilter(noFilter())}>
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+        {isFiltering(filter) && shown.length === 0 && (
+          <div className="none">No transitions match.</div>
+        )}
+        {shown.map((t, i) => (
           <div key={i} className={"it " + (t.diff ?? "")}>
             <b>{label(t)}</b> {t.initial ? "starts it" : t.from.join(", ")} →{" "}
             {t.to.join(", ")}

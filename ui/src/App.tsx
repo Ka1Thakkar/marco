@@ -331,7 +331,7 @@ export function App() {
         </div>
         <Handle name="right" />
         <Pane name="right">
-          <Inspector machine={machine} />
+          <Inspector key={machine.name} machine={machine} />
         </Pane>
       </main>
       {s.settings && <ShortcutSheet save={save} />}
