@@ -55,10 +55,25 @@ struct Index<'t> {
     validators: HashMap<String, Decl<'t>>,
     /// Convex tables: name -> the object passed to `defineTable`.
     tables: HashMap<String, Decl<'t>>,
+    /// Named declarations one shape may still expand. Entity types that refer
+    /// to each other fan out exponentially; past the budget, names stay names.
+    budget: std::cell::Cell<usize>,
+}
+
+/// Expansions allowed per shape: far more than a readable shape needs.
+const BUDGET: usize = 60;
+
+impl Index<'_> {
+    /// Spend one expansion, if any are left.
+    fn spend(&self) -> bool {
+        let left = self.budget.get();
+        self.budget.set(left.saturating_sub(1));
+        left > 0
+    }
 }
 
 fn build_index(files: &[SourceFile]) -> Index<'_> {
-    let mut index = Index { types: HashMap::new(), validators: HashMap::new(), tables: HashMap::new() };
+    let mut index = Index { types: HashMap::new(), validators: HashMap::new(), tables: HashMap::new(), budget: std::cell::Cell::new(BUDGET) };
     for file in files {
         let src = file.text.as_str();
         walk(file.tree_root(), &mut |node| match node.kind() {
@@ -114,7 +129,7 @@ fn convex_shape(node: Node, file: &SourceFile, index: &Index, depth: usize, seen
             if seen.contains(&name) {
                 return (Shape::Ref(format!("{name}, recursive")), false);
             }
-            if depth < MAX_DEPTH {
+            if depth < MAX_DEPTH && index.spend() {
                 seen.insert(name.clone());
                 let out = convex_shape(decl.node, decl.file, index, depth + 1, seen);
                 seen.remove(&name);
@@ -233,7 +248,7 @@ fn ts_shape(node: Node, file: &SourceFile, index: &Index, depth: usize, seen: &m
                 // A generic type declared in the repo (`EntityId<"note">`): expand its
                 // declaration, ignoring the type arguments.
                 _ => match index.types.get(name) {
-                    Some(decl) if depth < MAX_DEPTH && !seen.contains(name) => {
+                    Some(decl) if depth < MAX_DEPTH && !seen.contains(name) && index.spend() => {
                         seen.insert(name.to_string());
                         let out = ts_shape(decl.node, decl.file, index, depth + 1, seen);
                         seen.remove(name);
@@ -249,7 +264,7 @@ fn ts_shape(node: Node, file: &SourceFile, index: &Index, depth: usize, seen: &m
                 if seen.contains(&name) {
                     return Shape::Ref(format!("{name}, recursive"));
                 }
-                if depth < MAX_DEPTH {
+                if depth < MAX_DEPTH && index.spend() {
                     seen.insert(name.clone());
                     let out = ts_shape(decl.node, decl.file, index, depth + 1, seen);
                     seen.remove(&name);
@@ -504,6 +519,7 @@ pub(crate) fn attach_shapes(files: &[SourceFile], domains: &mut [Domain]) {
                 continue;
             }
             let mut seen = HashSet::new();
+            index.budget.set(BUDGET);
             let (shape, decl) = match d.realm {
                 Realm::Convex => match index.tables.get(&h.owner) {
                     Some(decl) => (convex_object(decl.node, decl.file, &index, 1, &mut seen), decl),

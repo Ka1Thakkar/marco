@@ -64,20 +64,36 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
 }
 
 fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Graph> {
+    // `MARCO_TIMINGS=1` prints how long each phase took, to stderr.
+    let timings = std::env::var_os("MARCO_TIMINGS").is_some();
+    let mut last = std::time::Instant::now();
+    let mut lap = |phase: &str| {
+        if timings {
+            eprintln!("{phase:>10} {:>8.2?}", last.elapsed());
+        }
+        last = std::time::Instant::now();
+    };
     let recognizers = recognize::builtin_for(&ws.npm_dependencies, ws.has_package_json)?;
     let facts = recognize::run(&recognizers, &ws.files);
+    lap("recognize");
     let mut enums = domains::enums(&ws.files);
     enums.extend(prisma::enums(&ws.schemas));
     let _enums = syntax::EnumScope::new(enums);
     let mut domains = domains::discover_domains(&ws.files);
     domains.extend(prisma::domains(&ws.schemas));
+    lap("domains");
     let calls = callers::CallIndex::new(&ws.files);
+    lap("calls");
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
+    lap("writes");
     shape::attach_shapes(&ws.files, &mut domains);
+    lap("shapes");
     domains.extend(explicit::explicit_machines(&ws.files, &facts));
     build::sort_domains(&mut domains);
     let mut graph = build::graph(root, ws.files.len(), facts.recognizers_run.clone(), &domains);
     http::append(&mut graph, &ws.files, &facts);
+    lap("graph");
     flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);
+    lap("flow");
     Ok(graph)
 }

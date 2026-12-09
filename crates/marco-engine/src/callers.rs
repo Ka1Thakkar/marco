@@ -30,6 +30,11 @@ pub(crate) struct CallIndex<'a> {
     functions: Vec<Function<'a>>,
     calls: Vec<Call<'a>>,
     imports: BTreeMap<(usize, String), BTreeSet<usize>>,
+    /// File index by relative path, for resolving imports.
+    paths: HashMap<&'a str, usize>,
+    /// Functions by file and name, and by file and syntax node.
+    named: HashMap<(usize, String), Vec<usize>>,
+    by_node: HashMap<(usize, usize), usize>,
 }
 
 fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
@@ -147,7 +152,9 @@ fn simple(n: Node, src: &str) -> Option<String> {
 
 impl<'a> CallIndex<'a> {
     pub(crate) fn new(files: &'a [SourceFile]) -> Self {
-        let mut index = Self { files, functions: Vec::new(), calls: Vec::new(), imports: BTreeMap::new() };
+        let paths = files.iter().enumerate().map(|(i, f)| (f.rel.as_str(), i)).collect();
+        let mut index =
+            Self { files, functions: Vec::new(), calls: Vec::new(), imports: BTreeMap::new(), paths, named: HashMap::new(), by_node: HashMap::new() };
         for (file, source) in files.iter().enumerate() {
             let src = &source.text;
             walk(source.tree_root(), &mut |node| {
@@ -176,6 +183,10 @@ impl<'a> CallIndex<'a> {
                 }
                 index.functions.push(Function { file, node, name: text(name, src).into(), receiver, scope: scope(node), open: exported(node) });
             });
+        }
+        for (id, f) in index.functions.iter().enumerate() {
+            index.named.entry((f.file, f.name.clone())).or_default().push(id);
+            index.by_node.insert((f.file, f.node.id()), id);
         }
         let mut exports = BTreeMap::<(usize, String), BTreeSet<usize>>::new();
         for (id, f) in index.functions.iter().enumerate() {
@@ -318,6 +329,10 @@ impl<'a> CallIndex<'a> {
         })
     }
 
+    fn function_at(&self, file: usize, node: Node) -> Option<usize> {
+        self.by_node.get(&(file, node.id())).copied()
+    }
+
     fn resolve(&self, file: usize, callee: Node) -> Option<usize> {
         let src = &self.files[file].text;
         let (name, receiver) = match callee.kind() {
@@ -327,15 +342,17 @@ impl<'a> CallIndex<'a> {
         };
         let receiver = if receiver.as_deref() == Some("this") {
             let enclosing = enclosing_function(callee)?;
-            self.functions.iter().find(|f| f.file == file && f.node.id() == enclosing.id())?.receiver.clone()
+            self.functions[self.function_at(file, enclosing)?].receiver.clone()
         } else {
             receiver
         };
         let mut matches: Vec<_> = self
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.file == file && f.name == name && f.receiver == receiver && contains(f.scope, callee))
+            .named
+            .get(&(file, name.to_string()))
+            .into_iter()
+            .flatten()
+            .map(|&id| (id, &self.functions[id]))
+            .filter(|(_, f)| f.receiver == receiver && contains(f.scope, callee))
             .collect();
         matches.sort_by_key(|(_, f)| f.scope.end_byte() - f.scope.start_byte());
         if let Some((id, first)) = matches.first() {
@@ -368,19 +385,13 @@ impl<'a> CallIndex<'a> {
             }
         }
         let base = clean.to_str()?;
-        let candidates: Vec<_> = self
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                f.rel == base
-                    || ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"]
-                        .iter()
-                        .any(|ext| f.rel == format!("{base}.{ext}") || f.rel == format!("{base}/index.{ext}"))
-            })
-            .map(|(i, _)| i)
-            .collect();
-        (candidates.len() == 1).then(|| candidates[0])
+        let mut candidates = BTreeSet::new();
+        candidates.extend(self.paths.get(base).copied());
+        for ext in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
+            candidates.extend(self.paths.get(format!("{base}.{ext}").as_str()).copied());
+            candidates.extend(self.paths.get(format!("{base}/index.{ext}").as_str()).copied());
+        }
+        (candidates.len() == 1).then(|| *candidates.first().unwrap())
     }
 
     fn module_store(&self, file: usize, object: &str) -> bool {
@@ -407,7 +418,7 @@ impl<'a> CallIndex<'a> {
 
     pub(crate) fn infer(&self, file: usize, write: Node, object: Node, field: &str, domain: &[String]) -> Option<(BTreeSet<String>, Vec<Guard>)> {
         let function = enclosing_function(write)?;
-        let id = self.functions.iter().position(|f| f.file == file && f.node.id() == function.id())?;
+        let id = self.function_at(file, function)?;
         let object = simple(object, &self.files[file].text)?;
         if aliased(function, &object, &self.files[file].text)
             || invalidated(function, function.start_byte(), write.start_byte(), &object, &self.files[file].text)
@@ -463,7 +474,7 @@ impl<'a> CallIndex<'a> {
                 if aliased(caller_node.unwrap_or(file.tree_root()), &mapped, &file.text) {
                     return None;
                 }
-                let caller = caller_node.and_then(|n| self.functions.iter().position(|f| f.file == call.file && f.node.id() == n.id()));
+                let caller = caller_node.and_then(|n| self.function_at(call.file, n));
                 for (cond, positive) in dominating_conditions(call.node) {
                     // constraint_from intentionally accepts any receiver for local
                     // inference. Here require every tested state receiver to match.
