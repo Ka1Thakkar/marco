@@ -16,6 +16,7 @@ mod lang;
 mod links;
 mod model;
 mod prisma;
+mod python;
 mod recognize;
 mod shape;
 pub mod snippet;

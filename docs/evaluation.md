@@ -162,6 +162,17 @@ Many Spring services keep states in `String` columns rather than enums. A `Strin
 
 The same change stops TypeScript writes from being matched against Java domains. Adapter domains are now added after TypeScript writes are collected, which removed seventeen `ui/*.tsx` writes on Terrakube that had been pinned to Java enums (`JobStatus`, `Category`, `VcsStatus` and others) because a UI object literal used the same field name and value. None was scored.
 
+Python is the second adapter. Two Python goldens were written from source review before marco read any Python: healthchecks (`08c33eb8`, `Check.status`, a CharField with literal `choices`) and wagtail (`b88adbc6`, the moderation workflow's `WorkflowState.status` and `TaskState.status`, choices built from class constants). Machines from Django `choices` are named `Model.field` and their states are the stored values; enum machines are named after the enum and their states are member names.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| healthchecks | 100.00% / 100.00% | 100.00% / 100.00% | 83.33% / 100.00% | 83.33% / 83.33% |
+| wagtail | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+The healthchecks gap is one write. `sendalerts` sets `down` with a queryset filtered by `exclude(status="down")`, so marco reports the prior states as `new`, `paused` or `up`. Only `up` reaches the write, because the function returns early unless `get_status()` computes `down`, and that takes reading `get_status`. On the first run, three more extras came from unsaved `Check` objects built only to render sample notifications. A new model instance (a class built on `Model`) now counts as a create only when the function stores it (`.save()`, `return`, or passing it to a call such as `session.add`). That rule was added after the golden showed the gap, so the score is not an independent test of it. The other nine goldens are unchanged.
+
+On Netflix Dispatch (`dd2837e8`, not a golden), resolving classes through `from … import` and skipping Alembic revision snapshots were needed before `CaseStatus` and `IncidentStatus` appeared. Dispatch moves cases through Pydantic payloads; `CaseUpdate(status=...)` is read as an update, not a create, following the FastAPI `XCreate`/`XUpdate` naming convention.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

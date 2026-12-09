@@ -1758,3 +1758,165 @@ fn java_string_states_by_package_and_column() {
     assert!(t.contains(&("send", v(&["*"]), v(&["SENT"]))), "the imported Upload, not b's: {t:?}");
     assert!(t.contains(&("done", v(&["SENT"]), v(&["DONE"]))), "a native UPDATE on the @Column name: {t:?}");
 }
+
+#[test]
+fn python_enums_and_django_choices_are_machines() {
+    let enums = r#"
+from enum import StrEnum
+
+class BaseEnum(StrEnum):
+    pass
+
+class JobStatus(BaseEnum):
+    queued = "Queued"
+    running = "Running"
+    done = "Done"
+    failed = "Failed"
+"#;
+    let models = r#"
+from django.db import models
+from sqlalchemy import Column, String
+from .enums import JobStatus
+
+STATES = (("open", "Open"), ("held", "Held"), ("shut", "Shut"))
+
+class Job(Base):
+    status = Column(String, default=JobStatus.queued)
+
+class JobUpdate(BaseModel):
+    status: JobStatus | None = None
+
+class Ticket(models.Model):
+    OPEN = "open"
+    state = models.CharField(max_length=8, choices=STATES, default=OPEN)
+
+    def hold(self):
+        if self.state != self.OPEN:
+            raise ValueError("not open")
+        self.state = "held"
+
+    def release(self):
+        if self.state == "shut":
+            return
+        self.state = "open"
+
+    def close(self, hard):
+        if self.state not in ("open", "held"):
+            raise ValueError()
+        self.state = "shut" if hard else "held"
+"#;
+    let service = r#"
+from .models import Job, JobUpdate, Ticket
+from .enums import JobStatus
+
+def start(job: Job):
+    if job.status == JobStatus.queued:
+        job.status = JobStatus.running
+
+def finish(job_id, ok):
+    outcome = JobStatus.done if ok else JobStatus.failed
+    update(job_id, JobUpdate(status=outcome))
+
+def open_ticket():
+    return Ticket.objects.create(state="open")
+
+def sweep():
+    Ticket.objects.filter(state="held").update(state="shut")
+
+def preview():
+    sample = Ticket(state="shut")
+    render(owner=sample)
+
+jobs = {}
+
+def run(job_id):
+    if jobs[job_id]["status"] != JobStatus.queued:
+        return
+    jobs[job_id]["status"] = JobStatus.running
+"#;
+    let g = index_sources(
+        &[
+            ("app/enums.py", enums),
+            ("app/models.py", models),
+            ("app/service.py", service),
+            ("app/tests/test_service.py", "def test(j):\n    j.status = JobStatus.done\n"),
+        ],
+        &[],
+    )
+    .unwrap();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let t = |m: &StateMachine, trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let job = machine(&g, "JobStatus");
+    assert_eq!(values(job), ["queued", "running", "done", "failed"], "members of an enum built on a project base enum");
+    assert_eq!(job.states.iter().filter(|s| s.initial).map(|s| s.value.as_str()).collect::<Vec<_>>(), ["queued"], "a column default");
+    assert_eq!(t(job, "start"), vec![(v(&["queued"]), v(&["running"]))], "a typed parameter, guarded by ==");
+    assert_eq!(t(job, "finish"), vec![(v(&["*"]), v(&["done", "failed"]))], "an Update payload is a move, its value a ternary local");
+    assert!(t(job, "test").is_empty(), "tests are skipped");
+    assert_eq!(t(job, "run"), vec![(v(&["queued"]), v(&["running"]))], "a dict entry, read and written by key");
+
+    let ticket = machine(&g, "Ticket.state");
+    assert_eq!(values(ticket), ["open", "held", "shut"], "literal choices");
+    assert_eq!(t(ticket, "hold"), vec![(v(&["open"]), v(&["held"]))], "an early raise on != a class constant");
+    assert_eq!(t(ticket, "release"), vec![(v(&["held", "open"]), v(&["open"]))], "an early return on == leaves every other state");
+    assert_eq!(t(ticket, "close"), vec![(v(&["held", "open"]), v(&["held", "shut"]))], "not in, and a ternary");
+    assert_eq!(t(ticket, "open_ticket"), vec![(v(&[]), v(&["open"]))], "objects.create is a create");
+    assert_eq!(t(ticket, "sweep"), vec![(v(&["held"]), v(&["shut"]))], "a filtered queryset update");
+    assert!(t(ticket, "preview").is_empty(), "a model never stored is a stand-in");
+}
+
+#[test]
+fn python_guards_and_machines_stay_with_their_object() {
+    let a = r#"
+from enum import Enum
+
+class Status(Enum):
+    A = "a"
+    B = "b"
+
+class Job:
+    status: Status = Status.A
+
+class Other:
+    pass
+
+def loop(job: Job, flag):
+    s = Status.A
+    s = s if flag else Status.B
+    job.status = s
+
+def other_guard(job: Job, other: Job):
+    if other.status == Status.A:
+        job.status = Status.B
+
+def rewrite(job: Job):
+    if job.status == Status.A:
+        job.status = Status.B
+        job.status = Status.A
+
+def unrelated(obj: Other):
+    obj.status = Status.B
+"#;
+    let b = r#"
+from enum import Enum
+from a import Job
+
+class Status(Enum):
+    A = "different_a"
+    B = "different_b"
+
+def lookalike(job: Job):
+    job.status = Status.B
+"#;
+    let g = index_sources(&[("a.py", a), ("b.py", b)], &[]).unwrap();
+    let m = g.state_machines.iter().find(|m| m.name == "Status" && !m.transitions.is_empty()).expect("a.Status");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = m.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.iter().all(|x| x.0 != "loop"), "a local defined through itself is unknown, not a crash: {t:?}");
+    assert!(t.contains(&("other_guard", v(&["*"]), v(&["B"]))), "a guard on another object says nothing: {t:?}");
+    assert!(t.contains(&("rewrite", v(&["A"]), v(&["B"]))), "{t:?}");
+    assert!(t.contains(&("rewrite", v(&["*"]), v(&["A"]))), "a guard before an earlier write is stale: {t:?}");
+    assert!(t.iter().all(|x| x.0 != "unrelated"), "a known class without the field takes no write: {t:?}");
+    assert!(t.iter().all(|x| x.0 != "lookalike"), "b.Status is another enum: {t:?}");
+}

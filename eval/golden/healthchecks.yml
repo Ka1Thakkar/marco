@@ -1,0 +1,16 @@
+repo: healthchecks
+commit: 08c33eb8e40248652dfb0e12ceab63fe17ad304e
+notes: "Source: https://github.com/healthchecks/healthchecks, BSD-3-Clause. Scope: Check.status, the one lifecycle in the Django app; written from source review before marco read any Python. The field is a CharField with choices=STATUSES (up, down, new, paused) and default 'new', so new checks start 'new' without an explicit write. Writes: Check.ping sets 'up' or 'down' (new_status, a ternary into a local) only when it differs from the current status, which excludes a self loop but no other state, so the prior state is '*'. pause (API and web) returns early when already paused, so it moves from the other three states. resume (API and web) refuses anything but paused. clear_events resets any state to 'new'. update_timeout moves 'up' to 'down' when the new schedule is already overdue. sendalerts' handle_going_down sets 'down' with a queryset update filtered on the status it read, and returns before that unless get_status() says down, which for a stored status other than 'up' is the stored status itself, so only 'up' reaches the write. Two unsaved dummy Check objects built for sample notifications (senddeletionscheduled, the channel test view) are not state moves and are left out."
+machines:
+  - name: "Check.status"
+    states: ["up", "down", "new", "paused"]
+    initial: ["new"]
+    transitions:
+      - {from: ["*"], to: ["down", "up"], trigger: "ping", write: {file: "hc/api/models.py", line: 539}}
+      - {from: ["down", "new", "up"], to: ["paused"], trigger: "pause", write: {file: "hc/api/views.py", line: 581}}
+      - {from: ["paused"], to: ["new"], trigger: "resume", write: {file: "hc/api/views.py", line: 606}}
+      - {from: ["up"], to: ["down"], trigger: "update_timeout", write: {file: "hc/front/views.py", line: 655}}
+      - {from: ["down", "new", "up"], to: ["paused"], trigger: "pause", write: {file: "hc/front/views.py", line: 842}}
+      - {from: ["paused"], to: ["new"], trigger: "resume", write: {file: "hc/front/views.py", line: 867}}
+      - {from: ["*"], to: ["new"], trigger: "clear_events", write: {file: "hc/front/views.py", line: 891}}
+      - {from: ["up"], to: ["down"], trigger: "handle_going_down", write: {file: "hc/api/management/commands/sendalerts.py", line: 165}}
