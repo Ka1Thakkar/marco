@@ -36,7 +36,7 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .studio { display: grid; grid-template-rows: 40px minmax(0, 1fr); height: 100%; }
 .top { display: flex; align-items: stretch; gap: 0; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
 .top > * { display: flex; align-items: center; }
-.mac-window .top { padding-left: 78px; } .mac-window .logo { border-left: 1px solid var(--line); }
+.mac-window .top { padding-left: 84px; } .mac-window .logo { border-left: 1px solid var(--line); }
 .logo { gap: 8px; padding: 0 14px; font-weight: 600; letter-spacing: -.01em; border-right: 1px solid var(--line); }
 .logo svg { width: 20px; height: 20px; display: block; }
 .ds { padding: 0 6px; border-right: 1px solid var(--line); }

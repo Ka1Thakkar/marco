@@ -16,9 +16,17 @@ if (window.__TAURI__ && /Mac/.test(navigator.userAgent)) {
       .isFullscreen()
       .then((full) => root.classList.toggle("mac-window", !full))
       .catch(() => root.classList.add("mac-window"));
+  // The webview resizes during the full-screen animation, before the window
+  // reports its new state, so check again once resizing has settled.
+  let timers: number[] = [];
+  const settle = () => {
+    timers.forEach(clearTimeout);
+    timers = [150, 600, 1200].map((ms) => window.setTimeout(update, ms));
+    update();
+  };
   root.classList.add("mac-window");
   update();
-  window.addEventListener("resize", update);
+  window.addEventListener("resize", settle);
 }
 createRoot(document.getElementById("root")!).render(
   <StoreProvider>
