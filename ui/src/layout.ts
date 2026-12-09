@@ -120,11 +120,7 @@ export function layout(m: Machine) {
 export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
   if (a === b) {
     const cx = a.x + a.w / 2;
-    return {
-      d: `M${cx - 12} ${a.y} C${cx - 30} ${a.y - 44},${cx + 30} ${a.y - 44},${cx + 12} ${a.y}`,
-      x: cx,
-      y: a.y - 38,
-    };
+    return curve([cx - 12, a.y, cx - 30, a.y - 44, cx + 30, a.y - 44, cx + 12, a.y], cx, a.y - 38);
   }
   if (b.l > a.l) {
     const ax = a.x + a.w,
@@ -132,11 +128,7 @@ export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
       bx = b.x,
       by = b.y + b.h / 2,
       dx = (bx - ax) / 2;
-    return {
-      d: `M${ax} ${ay} C${ax + dx} ${ay},${bx - dx} ${by},${bx} ${by}`,
-      x: (ax + bx) / 2,
-      y: (ay + by) / 2 - 6,
-    };
+    return curve([ax, ay, ax + dx, ay, bx - dx, by, bx, by], (ax + bx) / 2, (ay + by) / 2 - 6);
   }
   if (b.l === a.l) {
     const x1 = a.x + a.w,
@@ -144,11 +136,7 @@ export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
       x2 = b.x + b.w,
       y2 = b.y + b.h / 2,
       o = Math.max(x1, x2) + 34 + 16 * bend.n;
-    return {
-      d: `M${x1} ${y1} C${o} ${y1},${o} ${y2},${x2} ${y2}`,
-      x: o - 2,
-      y: (y1 + y2) / 2 + 4,
-    };
+    return curve([x1, y1, o, y1, o, y2, x2, y2], o - 2, (y1 + y2) / 2 + 4);
   }
   const sx = a.x + a.w / 2,
     ex = b.x + b.w / 2,
@@ -157,12 +145,33 @@ export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
     ey = dn ? b.y + b.h : b.y,
     off = (dn ? 1 : -1) * (40 + 18 * bend.n + Math.abs(sx - ex) * 0.1),
     my = (dn ? Math.max(sy, ey) : Math.min(sy, ey)) + off;
-  return {
-    d: `M${sx} ${sy} C${sx} ${my},${ex} ${my},${ex} ${ey}`,
-    x: (sx + ex) / 2,
-    y: my + (dn ? -4 : 12),
-  };
+  return curve([sx, sy, sx, my, ex, my, ex, ey], (sx + ex) / 2, my + (dn ? -4 : 12));
 }
+
+/** A cubic Bézier from its four points, with where its label sits. */
+function curve(c: number[], x: number, y: number) {
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = c;
+  return { d: `M${x0} ${y0} C${x1} ${y1},${x2} ${y2},${x3} ${y3}`, c, x, y };
+}
+
+/** Points along a cubic Bézier, close enough to bound what it draws. */
+function samples(c: number[]) {
+  const out: [number, number][] = [];
+  for (let i = 0; i <= 16; i++) {
+    const t = i / 16,
+      u = 1 - t,
+      a = u * u * u,
+      b = 3 * u * u * t,
+      d = 3 * u * t * t,
+      e = t * t * t;
+    out.push([a * c[0] + b * c[2] + d * c[4] + e * c[6], a * c[1] + b * c[3] + d * c[5] + e * c[7]]);
+  }
+  return out;
+}
+
+/** Header height of a cluster card, and the room kept around its content. */
+const HEADER = 60,
+  MARGIN = 16;
 
 export function packClusters(machines: Machine[]) {
   let x = 0,
@@ -172,16 +181,12 @@ export function packClusters(machines: Machine[]) {
     const L = layout(m),
       w = L.width + 20,
       height = L.height + 40;
-    if (x + w > 2100 && x) {
-      x = 0;
-      y += h + 70;
-      h = 0;
-    }
     const placed: { x: number; y: number; w: number }[] = [];
     const geometry = new Map<
       string,
       {
         d: string;
+        c: number[];
         x: number;
         y: number;
         text: string;
@@ -215,9 +220,39 @@ export function packClusters(machines: Machine[]) {
       placed.push({ ...p, w: tw });
       geometry.set(e.key, { ...p, full, text, tw });
     }
-    const c = { m, L, x, y, w, h: height, geometry };
-    x += w + 70;
-    h = Math.max(h, height);
+    // Measure everything drawn (states, curves, labels), then move the content
+    // below the header and size the card so nothing crosses its frame.
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    const grow = (x: number, y: number) => {
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    };
+    for (const p of L.pos.values()) {
+      grow(p.x, p.y);
+      grow(p.x + p.w, p.y + p.h);
+    }
+    for (const g of geometry.values()) {
+      for (const [px, py] of samples(g.c)) grow(px, py);
+      grow(g.x - g.tw / 2, g.y - 11);
+      grow(g.x + g.tw / 2, g.y + 4);
+    }
+    const ox = Math.max(10, MARGIN - minX),
+      oy = Math.max(30, HEADER + MARGIN - minY),
+      cw = Math.max(w, ox + maxX + MARGIN),
+      ch = Math.max(height, oy + maxY + MARGIN);
+    if (x + cw > 2100 && x) {
+      x = 0;
+      y += h + 70;
+      h = 0;
+    }
+    const c = { m, L, x, y, w: cw, h: ch, ox, oy, geometry };
+    x += cw + 70;
+    h = Math.max(h, ch);
     return c;
   });
 }

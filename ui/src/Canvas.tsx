@@ -61,6 +61,24 @@ export const Canvas = forwardRef<
     },
     fit,
   }));
+  // Opening or resizing the left pane moves the canvas's left edge. Pan by the
+  // same amount so the diagram stays put on screen, as it does for the right
+  // and bottom panes, which only move edges the camera is not anchored to.
+  useEffect(() => {
+    const el = svg.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let left = el.getBoundingClientRect().left;
+    const observer = new ResizeObserver(() => {
+      const now = el.getBoundingClientRect().left;
+      if (now !== left) {
+        camera.current.x -= now - left;
+        left = now;
+        paint();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   useEffect(() => {
     fit(s.machine ?? machines.find((m) => m.lifecycle)?.name ?? machines[0]?.name);
     return () => cancelAnimationFrame(frame.current);
@@ -183,7 +201,7 @@ export const Canvas = forwardRef<
                 {c.m.app} {c.m.diff}
               </text>
               <line className="div" x2={c.w} y1="60" y2="60" />
-              <g transform="translate(10,30)">
+              <g transform={`translate(${c.ox},${c.oy})`}>
                 {c.L.edges.map((e, i) => {
                   const p = c.geometry.get(e.key);
                   if (!p) return null;

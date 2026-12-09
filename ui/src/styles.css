@@ -138,18 +138,18 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .ed.chg path.v { stroke: var(--chg); stroke-width: 1.6; } .ed.chg text { fill: var(--chg); }
 .ed { cursor: pointer; } .dim2 { opacity: .2; }
 .dotw { fill: var(--ink); } .dotw.on { fill: var(--acc); }
-.crumbs { position: absolute; top: 0; left: 0; right: 0; display: flex; flex-wrap: wrap; gap: 0; align-items: center; padding: 6px 10px; font: 12px var(--mono); pointer-events: none; background: linear-gradient(var(--canvas) 60%, transparent); }
+.crumbs { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; flex-wrap: wrap; gap: 0; align-items: center; padding: 6px 10px; font: 12px var(--mono); pointer-events: none; background: linear-gradient(var(--canvas) 60%, transparent); }
 .crumbs > * { pointer-events: auto; }
 .crumb { background: none; border: 0; padding: 1px 3px; color: var(--muted); border-radius: var(--r); }
 .crumb:hover { background: var(--hover); color: var(--ink); }
 .crumb.cur { color: var(--acc); font-weight: 500; } .crumbs .sepa { color: var(--faint); padding: 0 3px; }
-.zoom { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); }
+.zoom { position: absolute; z-index: 2; right: 10px; top: 10px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); }
 .zoom button { width: 28px; height: 28px; border: 0; background: none; display: grid; place-items: center; color: var(--muted); }
 .zoom button + button { border-top: 1px solid var(--line2); }
 .zoom button:hover { background: var(--hover); color: var(--ink); }
 
 /* walk bar: docked along the canvas bottom */
-.walkbar { position: absolute; left: 0; right: 0; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+.walkbar { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); display: flex; flex-direction: column; }
 .walkbar .ctl { display: flex; align-items: center; gap: 2px; padding: 4px 8px; min-height: 38px; }
 .btn { border: 1px solid transparent; background: none; border-radius: var(--r); height: 28px; padding: 0 8px; display: inline-flex; align-items: center; gap: 6px; color: var(--ink); white-space: nowrap; }
 .btn:hover { background: var(--hover); }

@@ -104,3 +104,22 @@ it("walks alternate scenario branches and bounds cyclic paths", () => {
   expect(choicesAt(m, "a")).toHaveLength(3);
   expect(firstSteps(m)[0].type).toBe("edge");
 });
+
+it("keeps every edge and label inside its card, below the header", () => {
+  // A self-loop and a back edge both arc upward, toward the header.
+  const loops: Machine = {
+    ...machine,
+    transitions: [...machine.transitions, transition(["a"], ["a"]), transition(["b"], ["a"])],
+  };
+  for (const c of packClusters([loops])) {
+    for (const g of c.geometry.values()) {
+      expect(g.y - 11 + c.oy).toBeGreaterThanOrEqual(60);
+      expect(g.x - g.tw / 2 + c.ox).toBeGreaterThanOrEqual(0);
+      expect(g.x + g.tw / 2 + c.ox).toBeLessThanOrEqual(c.w);
+      const [, y0, , y1, , y2, , y3] = g.c;
+      // The curve stays within its control points' hull, which must clear the header.
+      expect(Math.min(y0, y1, y2, y3) + c.oy).toBeGreaterThanOrEqual(60 - 12);
+      expect(Math.max(y0, y1, y2, y3) + c.oy).toBeLessThanOrEqual(c.h);
+    }
+  }
+});
