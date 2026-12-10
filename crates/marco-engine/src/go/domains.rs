@@ -16,7 +16,7 @@ use tree_sitter::Node;
 
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
-use crate::source::SourceFile;
+use crate::source::{SourceFile, TextFile};
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
 const REALM: Realm = Realm::Lang("go");
@@ -318,9 +318,15 @@ struct Found<'t> {
     value: Node<'t>,
 }
 
-pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
-    let mut ix =
-        Index { files, packages: Packages::new(files), calls: HashMap::new(), types: Vec::new(), by_name: HashMap::new(), consts: HashMap::new() };
+pub(super) fn domains(files: &[SourceFile], mods: &[TextFile]) -> Vec<Domain> {
+    let mut ix = Index {
+        files,
+        packages: Packages::new(files, mods),
+        calls: HashMap::new(),
+        types: Vec::new(),
+        by_name: HashMap::new(),
+        consts: HashMap::new(),
+    };
     for (fi, f) in files.iter().enumerate() {
         let src = f.text.as_str();
         walk(f.tree_root(), &mut |n| {
@@ -940,39 +946,58 @@ pub(super) struct Packages {
     pub(super) imports: Vec<HashMap<String, String>>,
     dirs: Vec<String>,
     names: Vec<Option<String>>,
-    /// Module paths, from imports that end in a whole repository directory:
-    /// `example.com/app/server/model` for `server/model` gives `example.com/app`.
-    modules: BTreeSet<String>,
+    /// Each `go.mod`'s module path and directory, longest path first.
+    modules: Vec<(String, String)>,
 }
 
 impl Packages {
-    pub(super) fn new(files: &[SourceFile]) -> Packages {
-        let dirs: Vec<String> = files.iter().map(|f| dir(&f.rel).to_string()).collect();
-        let imports: Vec<HashMap<String, String>> = files.iter().map(imports).collect();
-        let all: BTreeSet<&str> = dirs.iter().map(String::as_str).filter(|d| !d.is_empty()).collect();
-        let mut modules = BTreeSet::new();
-        for path in imports.iter().flat_map(|i| i.values()) {
-            for d in &all {
-                if let Some(prefix) = path.strip_suffix(*d).and_then(|p| p.strip_suffix('/')) {
-                    modules.insert(prefix.to_string());
-                }
-            }
+    pub(super) fn new(files: &[SourceFile], mods: &[TextFile]) -> Packages {
+        let mut modules: Vec<(String, String)> = mods
+            .iter()
+            .filter_map(|m| {
+                let line = m.text.lines().map(str::trim).find(|l| l.starts_with("module "))?;
+                let path = line["module ".len()..].split("//").next()?.trim().trim_matches('"');
+                Some((path.to_string(), dir(&m.rel).to_string()))
+            })
+            .collect();
+        modules.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        Packages {
+            imports: files.iter().map(imports).collect(),
+            dirs: files.iter().map(|f| dir(&f.rel).to_string()).collect(),
+            names: files.iter().map(package).collect(),
+            modules,
         }
-        Packages { imports, dirs, names: files.iter().map(package).collect(), modules }
     }
 
-    /// Does `q`, as file `fi` imports it, name the directory of file `target`? A path ending in
-    /// that directory does, and a module path names the repository root.
+    /// The repository directory an import path names, through the `go.mod` whose module path
+    /// it starts with. `None` for a path outside every module.
+    fn resolve(&self, path: &str) -> Option<String> {
+        self.modules.iter().find_map(|(m, d)| {
+            let rest = if path == m { "" } else { path.strip_prefix(m.as_str())?.strip_prefix('/')? };
+            Some(match (d.is_empty(), rest.is_empty()) {
+                (true, _) => rest.to_string(),
+                (false, true) => d.clone(),
+                (false, false) => format!("{d}/{rest}"),
+            })
+        })
+    }
+
+    /// Does `q`, as file `fi` imports it, name the directory of file `target`? With `go.mod`
+    /// files, through their module paths; without, a path ending in the directory does.
     pub(super) fn reaches(&self, fi: usize, q: &str, target: usize) -> bool {
         let Some(path) = self.imports[fi].get(q) else { return false };
-        import_reaches(path, &self.dirs[target]) || self.dirs[target].is_empty() && self.modules.contains(path)
+        if self.modules.is_empty() {
+            return import_reaches(path, &self.dirs[target]);
+        }
+        self.resolve(path).is_some_and(|d| d == self.dirs[target])
     }
 
-    /// Could `q` name the package of file `target` without [`Packages::reaches`] showing it: an
-    /// import of that package name that matches no module path seen. A caller through it is
-    /// neither counted nor ruled out.
+    /// Could `q` name the package of file `target` without [`Packages::reaches`] showing it?
+    /// Without `go.mod`, an import of that package name that no directory matches might. A
+    /// caller through it is neither counted nor ruled out.
     pub(super) fn maybe(&self, fi: usize, q: &str, target: usize) -> bool {
-        self.imports[fi].get(q).is_some_and(|path| self.names[target].as_deref() == Some(package_name(path)) && !self.reaches(fi, q, target))
+        self.modules.is_empty()
+            && self.imports[fi].get(q).is_some_and(|path| self.names[target].as_deref() == Some(package_name(path)) && !self.reaches(fi, q, target))
     }
 }
 

@@ -3970,7 +3970,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-chi/chi/v5"
 	d "example.com/demo"
-	_ "example.com/demo/worker"
 )
 
 func finish(c *gin.Context) {
@@ -3983,7 +3982,7 @@ func other(w http.ResponseWriter, r *http.Request) {
 	j.Finish()
 }
 
-func Register(r *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
+func Register(r, e2 *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
 	api := r.Group("/public")
 	{
 		api := r.Group("/private")
@@ -3994,6 +3993,10 @@ func Register(r *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
 		api.POST("/later", finish)
 	}
 	later()
+	moved := e2.Group("/old")
+	register := func() { moved.GET("/moved", finish) }
+	moved = e2.Group("/new")
+	register()
 	root.Route("/v1", func(sub chi.Router) {
 		side.Get("/health", other)
 		sub.Get("/ping", other)
@@ -4022,7 +4025,17 @@ func Register(e *echo.Echo) {
 	e.GET("/items", handler, middleware)
 }
 "#;
-    let g = index_sources(&[("status.go", root), ("worker/run.go", worker), ("api/routes.go", routes), ("web/routes.go", echo)], &[]).unwrap();
+    let g = index_sources(
+        &[
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+            ("status.go", root),
+            ("worker/run.go", worker),
+            ("api/routes.go", routes),
+            ("web/routes.go", echo),
+        ],
+        &[],
+    )
+    .unwrap();
     let m = machine(&g, "Status");
     let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
     assert_eq!(set.to, vec!["ready".to_string(), "done".to_string()], "a caller importing a root package");
@@ -4031,6 +4044,7 @@ func Register(e *echo.Echo) {
         assert!(ids.contains(&id), "{id}: {ids:?}");
     }
     assert!(!ids.iter().any(|i| i.ends_with("/shadow")), "a local function value is not the declaration of its name");
+    assert!(!ids.iter().any(|i| i.ends_with("/old/moved")), "a captured router reassigned later has no one prefix");
     let serves = |from: &str, to: &str| g.edges.iter().any(|e| e.from == from && e.to.ends_with(to));
     assert!(serves("endpoint:http:GET /items", "web/routes.go:handler"), "echo's handler comes before its middleware");
 }
@@ -4071,5 +4085,13 @@ func Run(j *external.Job) {
     let g = index_sources(&[("status.go", root), ("api/run.go", api)], &[]).unwrap();
     let m = machine(&g, "Value");
     let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
-    assert_eq!(set.to, vec!["*".to_string()], "the import may or may not be this package");
+    assert_eq!(set.to, vec!["*".to_string()], "without go.mod, the import may or may not be this package");
+    let g = index_sources(
+        &[("go.mod", "module example.com/app\n"), ("status.go", root), ("model/model.go", "package model\n"), ("api/run.go", api)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "Value");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["ready".to_string()], "go.mod shows the import is another module");
 }

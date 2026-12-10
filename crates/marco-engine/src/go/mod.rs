@@ -28,6 +28,10 @@ impl Language for Go {
     fn grammar(&self) -> SupportLang {
         SupportLang::Go
     }
+    /// `go.mod` files, for the module paths imports start with.
+    fn resource(&self, rel: &str) -> bool {
+        rel == "go.mod" || rel.ends_with("/go.mod")
+    }
     /// Tests, vendored modules and test data.
     fn skips(&self, rel: &str) -> bool {
         let parts: Vec<&str> = rel.split('/').collect();
@@ -35,10 +39,10 @@ impl Language for Go {
         parts[..parts.len().saturating_sub(1)].iter().any(|p| matches!(*p, "vendor" | "testdata" | "node_modules")) || file.ends_with("_test.go")
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
-        domains::domains(&files.sources)
+        domains::domains(&files.sources, &files.resources)
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
-        flow::flow(&files.sources, graph)
+        flow::flow(&files.sources, &files.resources, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         matches!(n.kind(), "function_declaration" | "method_declaration")

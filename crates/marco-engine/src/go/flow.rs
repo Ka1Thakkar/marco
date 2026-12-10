@@ -8,7 +8,7 @@ use serde_json::json;
 use tree_sitter::Node;
 
 use crate::lang::{Flow, join};
-use crate::source::SourceFile;
+use crate::source::{SourceFile, TextFile};
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
 use super::domains::{Packages, TypeRef, bindings, declaring_function, dir, function, package_name, receiver_type};
@@ -51,7 +51,7 @@ struct Cx<'t> {
     by_name: HashMap<&'t str, Vec<usize>>,
 }
 
-pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
+pub(super) fn flow(files: &[SourceFile], mods: &[TextFile], graph: &Graph) -> Flow {
     let mut flow = Flow::default();
     let mut defs = Vec::new();
     for (fi, f) in files.iter().enumerate() {
@@ -69,7 +69,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     for (i, d) in defs.iter().enumerate() {
         by_name.entry(d.name).or_default().push(i);
     }
-    let cx = Cx { files, packages: Packages::new(files), defs, by_name };
+    let cx = Cx { files, packages: Packages::new(files, mods), defs, by_name };
     cx.routes(&mut flow);
     cx.jobs(&mut flow);
     cx.calls(&mut flow);
@@ -184,41 +184,54 @@ impl<'t> Cx<'t> {
     }
 
     /// The prefix a router expression carries: `api := r.Group("/api")` (gin, echo), and
-    /// `r.Route("/api", func(r chi.Router) { .. })` around the call (chi).
-    fn prefix(&self, fi: usize, recv: Node<'t>, depth: usize) -> String {
+    /// `r.Route("/api", func(r chi.Router) { .. })` around the call (chi). `None` when it cannot
+    /// be told.
+    fn prefix(&self, fi: usize, recv: Node<'t>, depth: usize) -> Option<String> {
         let src = self.src(fi);
         // Each step goes to an earlier binding, so chains end; the bound only caps their cost.
         if depth > 32 {
-            return String::new();
+            return None;
         }
-        let mut out = String::new();
         match recv.kind() {
             "call_expression" => {
                 if let Some(f) = recv.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")
                     && f.child_by_field_name("field").is_some_and(|x| matches!(text(x, src), "Group" | "Route" | "PathPrefix"))
-                    && let Some(path) =
-                        recv.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next()).and_then(|a| string(a, src))
                     && let Some(base) = f.child_by_field_name("operand")
                 {
-                    return join(&self.prefix(fi, base, depth + 1), &path);
+                    // A configured root (`e.Group(cfg.RootPath)`) is left out, as unknown and often empty.
+                    let path = recv
+                        .child_by_field_name("arguments")
+                        .and_then(|a| named_children(a).into_iter().next())
+                        .and_then(|a| string(a, src))
+                        .unwrap_or_default();
+                    return Some(join(&self.prefix(fi, base, depth + 1)?, &path));
                 }
+                // A router built some other way: `gin.New()`, `chi.NewRouter()`.
+                Some(String::new())
             }
             "identifier" => {
                 let name = text(recv, src);
-                // A router bound from a group, `api := e.Group("/api")`, in scope here or captured
-                // from a function around the closure.
+                // A router bound from a group, `api := e.Group("/api")`, in scope here. One a
+                // closure captures is the variable, not its value then: it must be bound once.
                 let mut at = recv;
+                let mut captured = false;
                 loop {
                     match bindings(at, name, src) {
-                        Some(b) if b.len() == 1 => return self.prefix(fi, b[0], depth + 1),
+                        Some(b) if b.len() == 1 => {
+                            if captured && function(at).is_some_and(|f| reassigned(f, name, src)) {
+                                return None;
+                            }
+                            return self.prefix(fi, b[0], depth + 1);
+                        }
                         Some(b) if b.is_empty() => {}
-                        _ => return out,
+                        _ => return None,
                     }
                     let Some(f) = function(at) else { break };
                     if f.kind() != "func_literal" || declaring_function(at, name, src).is_some_and(|d| d.id() == f.id()) {
                         break;
                     }
                     at = f;
+                    captured = true;
                 }
                 // chi: the router parameter of a `.Route("/api", func(r chi.Router) {..})` closure.
                 if let Some(p) = declaring_function(recv, name, src).filter(|p| p.kind() == "func_literal")
@@ -226,15 +239,16 @@ impl<'t> Cx<'t> {
                     && let Some(call) = args.parent()
                     && let Some(f) = call.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")
                     && f.child_by_field_name("field").is_some_and(|x| text(x, src) == "Route")
-                    && let Some(path) = named_children(args).into_iter().next().and_then(|a| string(a, src))
                     && let Some(base) = f.child_by_field_name("operand")
                 {
-                    out = join(&self.prefix(fi, base, depth + 1), &path);
+                    let path = named_children(args).into_iter().next().and_then(|a| string(a, src))?;
+                    return Some(join(&self.prefix(fi, base, depth + 1)?, &path));
                 }
+                // A parameter or a package-level router: no prefix seen.
+                Some(String::new())
             }
-            _ => {}
+            _ => Some(String::new()),
         }
-        out
     }
 
     /// `r.GET("/path", mw, handler)`, `r.Get("/path", h)`, `mux.HandleFunc("POST /path", h)`:
@@ -294,7 +308,7 @@ impl<'t> Cx<'t> {
                     _ => *handler,
                 };
                 let Some((d, _, _)) = self.resolve(fi, handler) else { return };
-                let prefix = func.child_by_field_name("operand").map(|o| self.prefix(fi, o, 0)).unwrap_or_default();
+                let Some(prefix) = func.child_by_field_name("operand").map_or(Some(String::new()), |o| self.prefix(fi, o, 0)) else { return };
                 let id = self.function(flow, d);
                 flow.http_route(&method, &join(&prefix, &path), loc(f, n), &id, framework, None);
             });
@@ -361,4 +375,19 @@ impl<'t> Cx<'t> {
             });
         }
     }
+}
+
+/// Is `name` assigned with `=` anywhere in `f`, closures included? A declaration elsewhere is
+/// another variable; an assignment may be this one.
+fn reassigned(f: Node, name: &str, src: &str) -> bool {
+    let mut hit = false;
+    walk(f, &mut |x| {
+        if !hit
+            && x.kind() == "assignment_statement"
+            && let Some(l) = x.child_by_field_name("left")
+        {
+            hit = named_children(l).iter().any(|y| text(*y, src) == name);
+        }
+    });
+    hit
 }

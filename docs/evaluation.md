@@ -449,8 +449,8 @@ The flow slice (`go/flow.rs`) reads:
 
 A second review found five more faults, now fixed:
 
-* **Root-package callers.** An import names the repository root only when its path is the module path. The module path is inferred from imports that end in a whole repository directory. A call through an import that only shares the package's name leaves the callee's callers unknown (`*`), so an external package of the same name neither links nor narrows.
-* **Route prefixes.** Prefixes follow only the binding in scope, so they ignore inner-block declarations and closure assignments. A router that a closure captures takes its prefix from the enclosing function.
+* **Root-package callers.** Imports resolve through the repository's `go.mod` files: a path under a module path names that module's directory, and any other path is another module. Without `go.mod`, a path ending in a directory names it. A call through an import that only shares the package's name then leaves the callee's callers unknown (`*`).
+* **Route prefixes.** Prefixes follow only the binding in scope, so they ignore inner-block declarations and closure assignments. A router that a closure captures takes its prefix from the enclosing function, unless it is reassigned there. A route whose router has no single binding is left out. A non-literal group path, such as a configured root, adds nothing.
 * **chi `Route` prefixes.** A `Route` prefix applies only to the closure's own router.
 * **echo handlers.** Echo's handler is the argument after the path, and middleware follows it.
 * **Local function values.** A local function value is not linked to the declaration of its name.
