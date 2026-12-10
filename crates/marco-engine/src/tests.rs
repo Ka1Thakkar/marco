@@ -193,6 +193,28 @@ fn discriminated_union_with_react_state() {
 }
 
 #[test]
+fn comments_between_union_members_keep_the_union() {
+    let code = r#"
+        type Load =
+          | { status: "idle" }
+          /** Fetching. */
+          | { status: "loading" }
+          // Done or not.
+          | { status: "done"; data: string };
+        type Mode = "explore" /* the default */ | "compare";
+        export function View() {
+            const [s, setS] = useState<Load>({ status: "idle" });
+            const [mode, setMode] = useState<Mode>("explore");
+            useEffect(() => { setS({ status: "loading" }); setS({ status: "done", data: "x" }); setMode("compare"); }, []);
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("view.tsx", code)], &["react"]).unwrap();
+    assert_eq!(values(machine(&g, "Load.status")), vec!["idle", "loading", "done"]);
+    assert_eq!(values(machine(&g, "Mode")), vec!["explore", "compare"]);
+}
+
+#[test]
 fn nested_unions_list_every_shape_and_recursion_stops() {
     let code = r#"
         type Outcome = { kind: "ok"; count: number } | { kind: "error"; message: string };

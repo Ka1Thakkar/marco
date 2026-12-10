@@ -53,6 +53,8 @@ pub(crate) fn ts_union_values(node: Node, src: &str) -> Option<Vec<String>> {
             stack.extend(kids);
         } else if n.kind() == "literal_type" {
             values.push(string_value(n.named_child(0)?, src)?);
+        } else if n.kind() == "comment" {
+            // A comment on a member is not one.
         } else {
             return None;
         }
@@ -82,6 +84,7 @@ pub(crate) fn ts_literal_values(ty: Node, src: &str) -> Option<Vec<String>> {
                 stack.extend(kids);
             }
             "literal_type" => values.push(string_value(n.named_child(0)?, src)?),
+            "comment" => {}
             _ => return None,
         }
     }
@@ -100,6 +103,7 @@ pub(crate) fn union_members<'t>(node: Node<'t>) -> Vec<Node<'t>> {
                 stack.extend(kids);
             }
             "parenthesized_type" => stack.extend(n.named_child(0)),
+            "comment" => {}
             _ => out.push(n),
         }
     }
