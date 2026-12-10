@@ -1,0 +1,371 @@
+//! Client-side HTTP facts. Resolution is lexical, bounded, and never executes code.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind, Provenance, Source};
+use serde_json::json;
+use tree_sitter::Node;
+
+use crate::callers::CallIndex;
+use crate::recognize::Facts;
+use crate::source::SourceFile;
+use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
+
+/// Find the nearest lexical binding, including parameters that shadow constants.
+fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
+    let mut scope = at.parent();
+    while let Some(s) = scope {
+        if matches!(s.kind(), "program" | "statement_block") || is_function(s) {
+            if is_function(s) && s.child_by_field_name("parameter").is_some_and(|p| text(p, src) == name) {
+                return Some(s);
+            }
+            let mut found = None;
+            fn visit<'a>(n: Node<'a>, root: Node<'a>, name: &str, src: &str, found: &mut Option<Node<'a>>) {
+                if n != root && (is_function(n) || matches!(n.kind(), "statement_block" | "class_declaration")) {
+                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
+                        *found = Some(n);
+                    }
+                    return;
+                }
+                if n.kind() == "variable_declarator" {
+                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
+                        *found = Some(n);
+                    }
+                    return;
+                }
+                if matches!(n.kind(), "required_parameter" | "optional_parameter")
+                    && n.child_by_field_name("pattern").is_some_and(|v| text(v, src) == name)
+                {
+                    *found = Some(n);
+                    return;
+                }
+                if n.kind() == "identifier" && text(n, src) == name && n.parent().is_some_and(|p| p.kind() == "formal_parameters") {
+                    *found = Some(n);
+                    return;
+                }
+                if n.kind() == "import_statement"
+                    && named_children(n).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children).any(|c| match c.kind() {
+                        "identifier" => text(c, src) == name,
+                        "namespace_import" => named_children(c).last().is_some_and(|i| text(*i, src) == name),
+                        "named_imports" => named_children(c)
+                            .iter()
+                            .any(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")).is_some_and(|v| text(v, src) == name)),
+                        _ => false,
+                    })
+                {
+                    *found = Some(n);
+                    return;
+                }
+                for c in named_children(n) {
+                    visit(c, root, name, src, found);
+                }
+            }
+            visit(s, s, name, src, &mut found);
+            if found.is_some() {
+                return found;
+            }
+        }
+        scope = s.parent();
+    }
+    None
+}
+
+fn constant<'a>(n: Node<'a>, src: &str) -> Option<Node<'a>> {
+    if !matches!(n.kind(), "identifier" | "shorthand_property_identifier") {
+        return None;
+    }
+    let b = binding(n, text(n, src), src)?;
+    if b.kind() != "variable_declarator" || !b.parent().is_some_and(|p| text(p, src).starts_with("const ")) {
+        return None;
+    }
+    b.child_by_field_name("value")
+}
+
+fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> {
+    if depth > 16 {
+        return None;
+    }
+    let n = unwrap_expr(n);
+    if n.kind() == "object" { Some(n) } else { resolve_object(constant(n, src)?, src, depth + 1) }
+}
+
+pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
+    let obj = resolve_object(n, src, 0)?;
+    let mut value = None;
+    for p in named_children(obj) {
+        if p.kind() == "spread_element" {
+            value = None;
+        }
+        if p.kind() == "pair" && p.child_by_field_name("key").is_some_and(|k| property_name(k, src) == key) {
+            value = p.child_by_field_name("value");
+        }
+        if p.kind() == "shorthand_property_identifier" && text(p, src) == key {
+            value = Some(p);
+        }
+    }
+    value
+}
+
+/// A string known without running code: a literal, or a `const` (followed
+/// through other constants and concatenation) that resolves fully.
+pub(crate) fn static_string(n: Node<'_>, src: &str) -> Option<String> {
+    let v = value(n, src, 0);
+    (!v.contains('{')).then_some(v)
+}
+
+/// Unknown interpolation names are retained; arbitrary expressions are {?}.
+pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
+    value_in(n, src, depth, &HashMap::new())
+}
+
+/// `value`, with some names bound: a wrapper's parameters to what one caller passes.
+fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>) -> String {
+    if depth > 16 {
+        return "{?}".into();
+    }
+    let n = unwrap_expr(n);
+    match n.kind() {
+        "string" => {
+            let raw = text(n, src);
+            // Decode double-quoted JavaScript strings where JSON syntax suffices.
+            serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw[1..raw.len() - 1].replace("\\'", "'").replace("\\\\", "\\"))
+        }
+        "number" => text(n, src).to_string(),
+        "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
+            Some(v) => v.clone(),
+            None => constant(n, src).map(|v| value(v, src, depth + 1)).unwrap_or_else(|| "{?}".into()),
+        },
+        "template_string" => {
+            let mut out = String::new();
+            for c in named_children(n) {
+                if c.kind() == "template_substitution" {
+                    let expr = c.named_child(0);
+                    let resolved = expr.map(|e| value_in(e, src, depth + 1, bound)).unwrap_or_else(|| "{?}".into());
+                    if resolved == "{?}" && expr.is_some_and(|e| matches!(e.kind(), "identifier" | "member_expression")) {
+                        out.push_str(&format!("{{{}}}", text(expr.unwrap(), src)));
+                    } else {
+                        out.push_str(&resolved);
+                    }
+                } else {
+                    out.push_str(text(c, src));
+                }
+            }
+            out
+        }
+        "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| text(o, src) == "+") => {
+            format!(
+                "{}{}",
+                value_in(n.child_by_field_name("left").unwrap(), src, depth + 1, bound),
+                value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound)
+            )
+        }
+        _ => "{?}".into(),
+    }
+}
+
+fn axios_root(n: Node<'_>, src: &str) -> bool {
+    if n.kind() != "identifier" {
+        return false;
+    }
+    let name = text(n, src);
+    match binding(n, name, src) {
+        None => name == "axios",
+        Some(b) if b.kind() == "import_statement" => {
+            b.child_by_field_name("source").is_some_and(|s| value(s, src, 0) == "axios")
+                && named_children(b)
+                    .iter()
+                    .any(|c| c.kind() == "import_clause" && named_children(*c).iter().any(|i| i.kind() == "identifier" && text(*i, src) == name))
+        }
+        _ => false,
+    }
+}
+
+/// A client is axios itself, or a const initialized by axios.create(config).
+fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
+    if axios_root(n, src) {
+        return Some(None);
+    }
+    let init = constant(n, src)?;
+    let f = crate::syntax::callee(init)?;
+    if init.kind() != "call_expression" || f.kind() != "member_expression" {
+        return None;
+    }
+    if text(f.child_by_field_name("property")?, src) != "create" || !axios_root(f.child_by_field_name("object")?, src) {
+        return None;
+    }
+    Some(args(init).first().copied())
+}
+
+pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex) {
+    // Most calls are unrelated to HTTP. Filter their receiver names before doing
+    // lexical lookup, which would otherwise repeatedly scan large module scopes.
+    let candidates: Vec<BTreeSet<String>> = files
+        .iter()
+        .map(|file| {
+            let mut names = BTreeSet::from(["axios".into()]);
+            walk(file.tree_root(), &mut |n| {
+                if n.kind() == "import_statement" && n.child_by_field_name("source").is_some_and(|s| value(s, &file.text, 0) == "axios") {
+                    for clause in named_children(n).into_iter().filter(|n| n.kind() == "import_clause") {
+                        for c in named_children(clause).into_iter().filter(|n| n.kind() == "identifier") {
+                            names.insert(text(c, &file.text).into());
+                        }
+                    }
+                }
+                if n.kind() == "variable_declarator"
+                    && n.child_by_field_name("value")
+                        .and_then(|v| crate::syntax::callee(v))
+                        .and_then(|f| f.child_by_field_name("property"))
+                        .is_some_and(|p| text(p, &file.text) == "create")
+                    && let Some(name) = n.child_by_field_name("name")
+                {
+                    names.insert(text(name, &file.text).into());
+                }
+            });
+            names
+        })
+        .collect();
+    for (fi, range, library) in &facts.http {
+        let file = &files[*fi];
+        let src = &file.text;
+        let Some(call) = file.tree_root().descendant_for_byte_range(range.0, range.1) else { continue };
+        if call.kind() != "call_expression" {
+            continue;
+        }
+        let Some(f) = crate::syntax::callee(call) else { continue };
+        let arguments = args(call);
+        let mut base = None;
+        let mut default_method = None;
+        let (url, method, config) = if library == "fetch" {
+            if binding(f, "fetch", src).is_some() {
+                continue;
+            }
+            let config = arguments.get(1).copied();
+            (arguments.first().copied(), None, config)
+        } else {
+            let (receiver, method) = if f.kind() == "member_expression" {
+                (f.child_by_field_name("object").unwrap(), Some(text(f.child_by_field_name("property").unwrap(), src)))
+            } else {
+                (f, None)
+            };
+            if receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src)) {
+                continue;
+            }
+            let Some(defaults) = client(receiver, src) else { continue };
+            default_method = defaults.and_then(|c| property(c, "method", src));
+            base = defaults.and_then(|c| property(c, "baseURL", src));
+            match method {
+                Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options") => {
+                    let offset = if matches!(method, Some("post" | "put" | "patch")) { 2 } else { 1 };
+                    (arguments.first().copied(), method.map(str::to_uppercase), arguments.get(offset).copied())
+                }
+                None | Some("request") => {
+                    let config = arguments.first().copied();
+                    (config.and_then(|c| property(c, "url", src)), None, config)
+                }
+                _ => continue,
+            }
+        };
+        let method = method.unwrap_or_else(|| {
+            if let Some(m) = config.and_then(|c| property(c, "method", src)) {
+                return value(m, src, 0).to_uppercase();
+            }
+            if config.is_some_and(|c| resolve_object(c, src, 0).is_none_or(|o| named_children(o).iter().any(|p| p.kind() == "spread_element"))) {
+                return "{?}".into();
+            }
+            default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
+        });
+        let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
+        if library == "axios" {
+            base = config.and_then(|c| property(c, "baseURL", src)).or(base);
+        }
+        let base = base.map(|b| value(b, src, 0));
+        // Inside a wrapper (`const api = (path) => fetch(`/api${path}`)`), each caller names
+        // its own URL: the first parameter the URL uses is bound to what each caller passes.
+        let mut sites = Vec::new();
+        if let Some(u) = url {
+            let mut names: Vec<Node> = Vec::new();
+            walk(u, &mut |n| {
+                if n.kind() == "identifier" && !names.iter().any(|m| text(*m, src) == text(n, src)) {
+                    names.push(n);
+                }
+            });
+            for ident in names {
+                let name = text(ident, src);
+                let passed = calls.passed(*fi, ident);
+                if passed.is_empty() {
+                    continue;
+                }
+                // Only callers whose value is known; the wrapper keeps its own reading for the rest.
+                let mut unknown = false;
+                for (cf, c, a) in passed {
+                    let v = value(a, &files[cf].text, 0);
+                    if v.contains("{?}") {
+                        unknown = true;
+                        continue;
+                    }
+                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]))));
+                }
+                if unknown && !sites.is_empty() {
+                    sites.push((*fi, call, value(u, src, 0)));
+                }
+                break;
+            }
+        }
+        if sites.is_empty() {
+            sites.push((*fi, call, url.map(|n| value(n, src, 0)).unwrap_or_else(|| "{?}".into())));
+        }
+        for (site, at, mut url) in sites {
+            if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
+                url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
+            }
+            let file = &files[site];
+            let confidence = if url == "{?}" || method == "{?}" {
+                Confidence::Low
+            } else if url.contains('{') {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            let provenance = Provenance {
+                source: Source::Recognizer,
+                rule: Some(format!("http/{library}")),
+                confidence,
+                reason: Some("Static HTTP client syntax; unresolved URL parts are placeholders".into()),
+            };
+            let route = format!("{method} {url}");
+            let endpoint = format!("endpoint:http:{route}");
+            let location = loc(file, at);
+            let (from, name, definition, kind) = crate::flow::owner(at, file, &facts.entries_for(site));
+            for (id, name, kind, location, attrs) in [
+                (from.clone(), name, kind, definition, BTreeMap::new()),
+                (
+                    endpoint.clone(),
+                    route,
+                    NodeKind::Endpoint,
+                    location.clone(),
+                    BTreeMap::from([("method".into(), json!(method)), ("url".into(), json!(url))]),
+                ),
+            ] {
+                if !graph.nodes.iter().any(|n| n.id == id) {
+                    graph.nodes.push(GraphNode { id, name, kind, locations: vec![location], attrs, provenance: provenance.clone() });
+                }
+            }
+            graph.edges.push(Edge {
+                // A wrapper's caller can name several of its requests, so those ids also carry the
+                // request inside the wrapper.
+                id: if at.id() == call.id() {
+                    format!("requests:{}:{}", file.rel, at.start_byte())
+                } else {
+                    format!("requests:{}:{}:{}:{}", file.rel, at.start_byte(), files[*fi].rel, call.start_byte())
+                },
+                kind: EdgeKind::Requests,
+                from,
+                to: endpoint,
+                locations: vec![location],
+                attrs: BTreeMap::from([("rawUrl".into(), json!(raw)), ("code".into(), json!(text(at, &file.text)))]),
+                provenance,
+            });
+        }
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+}

@@ -1,0 +1,48 @@
+id: prisma
+description: Prisma Client writes to models. The model is the property after the client (`prisma.document.update`).
+detect:
+  npm: ["@prisma/client", prisma]
+rules:
+  # The `data` (or upsert `create`/`update`) pair of the call's argument object.
+  - id: create
+    rule:
+      kind: pair
+      has: { field: key, regex: '^(data|create)$' }
+      all:
+        - has: { field: value, pattern: $DOC }
+        - inside:
+            kind: object
+            inside:
+              kind: arguments
+              inside: { pattern: '$CLIENT.$MODEL.$METHOD($$$ARGS)' }
+    constraints:
+      MODEL: { regex: '^[a-z][A-Za-z0-9_]*$' }
+      METHOD: { regex: '^(create|createMany|createManyAndReturn|upsert)$' }
+    emit:
+      write: { kind: create, document: DOC, table: MODEL, store: database }
+  - id: update
+    rule:
+      kind: pair
+      has: { field: key, regex: '^(data|update)$' }
+      all:
+        - has: { field: value, pattern: $DOC }
+        - inside:
+            kind: object
+            inside:
+              kind: arguments
+              inside: { pattern: '$CLIENT.$MODEL.$METHOD($$$ARGS)' }
+    constraints:
+      MODEL: { regex: '^[a-z][A-Za-z0-9_]*$' }
+      METHOD: { regex: '^(update|updateMany|updateManyAndReturn|upsert)$' }
+    emit:
+      write: { kind: update, document: DOC, table: MODEL, store: database, filter: where }
+examples:
+  - code: |
+      await prisma.document.create({ data: { title, status: DocumentStatus.DRAFT } });
+      await tx.document.update({ where: { id }, data: { status: "COMPLETED" } });
+      await ctx.prisma.document.upsert({ where: { id }, create: { status: "DRAFT" }, update: { status: "PENDING" } });
+    match: [create, update]
+  - code: |
+      list.items.update(a, b);
+      const x = cache.entries.create(key);
+    match: []

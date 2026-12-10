@@ -1,0 +1,21 @@
+repo: wagtail
+commit: b88adbc6d0dd294f9a94d86556a959ea29f30573
+notes: "Source: https://github.com/wagtail/wagtail, BSD-3-Clause. Scope: the moderation workflow's two status fields in wagtail/models/workflows.py; written from source review before marco read any Python. Both are Django CharFields with choices built from class constants (STATUS_IN_PROGRESS = 'in_progress', ...) and default STATUS_IN_PROGRESS. WorkflowState is created in AbstractWorkflow.start with status passed as a constructor keyword; resume, update, cancel and finish each check the current status first (an early raise or return), which gives the prior states. TaskState is created in Task.start by setting status on a new instance (made through get_task_state_class()); approve and reject require in_progress; cancel has no check. STATUS_SKIPPED is declared and queried but never written. Status filters in querysets and admin views are reads and are left out."
+machines:
+  - name: "WorkflowState.status"
+    states: ["in_progress", "approved", "needs_changes", "cancelled"]
+    initial: ["in_progress"]
+    transitions:
+      - {from: [], to: ["in_progress"], trigger: "start", write: {file: "wagtail/models/workflows.py", line: 572}}
+      - {from: ["needs_changes"], to: ["in_progress"], trigger: "resume", write: {file: "wagtail/models/workflows.py", line: 232}}
+      - {from: ["in_progress"], to: ["needs_changes"], trigger: "update", write: {file: "wagtail/models/workflows.py", line: 296}}
+      - {from: ["in_progress", "needs_changes"], to: ["cancelled"], trigger: "cancel", write: {file: "wagtail/models/workflows.py", line: 352}}
+      - {from: ["in_progress"], to: ["approved"], trigger: "finish", write: {file: "wagtail/models/workflows.py", line: 390}}
+  - name: "TaskState.status"
+    states: ["in_progress", "approved", "rejected", "skipped", "cancelled"]
+    initial: ["in_progress"]
+    transitions:
+      - {from: [], to: ["in_progress"], trigger: "start", write: {file: "wagtail/models/workflows.py", line: 741}}
+      - {from: ["in_progress"], to: ["approved"], trigger: "approve", write: {file: "wagtail/models/workflows.py", line: 1051}}
+      - {from: ["in_progress"], to: ["rejected"], trigger: "reject", write: {file: "wagtail/models/workflows.py", line: 1072}}
+      - {from: ["*"], to: ["cancelled"], trigger: "cancel", write: {file: "wagtail/models/workflows.py", line: 1112}}

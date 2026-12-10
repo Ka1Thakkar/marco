@@ -1,0 +1,44 @@
+id: react
+description: React state hooks and context and their initial values. Setter calls are in the setters recognizer.
+detect:
+  npm: [react, preact]
+rules:
+  - id: use-state
+    rule:
+      any:
+        - pattern: useState($INIT)
+        - pattern: useState<$T>($INIT)
+        - pattern: React.useState($INIT)
+        - pattern: React.useState<$T>($INIT)
+    emit:
+      write: { kind: create, document: INIT, store: memory }
+  - id: use-reducer
+    rule:
+      any:
+        - pattern: useReducer($REDUCER, $INIT)
+        - pattern: useReducer($REDUCER, $INIT, $INIT_FN)
+        - pattern: React.useReducer($REDUCER, $INIT)
+    emit:
+      write: { kind: create, document: INIT, store: memory }
+  - id: create-context
+    rule:
+      any:
+        - pattern: createContext($INIT)
+        - pattern: createContext<$T>($INIT)
+        - pattern: React.createContext($INIT)
+        - pattern: React.createContext<$T>($INIT)
+    emit:
+      write: { kind: create, document: INIT, store: memory }
+examples:
+  - tsx: true
+    code: |
+      function Loader() {
+        const [s, setS] = useState<Load>({ status: "idle" });
+        const ctx = createContext({ mode: "light" });
+        const [r, dispatch] = useReducer(reducer, { phase: "start" });
+        return <div />;
+      }
+    match: [use-state, create-context, use-reducer]
+  - code: |
+      const x = useMemo(() => compute(a), [a]);
+    match: []

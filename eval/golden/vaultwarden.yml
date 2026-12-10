@@ -1,0 +1,15 @@
+repo: vaultwarden
+commit: fa328d043ee10c5c792dd7e54b90d1ce0e0e3ff3
+notes: "Source: https://github.com/dani-garcia/vaultwarden, AGPL-3.0. Scope: EmergencyAccess.status, an i32 column whose values are EmergencyAccessStatus variants cast with `as i32`. Each prior state is the early-exit guard before the write (`if status != X { err!(...) }`); accept_invite exits only when the status is already Accepted, so every other state may precede it. The creation's value comes from send_invite through EmergencyAccess::new's `status` parameter. update_access_status_and_save takes its from/to states as parameters; its one caller, emergency_request_timeout_job, passes RecoveryInitiated and RecoveryApproved. MembershipStatus is left out: revoke and restore encode the state by subtracting an offset from the integer, and several writes store raw integers, so its transitions are not closed over the enum."
+machines:
+  - name: "EmergencyAccessStatus"
+    states: ["Invited", "Accepted", "Confirmed", "RecoveryInitiated", "RecoveryApproved"]
+    initial: ["Invited"]
+    transitions:
+      - {from: [], to: ["Invited"], trigger: "new", write: {file: "src/db/models/emergency_access.rs", line: 44}}
+      - {from: ["Invited", "Confirmed", "RecoveryInitiated", "RecoveryApproved"], to: ["Accepted"], trigger: "accept_invite", write: {file: "src/db/models/emergency_access.rs", line: 408}}
+      - {from: ["Accepted"], to: ["Confirmed"], trigger: "confirm_emergency_access", write: {file: "src/api/core/emergency_access.rs", line: 435}}
+      - {from: ["Confirmed"], to: ["RecoveryInitiated"], trigger: "initiate_emergency_access", write: {file: "src/api/core/emergency_access.rs", line: 487}}
+      - {from: ["RecoveryInitiated"], to: ["RecoveryApproved"], trigger: "approve_emergency_access", write: {file: "src/api/core/emergency_access.rs", line: 534}}
+      - {from: ["RecoveryInitiated", "RecoveryApproved"], to: ["Confirmed"], trigger: "reject_emergency_access", write: {file: "src/api/core/emergency_access.rs", line: 567}}
+      - {from: ["RecoveryInitiated"], to: ["RecoveryApproved"], trigger: "update_access_status_and_save", write: {file: "src/db/models/emergency_access.rs", line: 206}}

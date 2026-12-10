@@ -1,0 +1,683 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Graph",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "type": "string"
+    },
+    "workspace": {
+      "$ref": "#/$defs/Workspace"
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Node"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Edge"
+      }
+    },
+    "stateMachines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StateMachine"
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "workspace",
+    "nodes",
+    "edges",
+    "stateMachines"
+  ],
+  "$defs": {
+    "Workspace": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "description": "The indexed folder, as given on the command line.",
+          "type": "string"
+        },
+        "files": {
+          "description": "Number of source files analysed.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "recognizers": {
+          "description": "Recognizers that ran (framework support that applied to this code).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "root",
+        "files",
+        "recognizers"
+      ]
+    },
+    "Node": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Stable id: kind, then a qualified name.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/NodeKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "locations": {
+          "description": "Definition first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Location"
+          }
+        },
+        "attrs": {
+          "description": "Kind-specific attributes.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "locations",
+        "provenance"
+      ]
+    },
+    "NodeKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "service",
+            "module",
+            "file",
+            "function",
+            "class",
+            "field",
+            "uiComponent"
+          ]
+        },
+        {
+          "description": "A type, interface or record shape.",
+          "type": "string",
+          "const": "type"
+        },
+        {
+          "description": "A field or variable that holds a state: an entity column, a store slice, component state.",
+          "type": "string",
+          "const": "stateHolder"
+        },
+        {
+          "description": "The closed set of values a state holder can take.",
+          "type": "string",
+          "const": "stateDomain"
+        },
+        {
+          "description": "An HTTP route, gRPC method or backend function (for example a Convex mutation).",
+          "type": "string",
+          "const": "endpoint"
+        },
+        {
+          "description": "A message topic, queue or event name.",
+          "type": "string",
+          "const": "topic"
+        },
+        {
+          "description": "A database, table or collection.",
+          "type": "string",
+          "const": "datastore"
+        }
+      ]
+    },
+    "Location": {
+      "description": "A position in a file; lines and columns are 1-based.",
+      "type": "object",
+      "properties": {
+        "file": {
+          "description": "Path relative to the workspace root, with `/` separators.",
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "column": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "file",
+        "line",
+        "column"
+      ]
+    },
+    "Provenance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "rule": {
+          "description": "The recognizer and rule that produced the fact, e.g. `convex/db-patch`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "reason": {
+          "description": "Why the confidence is what it is, in a sentence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "source",
+        "confidence"
+      ]
+    },
+    "Source": {
+      "description": "Which analysis produced a fact.",
+      "oneOf": [
+        {
+          "description": "Language-level syntax analysis (tree-sitter).",
+          "type": "string",
+          "const": "syntax"
+        },
+        {
+          "description": "A framework recognizer rule.",
+          "type": "string",
+          "const": "recognizer"
+        },
+        {
+          "description": "A SCIP index (precise cross-references).",
+          "type": "string",
+          "const": "scip"
+        },
+        {
+          "description": "A language server.",
+          "type": "string",
+          "const": "lsp"
+        },
+        {
+          "description": "Configuration files (compose, Helm, application.yml).",
+          "type": "string",
+          "const": "config"
+        },
+        {
+          "description": "State machine inference.",
+          "type": "string",
+          "const": "inference"
+        },
+        {
+          "description": "Runtime traces.",
+          "type": "string",
+          "const": "runtime"
+        },
+        {
+          "description": "An AI model; never treated as fact.",
+          "type": "string",
+          "const": "ai"
+        }
+      ]
+    },
+    "Confidence": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "Edge": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/EdgeKind"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Location"
+          }
+        },
+        "attrs": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "from",
+        "to",
+        "locations",
+        "provenance"
+      ]
+    },
+    "EdgeKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "contains",
+            "calls",
+            "reads",
+            "writes",
+            "persistsTo"
+          ]
+        },
+        {
+          "description": "Topic producer.",
+          "type": "string",
+          "const": "emits"
+        },
+        {
+          "description": "Topic consumer.",
+          "type": "string",
+          "const": "handles"
+        },
+        {
+          "description": "Code that calls an endpoint in another layer: a client request, a\nConvex `api.x.y` reference, an IPC or Tauri `invoke`.",
+          "type": "string",
+          "const": "requests"
+        },
+        {
+          "description": "From an endpoint to the function that handles it.",
+          "type": "string",
+          "const": "serves"
+        },
+        {
+          "description": "From a UI component to the function one of its events runs\n(`onClick={save}`); the event is the `event` attribute.",
+          "type": "string",
+          "const": "triggers"
+        },
+        {
+          "description": "Between two state domains that declare the same states in different\nlayers (a database validator and the TypeScript type the client uses).",
+          "type": "string",
+          "const": "mirrors"
+        },
+        {
+          "description": "A holder's type, or a domain used by a holder.",
+          "type": "string",
+          "const": "typeOf"
+        }
+      ]
+    },
+    "StateMachine": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "domain": {
+          "description": "The `stateDomain` node.",
+          "type": "string"
+        },
+        "holders": {
+          "description": "The `stateHolder` nodes that hold this state.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/MachineKind"
+        },
+        "lifecycle": {
+          "description": "True when some write changes an existing value. Sets only written when a\nrecord is created are kinds or discriminators, not lifecycles.",
+          "type": "boolean"
+        },
+        "states": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/State"
+          }
+        },
+        "transitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Transition"
+          }
+        },
+        "shapes": {
+          "description": "The structure of the values that hold the state.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DataShape"
+          }
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "domain",
+        "holders",
+        "kind",
+        "lifecycle",
+        "states",
+        "transitions",
+        "provenance"
+      ]
+    },
+    "MachineKind": {
+      "oneOf": [
+        {
+          "description": "Declared in code (an XState machine, a transition table).",
+          "type": "string",
+          "const": "explicit"
+        },
+        {
+          "description": "Inferred from the code that writes the state.",
+          "type": "string",
+          "const": "inferred"
+        }
+      ]
+    },
+    "State": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        },
+        "initial": {
+          "type": "boolean"
+        },
+        "terminalCandidate": {
+          "description": "No outgoing transition was found. A hint, never asserted.",
+          "type": "boolean"
+        },
+        "neverWritten": {
+          "description": "No write of this value was found (unused, or written through a value we can't follow).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value",
+        "initial",
+        "terminalCandidate",
+        "neverWritten"
+      ]
+    },
+    "Transition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "from": {
+          "description": "Prior states; `[\"*\"]` when unknown, empty for initial writes.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "to": {
+          "description": "Written states; `[\"*\"]` when the value is dynamic.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "initial": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/WriteKind"
+        },
+        "fromSource": {
+          "$ref": "#/$defs/FromSource"
+        },
+        "trigger": {
+          "description": "Entry point or function that performs the write, e.g. `mutation:resolveConflict`.",
+          "type": "string"
+        },
+        "function": {
+          "description": "Graph id of the function node that performs the write. A method's id names its type\n(`fn:src/order.rs:Order.place`), so methods of one name in one file stay apart.",
+          "type": "string"
+        },
+        "guards": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Guard"
+          }
+        },
+        "excludesSelfLoop": {
+          "description": "A guard like `x.status === args.status` rules out writing the same state again.",
+          "type": "boolean"
+        },
+        "event": {
+          "description": "For explicit machines: the event that triggers the transition.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "write": {
+          "$ref": "#/$defs/Location"
+        },
+        "code": {
+          "description": "The writing code, on one line.",
+          "type": "string"
+        },
+        "provenance": {
+          "$ref": "#/$defs/Provenance"
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "to",
+        "initial",
+        "kind",
+        "fromSource",
+        "trigger",
+        "write",
+        "code",
+        "provenance"
+      ]
+    },
+    "WriteKind": {
+      "oneOf": [
+        {
+          "description": "A new record or initial value.",
+          "type": "string",
+          "const": "create"
+        },
+        {
+          "description": "A change to an existing value.",
+          "type": "string",
+          "const": "update"
+        },
+        {
+          "description": "A value built and handed on (returned, passed); not a state change by itself.",
+          "type": "string",
+          "const": "produce"
+        }
+      ]
+    },
+    "FromSource": {
+      "description": "How the prior state (\"from\") of a transition was found.",
+      "oneOf": [
+        {
+          "description": "Every visible caller checks the prior state (up to two calls deep).",
+          "type": "string",
+          "const": "caller"
+        },
+        {
+          "description": "A guard on the state dominates the write.",
+          "type": "string",
+          "const": "guard"
+        },
+        {
+          "description": "An earlier write in the same flow set the prior state.",
+          "type": "string",
+          "const": "sequence"
+        },
+        {
+          "description": "Declared in an explicit machine.",
+          "type": "string",
+          "const": "explicit"
+        },
+        {
+          "description": "Could not be narrowed: `from` is `[\"*\"]`.",
+          "type": "string",
+          "const": "unknown"
+        },
+        {
+          "description": "The write creates the value: no prior state.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "Guard": {
+      "type": "object",
+      "properties": {
+        "caller": {
+          "description": "Function containing a caller guard; absent for guards at the write.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The condition as written, negated with `not (...)` when the write runs only if it is false.",
+          "type": "string"
+        },
+        "aboutState": {
+          "description": "The condition narrows the state itself.",
+          "type": "boolean"
+        },
+        "location": {
+          "$ref": "#/$defs/Location"
+        }
+      },
+      "required": [
+        "text",
+        "aboutState",
+        "location"
+      ]
+    },
+    "DataShape": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "description": "The type or table that holds the state.",
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/Location"
+        },
+        "schema": {
+          "description": "JSON Schema (2020-12) of the whole value."
+        },
+        "examples": {
+          "description": "One example per state when each state carries different fields; otherwise one under `*`.",
+          "type": "object",
+          "additionalProperties": true
+        },
+        "optionalFields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "alternatives": {
+          "description": "Nested fields that can take several shapes.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Alternatives"
+          }
+        }
+      },
+      "required": [
+        "owner",
+        "location",
+        "schema",
+        "examples"
+      ]
+    },
+    "Alternatives": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Dotted path to the field.",
+          "type": "string"
+        },
+        "discriminator": {
+          "description": "The field that tells the shapes apart, when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Variant"
+          }
+        }
+      },
+      "required": [
+        "path",
+        "variants"
+      ]
+    },
+    "Variant": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "example": true
+      },
+      "required": [
+        "label",
+        "example"
+      ]
+    }
+  }
+}

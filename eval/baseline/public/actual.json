@@ -1,0 +1,456 @@
+{
+  "repo": "actual",
+  "golden_commit": "5359007d5bbfee60a99d88be3681a3d8fdffd857",
+  "actual_commit": "5359007d5bbfee60a99d88be3681a3d8fdffd857",
+  "tracked_dirty": false,
+  "notes": "Source: https://github.com/actualbudget/actual, MIT (LICENSE.txt and packages/desktop-client/package.json). Scope: two UI lifecycles in the React/Redux Toolkit packages/desktop-client app: custom-report local React save status and bank-authorization callback status. These are React state holders inside a Redux Toolkit front end, not invented Redux reducer transitions. Unlisted UI, server, bank-provider and persisted budget machines are outside the benchmark. SavedStatus is a named TS literal alias. EnableBankingCallback.status depends on missing inline useState literal-union detection; it uses the Owner.field naming convention with the component owning the status holder. There is no named alias/validator for that inline domain. Neither machine depends on a backend enum. Nullable sync status is deliberately outside this golden because the current string-only format cannot represent null faithfully. Paths are relative to the repository root.",
+  "machines": [
+    {
+      "name": "SavedStatus",
+      "found": true,
+      "notes": "SaveReportMenu.tsx:7 defines the named alias; CustomReportInner owns the actual useState value. Initialization restores session.savedStatus or chooses saved/new, so initial includes modified. onReportChange does not guard on the old savedStatus: report.name is a different field, so every update has wildcard prior state. Repeated saved writes retain their locations even though transition/trigger scoring deduplicates. setSessionReport mirrors saved/modified into sessionStorage through the separate two-state SessionReport.savedStatus contract. That storage mirror and its clear/reset behavior are outside this local React-state machine; they must not be conflated with a second initialization of the React holder. SaveReportMenu/SaveReport/ReportTopbar props are read projections.",
+      "scores": {
+        "states": {
+          "matched": 3,
+          "expected": 3,
+          "predicted": 3,
+          "precision": 1.0,
+          "recall": 1.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 4,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 4,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "saved",
+            "new",
+            "modified"
+          ],
+          "trigger": "CustomReportInner",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 316
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 828
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "modified"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 841
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 847
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "new"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 852
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 860
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "saved",
+            "new",
+            "modified"
+          ],
+          "trigger": "CustomReportInner",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 316
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 828
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "modified"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 841
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 847
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "new"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 852
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "saved"
+          ],
+          "trigger": "CustomReportInner > onReportChange",
+          "write": {
+            "file": "packages/desktop-client/src/components/reports/reports/CustomReport.tsx",
+            "line": 860
+          }
+        }
+      ],
+      "extra_triggers": []
+    },
+    {
+      "name": "EnableBankingCallback.status",
+      "found": false,
+      "notes": "components/EnableBankingCallback.tsx:21 declares the complete inline hook domain and initializes loading. calledRef (lines 25-29) ensures a single callback execution per mounted holder, so ordinary exits have loading as the prior state. The catch has no prior-status guard and can run after success (localStorage.removeItem/setTimeout) or after an error setter if subsequent error-message handling throws; its prior state is wildcard rather than assumed loading. OAuth parameters and HTTP result.error are guards on different values, not status guards. Window close/unmount removes the holder; it is not a fourth status. All seven status writes, including initialization, are listed. This is UI callback progress, not the remote bank provider lifecycle.",
+      "scores": {
+        "states": {
+          "matched": 0,
+          "expected": 3,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "initial": {
+          "matched": 0,
+          "expected": 1,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "transitions": {
+          "matched": 0,
+          "expected": 4,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        },
+        "triggers": {
+          "matched": 0,
+          "expected": 4,
+          "predicted": 0,
+          "precision": 0.0,
+          "recall": 0.0
+        }
+      },
+      "missed": [
+        {
+          "from": [],
+          "to": [
+            "loading"
+          ],
+          "trigger": "EnableBankingCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 21
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 33
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 43
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 50
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 62
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "success"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 69
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 77
+          }
+        }
+      ],
+      "extra": [],
+      "missed_triggers": [
+        {
+          "from": [],
+          "to": [
+            "loading"
+          ],
+          "trigger": "EnableBankingCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 21
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 33
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 43
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 50
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 62
+          }
+        },
+        {
+          "from": [
+            "loading"
+          ],
+          "to": [
+            "success"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 69
+          }
+        },
+        {
+          "from": [
+            "*"
+          ],
+          "to": [
+            "error"
+          ],
+          "trigger": "EnableBankingCallback > handleCallback",
+          "write": {
+            "file": "packages/desktop-client/src/components/EnableBankingCallback.tsx",
+            "line": 77
+          }
+        }
+      ],
+      "extra_triggers": []
+    }
+  ],
+  "total": {
+    "states": {
+      "matched": 3,
+      "expected": 6,
+      "predicted": 3,
+      "precision": 1.0,
+      "recall": 0.5
+    },
+    "initial": {
+      "matched": 0,
+      "expected": 4,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "transitions": {
+      "matched": 0,
+      "expected": 8,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    },
+    "triggers": {
+      "matched": 0,
+      "expected": 8,
+      "predicted": 0,
+      "precision": 0.0,
+      "recall": 0.0
+    }
+  },
+  "passed": false
+}

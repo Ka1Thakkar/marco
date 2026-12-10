@@ -2,3 +2,7 @@ plans/
 target/
 .marco/
 crates/marco-app/gen/
+
+ui/node_modules/
+ui/dist/
+ui/smoke-screenshots/

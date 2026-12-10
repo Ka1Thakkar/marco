@@ -1,0 +1,248 @@
+//! Finding and parsing source files.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use anyhow::Result;
+use ast_grep_core::AstGrep;
+use ast_grep_core::tree_sitter::{LanguageExt, StrDoc};
+use ast_grep_language::SupportLang;
+use rayon::prelude::*;
+
+/// Where a node sits: start byte, end byte and kind, to find it again in the tree.
+type NodeRange = (usize, usize, u16);
+
+pub(crate) struct SourceFile {
+    /// Path relative to the workspace root, `/`-separated.
+    pub rel: String,
+    pub text: String,
+    /// The ast-grep language the file is parsed with (TypeScript or Tsx).
+    pub lang: SupportLang,
+    /// The parse tree. Owned by `grep`; analyses walk it with tree-sitter.
+    pub grep: AstGrep<StrDoc<SupportLang>>,
+    /// Variable and function declarations by name, built on first use: see [`SourceFile::declarations`].
+    declarations: OnceLock<HashMap<String, Vec<NodeRange>>>,
+}
+
+impl SourceFile {
+    pub fn parse(rel: &str, text: String) -> SourceFile {
+        let ext = rel.rsplit('.').next().unwrap_or("");
+        // JS and JSX use the TSX grammar: it accepts plain JavaScript and JSX.
+        let lang = match ext {
+            "ts" | "mts" | "cts" => SupportLang::TypeScript,
+            _ => match crate::lang::for_path(rel) {
+                Some((_, l)) => l.grammar(),
+                None => SupportLang::Tsx,
+            },
+        };
+        let grep = lang.ast_grep(&text);
+        SourceFile { rel: rel.to_string(), text, lang, grep, declarations: OnceLock::new() }
+    }
+
+    pub fn tree_root(&self) -> tree_sitter::Node<'_> {
+        self.grep.root().get_inner_node()
+    }
+
+    /// The variable declarators and function declarations named `name`, in
+    /// source order. The file is walked once; later lookups find each node
+    /// again by its range.
+    pub fn declarations(&self, name: &str) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+        let all = self.declarations.get_or_init(|| {
+            let src = self.text.as_str();
+            let mut out: HashMap<String, Vec<_>> = HashMap::new();
+            crate::syntax::walk(self.tree_root(), &mut |node| {
+                if matches!(node.kind(), "variable_declarator" | "function_declaration")
+                    && let Some(n) = node.child_by_field_name("name")
+                {
+                    out.entry(crate::syntax::text(n, src).to_string()).or_default().push((node.start_byte(), node.end_byte(), node.kind_id()));
+                }
+            });
+            out
+        });
+        all.get(name).into_iter().flatten().filter_map(|&(start, end, kind)| {
+            // The smallest node over the range, or an ancestor with the same range.
+            let mut node = self.tree_root().descendant_for_byte_range(start, end)?;
+            while node.kind_id() != kind || node.start_byte() != start || node.end_byte() != end {
+                node = node.parent()?;
+            }
+            Some(node)
+        })
+    }
+
+    /// The body of the first function named `name` in this file: a function
+    /// declaration, or a variable holding an arrow function or function expression.
+    pub fn function_body(&self, name: &str) -> Option<tree_sitter::Node<'_>> {
+        self.declarations(name).find_map(|node| match node.kind() {
+            "variable_declarator" => node
+                .child_by_field_name("value")
+                .filter(|v| matches!(v.kind(), "arrow_function" | "function_expression" | "function"))
+                .and_then(|v| v.child_by_field_name("body")),
+            _ => node.child_by_field_name("body"),
+        })
+    }
+}
+
+/// A file kept as text because marco reads it without a TypeScript parse tree
+/// (Prisma schemas, Rust sources with Tauri commands).
+pub(crate) struct TextFile {
+    pub rel: String,
+    pub text: String,
+}
+
+/// A loaded workspace: source files plus the npm packages its manifests depend on.
+pub(crate) struct Workspace {
+    pub files: Vec<SourceFile>,
+    /// Dependencies from every `package.json` (empty when there is none).
+    pub npm_dependencies: BTreeSet<String>,
+    pub has_package_json: bool,
+    /// Schema files in other languages (`*.prisma`).
+    pub schemas: Vec<TextFile>,
+    /// SQL scripts: migrations, functions.
+    pub sql: Vec<TextFile>,
+    /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
+    pub langs: Vec<crate::lang::LangFiles>,
+}
+
+const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+
+/// What one walked path contributes to the workspace.
+enum Loaded {
+    Package(Vec<String>),
+    Schema(TextFile),
+    Sql(TextFile),
+    Lang((usize, crate::lang::Claim)),
+    Source(SourceFile),
+}
+
+/// Walk `root` in order, then read and parse every file in parallel.
+pub(crate) fn load(root: &Path) -> Result<Workspace> {
+    let mut paths = Vec::new();
+    for entry in ignore::WalkBuilder::new(root).build() {
+        paths.push(entry?.into_path());
+    }
+    let loaded: Vec<Vec<Loaded>> = paths.par_iter().map(|path| load_path(root, path)).collect();
+    let mut ws = Workspace {
+        files: Vec::new(),
+        npm_dependencies: BTreeSet::new(),
+        has_package_json: false,
+        schemas: Vec::new(),
+        sql: Vec::new(),
+        langs: crate::lang::files(),
+    };
+    for item in loaded.into_iter().flatten() {
+        match item {
+            Loaded::Package(deps) => {
+                ws.has_package_json = true;
+                ws.npm_dependencies.extend(deps);
+            }
+            Loaded::Schema(f) => ws.schemas.push(f),
+            Loaded::Sql(f) => ws.sql.push(f),
+            Loaded::Lang(c) => crate::lang::keep(&mut ws.langs, c),
+            Loaded::Source(f) => ws.files.push(f),
+        }
+    }
+    ws.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    ws.schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
+    ws.sql.sort_by(|a, b| a.rel.cmp(&b.rel));
+    for files in &mut ws.langs {
+        files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
+        files.resources.sort_by(|a, b| a.rel.cmp(&b.rel));
+    }
+    Ok(ws)
+}
+
+fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
+    let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    if path.file_name().and_then(|n| n.to_str()) == Some("package.json") && !rel.contains("node_modules/") {
+        let deps = std::fs::read_to_string(path).map(|text| package_dependencies(&text)).unwrap_or_default();
+        return vec![Loaded::Package(deps)];
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return Vec::new() };
+    if ext == "prisma" && !is_excluded(&rel) {
+        return std::fs::read_to_string(path).map(|text| Loaded::Schema(TextFile { rel, text })).into_iter().collect();
+    }
+    let mut out = Vec::new();
+    // A Java adapter may also keep migrations as resources, so this does not claim the file.
+    if ext == "sql"
+        && !is_excluded(&rel)
+        && let Ok(text) = std::fs::read_to_string(path)
+        && text.len() < 2_000_000
+    {
+        out.push(Loaded::Sql(TextFile { rel: rel.clone(), text }));
+    }
+    if let Some(claimed) = crate::lang::claim(&rel, || (!is_excluded(&rel)).then(|| std::fs::read_to_string(path).ok()).flatten()) {
+        out.extend(claimed.map(Loaded::Lang));
+        return out;
+    }
+    if !SOURCE_EXTENSIONS.contains(&ext) || is_excluded(&rel) {
+        return out;
+    }
+    // Larger files are generated or bundled code.
+    if let Ok(text) = std::fs::read_to_string(path)
+        && text.len() <= 1_000_000
+    {
+        out.push(Loaded::Source(SourceFile::parse(&rel, text)));
+    }
+    out
+}
+
+/// Whether indexing reads `rel`, a `/`-separated path under the root. A change
+/// to any other file cannot change the graph. Ignore files are not consulted.
+pub fn reads(rel: &str) -> bool {
+    if rel == "package.json" || rel.ends_with("/package.json") {
+        return !rel.contains("node_modules/");
+    }
+    let Some((_, ext)) = rel.rsplit_once('.') else { return false };
+    if is_excluded(rel) {
+        return false;
+    }
+    if matches!(ext, "prisma" | "sql") || SOURCE_EXTENSIONS.contains(&ext) {
+        return true;
+    }
+    match crate::lang::for_path(rel) {
+        Some((_, l)) => !l.skips(rel),
+        None => crate::lang::LANGUAGES.iter().any(|l| l.resource(rel) && !l.skips(rel)),
+    }
+}
+
+fn package_dependencies(text: &str) -> Vec<String> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    ["dependencies", "devDependencies", "peerDependencies"]
+        .iter()
+        .filter_map(|k| json.get(*k).and_then(|v| v.as_object()))
+        .flat_map(|deps| deps.keys().cloned())
+        .collect()
+}
+
+/// Tests, mocks, generated and build output are not the application's behaviour.
+pub(crate) fn is_excluded(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".d.ts")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains(".min.")
+        || lower.contains(".stories.")
+        || lower.contains("mock")
+        // Seed scripts fill a database for development; they are not the app.
+        || lower.split('/').any(|part| part.starts_with("seed") || part.contains("seeder"))
+        || [
+            "node_modules/",
+            "_generated/",
+            "dist/",
+            "build/",
+            "release/",
+            "out/",
+            "coverage/",
+            "tests/",
+            "__tests__/",
+            "e2e/",
+            "integration-tests/",
+            ".next/",
+            "mocks/",
+            "__mocks__/",
+            "fixtures/",
+        ]
+        .iter()
+        .any(|d| lower.starts_with(d) || lower.contains(&format!("/{d}")))
+}

@@ -1,0 +1,676 @@
+# Evaluating state-machine inference
+
+The golden files in `eval/golden/` are hand-written expectations from source code,
+not snapshots of marco output. They cover a selected set of machines; they do not
+claim that every machine in each repository has been reviewed. Unlisted machines
+are outside this benchmark and do not count as false positives.
+
+## Running
+
+These commands need local checkouts of the evaluation repositories:
+
+```sh
+cargo run -p marco -- eval eval/golden/leaflogue.yml /path/to/leaflogue
+cargo run -p marco -- eval eval/golden/libredex.yml /path/to/libredex --json > scores.json
+```
+
+The command only reads the evaluation repository. It verifies HEAD against the
+40-character golden commit and rejects tracked edits. For reproducible runs, use
+a clean checkout containing no additional source files. Untracked/ignored files
+are not covered by the revision check and can affect indexing if the engine reads
+them. `--allow-revision-mismatch` permits exploratory runs on other revisions or
+tracked edits; JSON still records the actual HEAD and `tracked_dirty` flag.
+
+Default gates apply to the total micro average: state precision and recall 1.0,
+transition precision 0.8 and recall 0.7. Override them with
+`--min-state-precision`, `--min-state-recall`, `--min-transition-precision`, and
+`--min-transition-recall`. Trigger gates default to zero; set
+`--min-trigger-precision` and `--min-trigger-recall` to enforce them. Values are
+fractions from 0 to 1, inclusive. Threshold failure exits nonzero **after** printing
+the complete report. With `--json`, stdout is a JSON report even on threshold
+failure; errors go to stderr. A malformed golden, git failure, or indexing failure
+also exits nonzero, without a score report.
+
+Normal `cargo test --workspace` never indexes these repositories. The CLI's unit
+tests use synthetic graphs and validate the checked-in YAML, so they run in CI
+without access to personal repositories. Real-repository evaluation is the explicit
+command above, not an automatically running integration test.
+
+## Golden format
+
+```yaml
+repo: example
+commit: '0123456789012345678901234567890123456789'
+notes: Explain the source boundary and unresolved questions.
+machines:
+  - name: Example.status
+    states: [idle, active]
+    initial: [idle]
+    notes: Defined at src/example.ts:3; initial write at line 8.
+    transitions:
+      - from: []
+        to: [idle]
+        trigger: createExample
+        write: {file: src/example.ts, line: 8}
+      - from: [idle]
+        to: [active]
+        trigger: startExample
+        write: {file: src/example.ts, line: 15}
+```
+
+Quote a numeric-only commit SHA to keep it a string. All fields other than `notes`
+are required. Unknown fields, duplicate machine names, empty state domains,
+unknown state references, and invalid source lines are rejected.
+
+* Machine names match exactly. A missing machine has no predicted facts and lowers
+  recall. Multiple inferred machines with the same golden name are an error;
+  silently choosing one could inflate accuracy.
+* States score as sets of literal values. Initial states score separately, with
+  their own precision/recall; they are diagnostic and have no default gate.
+* Transitions score as unique `(from-set, to-set)` pairs **within one machine**.
+  Ordering and repeated writes do not change counts. `[]` means no prior holder;
+  `["*"]` is a distinct value meaning any/unknown state, never expanded to the
+  enumerated domain. Both sides must match exactly; partial overlap gets no credit.
+* A dynamic write whose possibilities can be read from a closed contract is
+  expected to contain the entire literal set, rather than `"*"`. An engine unable
+  to follow that contract therefore receives a miss and an extra.
+* Triggers score as unique `(from-set, to-set, trigger)` triples, so an incorrect
+  trigger cannot hide behind a correctly inferred transition. Locations are not
+  part of either matching key. Trigger labels follow marco's entry/function naming,
+  such as `internalMutation:createBook > handler`.
+* `write.file` is relative to the evaluated root and `write.line` is one-based.
+  They identify source evidence, not an exact-line matching requirement. The
+  report retains every missed/extra write location even when scoring deduplicates
+  its pair. Trigger misses/extras are also reported separately.
+* Precision is matched/predicted, recall is matched/expected. An empty expected set
+  has recall 1; no predictions have precision 1 only if no facts were expected,
+  otherwise 0. Totals sum counts before division; they do not average percentages.
+
+## Adding or updating a repository
+
+1. Pick a commit and inspect its tracked source in a clean checkout. Read domain
+   definitions, creation/default paths, updates, guards, and imported/vendored
+   contracts. Do this before looking at predicted transitions.
+2. Write one YAML in `eval/golden/`, with the full repository commit and exact
+   machine names. List states, possible initial states, and writes with triggers
+   and locations. Distinguish persisted transitions from immutable DTO construction.
+   Record unclear boundaries in `notes` instead of inventing transitions.
+3. Include representative missed behavior, not just syntax marco currently handles.
+   Repeated equivalent pairs may retain several locations to document different
+   triggers. A small curated set should not silently become a whole-repo claim.
+4. Run `marco eval`, inspect missed/extra lists, and update the baseline below.
+   Change goldens only when source review establishes a correction. Never accept
+   inferred output as the golden simply to improve the score.
+
+## Progress
+
+Totals per engine change, same goldens and pinned commits. P is precision, R is recall.
+
+| Engine change | leaflogue transitions P / R | libredex transitions P / R | leaflogue initial R | libredex initial R |
+| --- | --- | --- | --- | --- |
+| Baseline (`b60b7fa`) | 43.75% / 35.00% | 45.45% / 38.46% | 26.67% | 28.57% |
+| Validated dynamic values list the domain's states | 62.50% / 50.00% | 72.73% / 61.54% | 66.67% | 71.43% |
+| Shorthand properties write the `const` they name (2026-12-10) | 70.59% / 60.00% | 76.92% / 76.92% | 80.00% | 85.71% |
+
+| Narrower argument validators, and `args.x ?? "fallback"` (2026-12-10) | 72.22% / 65.00% | 78.57% / 84.62% | 80.00% | 85.71% |
+| A patch's table from a `Doc<"t">` parameter (2026-12-10) | 73.68% / 70.00% | 80.00% / 92.31% | 80.00% | 85.71% |
+
+The shorthand row comes from `{ role }` in an object written to the database. It names a local, so marco reads it as a write of that field. When the local is a `const` declared earlier in the same function (`const role = args.role ?? "owner"`), its initializer is the written value: the argument's validator plus the fallback. Triggers rise too: leaflogue from 54.55% / 48.00% to 60.00% / 60.00%, and libredex from 71.43% / 52.63% to 76.47% / 68.42%. The other goldens are unchanged.
+
+The validator row has two parts:
+
+* **Narrower validators.** An argument whose validator is a narrower union than the column now writes the validator's values. `noteOrigin: v.optional(v.union(v.literal("reader"), v.literal("import")))` writes `reader` or `import`, not every origin.
+* **Fallbacks.** `args.noteOrigin ?? "reader"` adds its literal fallback to those values.
+
+Triggers rise to 64.00% / 64.00% on leaflogue and 82.35% / 73.68% on libredex. The other goldens are unchanged.
+
+**Typed patch targets.** `ctx.db.patch(current._id, ..)` where `current` is a parameter typed `Doc<"notes">` or `DocumentByName<DataModel, "notes">` now patches `notes`, as a `current` loaded by `ctx.db.query("notes")` in the same function already did. This finds `applySyncedNote`'s edit path. Triggers reach 65.38% / 68.00% on leaflogue and 83.33% / 78.95% on libredex.
+
+Public corpus baseline at `dc1ab60` (2026-12-09); details, pins and reproduction
+commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).
+
+| Repository | Machines found / expected | Machines P / R | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- | --- | --- |
+| actual | 1 / 2 | 100.00% / 50.00% | 100.00% / 50.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| medusa | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| trigger | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| opencode | 0 / 2 | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+
+All six repositories after general detection (TS enums, `as const`, Zod objects and unions, Prisma schemas and Client writes, Prisma `where` filters as prior states, React state variables, seed files excluded, namespace-qualified names, value-only matches limited to code that can see the machine):
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| leaflogue | 100.00% / 100.00% | 100.00% / 66.67% | 66.67% / 50.00% | 54.55% / 48.00% |
+| libredex | 100.00% / 100.00% | 100.00% / 71.43% | 72.73% / 61.54% | 71.43% / 52.63% |
+| actual | 100.00% / 100.00% | 100.00% / 100.00% | 85.71% / 75.00% | 33.33% / 75.00% |
+| medusa | 100.00% / 100.00% | 100.00% / 50.00% | 100.00% / 60.00% | 100.00% / 60.00% |
+| trigger | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 90.00% |
+| opencode | 100.00% / 100.00% | 100.00% / 100.00% | 66.67% / 80.00% | 66.67% / 85.71% |
+
+After column defaults become initial states (Prisma `@default`, decorator `default:` options such as TypeORM `@Column`, and creates that leave the field out), plus TypeORM repository writes (`orderRepo.create`, `orderRepo.update`), only medusa changes; the other five are identical:
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| medusa | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 80.00% | 100.00% / 80.00% |
+
+Flow slice 2 (links across layers) also changed trigger naming: a `const x = call(...)` names a function only when the call is given one (`mutation({ handler })`), and anonymous route handlers are named by their route (`POST /login`). Named that way, Actual's sync-server response bodies (`res.send({ status: "error" })`) showed up as separate false triggers on a component's `useState`, so a component's local state now changes only through its own setter. Actual's triggers go from 33.33% to 85.71% precision; the other five repositories are unchanged.
+
+Java support (enums with two or more constants, the fields typed by them, and writes guarded by `switch`, `if` or an earlier early-exit) leaves the six TypeScript repositories unchanged. Two Java goldens were added, both scored at 100% on every metric:
+
+| Repository | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| ftgo (`558dfc5`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| customers-orders (`894f2db`) | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+These are small, well-structured codebases; they show the Java path works end to end, not that it generalises. Linking Spring routes, listeners and schedules through resolved calls to the writes (flow only) leaves all eight scores unchanged. So do routes and topics named by constants, routes kept apart per service in multi-module repositories, and initial states from Liquibase and Flyway column defaults. On Terrakube (`25af7600`, not a golden) the changelogs add one initial state, `Step.logStatus` = `UNKNOWN`, which source review confirms: the field has no initializer and the `log_status` column defaults to `UNKNOWN`. Migrations run in the order the database runs them: a Liquibase master changelog's includes as written, then other files by version, so a later default or `dropDefaultValue` wins. Java holders now carry a data shape (fields, superclass fields, record components); scores are unchanged.
+
+A third Java golden, Terrakube (`25af7600`), covers three outbox state machines in a large Spring app (run trigger events, repo webhook deliveries, notification outbox). It was written from source review before marco's output was read. Its moves are what real Spring code does: creates via `setStatus` on a new entity, and every later move through Spring Data `@Modifying @Query` UPDATEs whose expected and new states are call arguments.
+
+| Engine | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| before | 100.00% / 100.00% | 100.00% / 100.00% | 0.00% / 0.00% (0 of 18) | 0.00% / 0.00% (0 of 19) |
+| after | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+Two changes closed the gap. A setter's constant names its enum (`RepoWebhookDeliveryStatus.PENDING`), which picks one domain among several with a `status` field, and a set on an object the method just made is a create. Repository UPDATEs are read: the JPQL or SQL `SET field = :param` and `WHERE field = :param` (or `IN :list`) are bound to each call's arguments by `@Param` name or position; an argument that is a parameter of the calling method is followed to the callers of that method, matched by the receiver's declared type, so `recordResult(newStatus)` gets the three states its callers pass. The other eight goldens are unchanged. These rules were built after the golden showed the gap, so the score is not an independent test of them; the unscored Terrakube machines were reviewed by hand instead (`CliAuthSessionStatus` CODE_ISSUED→EXCHANGED, `JobStatus` queue/running→failed on heartbeat expiry, both confirmed in source). A guard held in a `List` constant (`ACTIVE_STATUSES`) is left as `*`. `JobStatus` and `VcsStatus` are not scored: each name is a Java enum and a TypeScript type, and a golden name must match one machine.
+
+Many Spring services keep states in `String` columns rather than enums. A `String` field named like a state (`status`, `state`, `stage`, `phase`, or ending in one) is now a machine, `Owner.field`, when the code writes it from a closed set: string literals, String constants, `Enum.X.name()`, either side of a ternary, or a repository UPDATE (including `SET status = CASE WHEN … THEN 'A' ELSE 'B' END`) on the entity that owns it. Its states are the values written and tested. It is kept only with two or more values and at least one write that moves an existing object, so a DTO labelled once when built is not a machine. Two such machines were added to the Terrakube golden from source review before the change was built: `Content.status` (`pending` on create, `uploaded` after an early-exit check) and `Workspace.driftStatus` (`clean` or `drifted` through `updateDrift`). Terrakube stays at 100% on every metric (21 transitions) and the other eight goldens are unchanged.
+
+The same change stops TypeScript writes from being matched against Java domains. Adapter domains are now added after TypeScript writes are collected, which removed seventeen `ui/*.tsx` writes on Terrakube that had been pinned to Java enums (`JobStatus`, `Category`, `VcsStatus` and others) because a UI object literal used the same field name and value. None was scored.
+
+Python is the second adapter. Two Python goldens were written from source review before marco read any Python: healthchecks (`08c33eb8`, `Check.status`, a CharField with literal `choices`) and wagtail (`b88adbc6`, the moderation workflow's `WorkflowState.status` and `TaskState.status`, choices built from class constants). Machines from Django `choices` are named `Model.field` and their states are the stored values; enum machines are named after the enum and their states are member names.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| healthchecks | 100.00% / 100.00% | 100.00% / 100.00% | 83.33% / 100.00% | 83.33% / 83.33% |
+| wagtail | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+The healthchecks gap is one write. `sendalerts` sets `down` with a queryset filtered by `exclude(status="down")`, so marco reports the prior states as `new`, `paused` or `up`. Only `up` reaches the write, because the function returns early unless `get_status()` computes `down`, and that takes reading `get_status`. On the first run, three more extras came from unsaved `Check` objects built only to render sample notifications. A new model instance (a class built on `Model`) now counts as a create only when the function stores it (`.save()`, `return`, or passing it to a call such as `session.add`). That rule was added after the golden showed the gap, so the score is not an independent test of it. The other nine goldens are unchanged.
+
+On Netflix Dispatch (`dd2837e8`, not a golden), resolving classes through `from … import` and skipping Alembic revision snapshots were needed before `CaseStatus` and `IncidentStatus` appeared. Dispatch moves cases through Pydantic payloads; `CaseUpdate(status=...)` is read as an update, not a create, following the FastAPI `XCreate`/`XUpdate` naming convention.
+
+Python `str` fields named like a state (`status`, `job_state`, …; annotated `str`, a `CharField`, or a `Column(String)`) follow the Java rule: a machine `Class.field` whose states are the literals and string constants written, kept only with two or more values and a write that moves an existing object. Because such a field accepts any word, a write reaches it only when the written object's class is known (`self`, a typed parameter, a local made from the class). Both Python goldens are unchanged by it.
+
+Python flow links what starts a function to the writes it reaches: FastAPI and Flask route decorators under `APIRouter(prefix=)` or `Blueprint(url_prefix=)` and their `include_router`/`register_blueprint` mounts; Django `urlpatterns` from each root URLconf down through `include()` of modules and lists, with prefixes held in module-level strings and f-strings; Celery tasks, the `.delay`/`.apply_async`/`send_task` calls that queue them, and beat and APScheduler schedules; and calls resolved through `self`, imports, annotated parameters (`Depends()`, `X | None`), constructors, `X.objects` queries, `get_object_or_404` and background hand-offs such as `background_tasks.add_task`. Scores do not change, since the goldens score states and transitions. On healthchecks the ping routes now reach `Check.ping`, and on Dispatch 290 FastAPI routes resolve with their nested prefixes, six of which reach a state write, mostly through `add_task` hand-offs. Dispatch's own `@scheduler.add` jobs are not read.
+
+Each Python class that holds a state now carries its data shape, as Java classes do: fields from annotations (dataclasses, Pydantic, SQLAlchemy `Mapped`), Django model fields and SQLAlchemy columns, with project base classes' fields first, foreign keys and nested classes expanded two levels, enums as their members and `Literal[...]` as its strings. A field is optional only when it says so (`Optional`, `| None`, `null=True`, `nullable=True`). A state kept in a plain string column shows the machine's states. SQLAlchemy `server_default=` now counts as an initial state when there is no `default=`. Alembic migrations are still not read: on Dispatch every status column has its default on the model, so they would add nothing there. Scores do not change.
+
+When nothing else gives a receiver's class, Python flow falls back on naming: `workflow_state.cancel()` or `self.workflow_state.cancel()` calls `WorkflowState.cancel`, as a medium-confidence call. A local last bound to a literal or a builtin container (`data = {}`) is not named after a class, and an attribute counts only directly on `self` or `cls`. On wagtail this links the admin views to the workflow writes (19 calls).
+
+Wagtail's page routes pick their view from a registry by name at run time: `page_viewset_registry.as_view("workflow_action")`. Three rules now follow such a route:
+
+* A view given as `registry.as_view("key")` is resolved through a class's `{"key": self.key_view}` entry, then through the properties and class attributes that `self.key_view` reads, to a view class (`workflow_action_view_class = WorkflowActionView`). Entries on classes that start the registry's own class name win (`PageViewSet` for `PageViewSetRegistry()`). Only classes with a verb method or `dispatch` count.
+* A base named through a module (`class WorkflowActionView(workflow.WorkflowAction)`) resolves through that module's import, so of two `WorkflowAction` classes the right one is chosen. Method lookup walks these resolved ancestors.
+* Calling a property's result (`self.action_method()`) calls the methods the property hands back (`return ("submit", self.submit_action)`), through the properties it reads them from, at medium confidence.
+
+On wagtail the page routes rise from 143 to 176. Four of them now reach the workflow writes, up from none: the page edit and create POSTs, through `form_valid`'s action methods, and the workflow action POST, through `Task.on_action`. Scores do not change. A client URL with an unknown base (`{?}/accounts/signup/`) was cut at the `?` of the placeholder when the query was stripped, so it matched no route or the root one; healthchecks' signup script now reaches its Django route. Scores do not change.
+
+Some apps keep their states only in raw SQL. Two goldens cover this, written from source review before marco read any raw SQL: pg-boss (`392a82c0`, `job.state`, a Postgres enum written from TypeScript template strings) and pgqueuer (`1258f60f`, the queue and schedule tables' `status`, written from Python f-strings). Before this change marco found neither machine.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| pg-boss | 100.00% / 100.00% | 100.00% / 50.00% | 83.33% / 83.33% | 84.62% / 84.62% |
+| pgqueuer | 100.00% / 100.00% | 100.00% / 50.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+A new module (`sql/`) reads SQL in strings in any language and in `.sql` files.
+
+**Rendering.** Each string is rendered back to SQL text, with a map from each character to where it came from. The renderer follows:
+
+* interpolation and concatenation
+* local and module bindings, constant objects (`JOB_STATES.active`) and class attributes
+* a parameter's values from the callers in the same file
+* same-file helper calls, inlined
+* `str.format`, `sql.SQL`, and `.join` over a literal list
+* CTE pieces handed side by side to a `*args` helper
+
+What it cannot follow becomes a placeholder name (`{table}`). A table named by a placeholder is the one declared table that has that column.
+
+**Variants.** A condition gives several renderings, at most 16. Each choice of each condition appears in at least one of them, and empty branches come first, so the first variant leaves out every optional clause.
+
+**Reading the SQL.** The reader takes:
+
+* `UPDATE … SET`, and `INSERT` (a creation)
+* `DELETE … RETURNING` re-inserted into the same table, read as a move
+* the prior state from the statement's `WHERE` (`=`, `IN`, `<>`, `= ANY(ARRAY[…])`, `OR`, and `<`/`>` in enum order)
+* the CTEs that pick its rows, skipping aggregate and scalar subqueries
+
+States come from the column's enum type, its `CHECK` list, and the values written and tested. A column counts when it is named like a state, typed by an enum or has a `CHECK` list. It becomes a machine only with two or more states and an update.
+
+**Combining variants.** Priors are unioned across variants. A variant that is unnarrowed only because it reads rows from a source it does not define says nothing about the prior, so it is left out.
+
+**Exclusions.** SQL in test, benchmark, example and tool paths is skipped. A column that a schema or model already declares keeps that machine.
+
+**Golden changes.** pgqueuer's enqueue insert was added as a creation, since other goldens list creations. Source review of the first run's extras added three pg-boss entries:
+
+* `sendScheduledJobs` and `insertRetryJob` creations
+* `redriveConflictSet`, an update the golden had missed
+
+**Remaining misses.** Both are values that reach the SQL as parameters or recordset fields from TypeScript callers (`'retry'`/`'failed'` in `manager.ts`, `'completed'` bridge rows), which value-level dataflow will cover. The initial misses are the same: `completed` in pg-boss, and pgqueuer's schedule default, which comes from a schema DSL.
+
+**Other goldens.** The other eleven are unchanged. Leaflogue gains unscored SQL machines from its Postgres and SQLite stores, and its `notes.origin` stays the Convex machine. Indexing time rises by under 0.1 s on each corpus repository.
+
+The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
+
+**Parameters.** A statement's bind parameters (`$1`, `?`, `%s`, `:name`, `%(name)s`) now take the values that the calls running it pass. marco follows the statement to those calls through four routes:
+
+* passed as an argument (`executeSql(sql, [...])`)
+* the receiver of a method, or the statement a `prepare(sql)` builds (`prepare(sql).run(...)`)
+* stored in a variable that a later call uses, until the variable is assigned again
+* returned from a function, which leads to that function's callers, up to three levels and 24 callers
+
+A list argument binds `$1…$n` or `?`/`%s` in order. An object or dict binds by key. Other calls bind positional and keyword arguments; after a spread (`...rest`, `*args`) positions are unknown. A `<> $1` test whose callers pass several values excludes none of them.
+
+A value counts when it renders to one word: a literal, or a module, class or enum string constant from anywhere in the project (constants that disagree are dropped). A value that is a parameter of the enclosing function is taken from that function's callers, one level up.
+
+A bound value joins the written states. A `WHERE` test on a parameter becomes a prior state, bound separately for each call. A parameter left unresolved makes the write dynamic. Initial states still come only from literals, since an insert's bound value usually carries an existing record's state over.
+
+pg-boss transitions rise from 83.33% / 83.33% to 91.67% / 91.67%, and triggers from 84.62% to 92.31%. `insertRetryJob` now writes `retry` or `failed`, and `moveJob` moves `active` and `created` to the states its callers pass. The remaining miss is `sendScheduledJobs`'s `completed`, which arrives inside a `json_to_recordset` payload. The other twelve goldens are unchanged. On medusa the SQL pass takes about 0.4 s.
+
+### Rust: SQL in `sqlx` macros
+
+Rust is the third adapter (`crates/marco-engine/src/rust/`). Its first slice reads SQL kept in Rust: string and raw string literals, and `sqlx::query!`-style macros, whose arguments are split at top-level commas. An argument like `TaskState::Failed as TaskState` binds the enum variant under the enum's `#[sqlx(rename_all = ...)]` (or `serde`) rule, through a `use ... as` alias when there is one. `#[cfg(test)]` modules and `#[test]` functions are skipped, as are `tests/`, `benches/`, `examples/` and `target/`.
+
+The golden underway (`f00ebb18`, MIT/Apache-2.0) was written from source review before marco read any Rust. It has two machines, `task.state` and `activity_call.state`, both Postgres enums written from `sqlx::query!`. Before this change, marco found neither.
+
+Three SQL rules came with it, and they apply to every language:
+
+* A bind parameter in an order test (`state < $3`) binds as `=` and `<>` already did.
+* `ALTER TYPE ... ADD VALUE 'x' AFTER 'y'` in a later migration places the value in the enum's order.
+* An `INSERT` that leaves a state column out creates the row at the column default. It is located at its `INSERT` keyword, and is skipped when the table name could not be rendered.
+
+| Golden | Transitions P / R | Triggers P / R |
+| --- | --- | --- |
+| underway | 100.00% / 100.00% | 100.00% / 100.00% |
+| pg-boss | 100.00% / 92.31% | 94.12% / 94.12% |
+
+The insert rule found four pg-boss creations the golden lacked, all inserts into `job` that name no state: the dead-letter copy in `failJobsBody`, `insertDeadLetterJob`, and the two redrive inserts. Each was checked in the source and added to the golden. It also matched two inserts that were not creations: a clock-table insert, whose table was a placeholder, and the flow insert, which names the state. Both stopped matching once inserts were located at their own keyword and placeholder tables were skipped. The other goldens are unchanged.
+
+### SQL: recordset fields and tables declared in code
+
+Two remaining misses closed:
+
+* **Recordset fields.** pg-boss's `sendScheduledJobs` runs `insertJobs` with `{ text, values: [JSON.stringify(jobs)] }`, and the statement reads `json_to_recordset($1) AS j (state job_state, ...)`. A column of the recordset now binds to the field the caller's objects set: from an array literal, or pushed onto an array in the same function. A query config object runs the statement it carries, with `values` taken by position. A qualified column takes the recordset of that alias, or of a subquery around it that selects the column through (`(SELECT * FROM json_to_recordset(..) AS x (..)) j`). An unqualified one binds only when exactly one recordset declares it. Pushes count when they come before the serialization, including those in callbacks, unless the callback itself (not a function nested in it) declares its own array of that name. A field the objects never set keeps the statement's own fallback (`COALESCE(j.state, 'created')`). Values the caller sets on the records it builds also count as initial states. A plain parameter bound on insert still does not count, since it usually carries an existing record's state over.
+* **Tables declared in code.** pgqueuer declares its tables with a schema DSL, `Table(name=TableName(settings.schedules_table), columns=(column("status", status, default=f"'queued'::{status}"), ...))`. A `Table(..)` call (this DSL, SQLAlchemy Core) now declares its columns and their defaults, under the last part of its name. The call must use a name imported from a module whose path mentions `sqlalchemy` or `schema`, so a UI library's `Table` does not count. A default counts only from the literal part of the string: in `f"'queued'::{status}"` the interpolation is the type, and `f"{pick('queued')}"` gives nothing. Every column counts, not just those with defaults. Otherwise the one table with a defaulted `status` would take every write whose table is a placeholder.
+
+| Golden | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- |
+| pg-boss | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| pgqueuer | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+The other goldens are unchanged.
+
+### Rust: enums, fields and writes
+
+The second slice reads Rust code itself (`rust/domains.rs`).
+
+* **Machines.** An enum with two or more variants is a candidate machine, named after the enum.
+* **Holders.** A struct field holds the enum when its type names it (`state: State`, `Option<State>`). An integer column holds it when it is written with a variant (`self.status = Status::Done as i32`). The owner comes from `self` in an `impl`, a parameter's type, or the type a `let` builds (`Type { .. }`, `Type::find(..).await?`).
+* **Writes.** An assignment to the field is an update. A struct literal that sets the field is a creation.
+* **Values.** A written value is followed through:
+  * casts, `Some(..)`, `if` and `match` arms
+  * the last `let` and any later reassignment
+  * a parameter's callers, matched as `Type::name` for an associated function and by name for a method (at most 24 callers)
+* **Prior state.** It comes from:
+  * the `if` and `match` around the write, read per state as true, false or unknown, with `==`, `!=`, `&&`, `||`, `!` and `matches!`
+  * an earlier `if` whose block exits through `return`, `continue`, `break` or a macro that does not return (`err!`, `bail!`, `panic!`)
+  * a Diesel `.filter(table::field.eq(x))` in the same function
+* **Exclusions.** Test modules and `#[test]` functions are skipped.
+
+The golden vaultwarden (`fa328d04`, AGPL-3.0) covers `EmergencyAccessStatus`, an `i32` column. Its creation value reaches `EmergencyAccess::new` through a parameter. Its guards exit through `err!`. The timeout job's move is bound through `update_access_status_and_save(from, to)` and a Diesel filter.
+
+| Golden | Transitions P / R | Triggers P / R |
+| --- | --- | --- |
+| vaultwarden | 100.00% / 100.00% | 100.00% / 100.00% |
+
+These rules were built with the golden's patterns in view, so the score is not an independent test of them.
+
+The unscored `MembershipStatus` machine was reviewed by hand against the source:
+
+* accept, reinvite and confirm match their `err!` guards.
+* `send_invite` writes `Invited` or `Accepted`. The second value comes from a branch that reassigns `member_status`, which is why reassignments are followed.
+* Revoke and restore encode the state by moving the integer by an offset (`status -= 128` when `status > Revoked`). They are now found: an order test (`<`, `<=`, `>`, `>=`) against a variant compares discriminants, unless an unsigned cast reorders negative ones. An offset of a literal or a `const` larger than the discriminants' span is an encoding: it lands on the variants beyond every prior state in its direction. A smaller one moves each prior state to the variant it reaches (`+= 1` from `A` to `B`), and an unknown size or prior gives `*`. So revoke moves `Invited`, `Accepted` and `Confirmed` to `Revoked`, and restore moves `Revoked` back to those three. The rule was written with this case in view. Goldens are unchanged.
+
+Kind fields that are later changed (`TwoFactorType`, `DeviceType`) show as lifecycles, as Java and Python enums do. The other goldens are unchanged. Indexing vaultwarden takes about 2.5 s.
+
+### Rust: routes, jobs and calls
+
+The third slice (`rust/flow.rs`) links what starts a write to the function that makes it.
+
+* **Routes.**
+  * Rocket and Actix attribute routes (`#[post("/x/<id>")]`). The query part (`?<q>`) is dropped.
+  * Rocket mounts: `.mount(prefix, ..)` gathers the handlers in `routes![..]`, following helper functions such as `api::routes()` and `routes.append(&mut x::routes())`, and `use .. as` re-exports. A prefix built as `[base, "/api"].concat()` keeps only its literal parts.
+  * Axum `.route("/x", post(a).get(b))` under `.nest(..)`. This includes a nest around the function that builds the router.
+  * Actix `web::scope`, `web::resource(..).route(web::post().to(h))` and `.route("/x", web::get().to(h))`.
+* **Tauri commands.** `#[tauri::command]` functions are endpoints, read from the syntax tree, so commands in test code don't count. The TypeScript side links its `invoke` calls to whichever endpoints the adapters declare. Rust files are no longer scanned as text for this.
+* **Jobs.** `Job::new(schedule, || ..)` (job_scheduler, tokio-cron-scheduler) is a schedule endpoint for each function its closure calls.
+* **Calls.** Calls are resolved in this order:
+  * a name in the same file
+  * `module::name` by module path
+  * `Type::name` and `Self::name` by `impl`
+  * a method by its receiver's type (`self`, typed parameters, `let` bindings)
+  * otherwise, the only function or method of that name, at medium confidence
+
+  Calls that reach no write are pruned.
+
+  A path that names an `impl` type declared in several modules resolves only when one of them is in the calling file. Re-export aliases are followed at most four deep.
+* **Function ids.** A method's id names its type: `fn:{file}:{Type}.{name}`, taken from the enclosing class or `impl` in every language (`syntax::owner_type`, `lang::fn_id`). Two methods of one name in one file are then two nodes. Each exported transition carries its `function` id. Its `trigger`, which the goldens score, stays the bare name.
+
+  Splitting these nodes removed false paths:
+  * vaultwarden: `OrganizationApiKey::new` was merged with `Membership::new`, which writes `MembershipStatus`.
+  * pgqueuer: several `run` methods were merged into one node, which made a fake cycle.
+  * libredex: the private `#x` methods of many classes in a minified bundle were merged.
+
+  The goldens are unchanged.
+
+On vaultwarden, 9 entry points reach the `EmergencyAccessStatus` writes:
+
+* 7 routes under `/api/emergency-access`, through the mount in `main.rs`
+* the registration route
+* the request-timeout job
+
+The scored goldens are unchanged, since flow does not affect transitions.
+
+### Links through wrappers
+
+Apps rarely call `fetch`, Tauri's `invoke` or `ipcRenderer.invoke` directly. They wrap them, as in `const invoke = (command) => __TAURI__.core.invoke(command)` or ``const api = (path) => fetch(`/api${path}`)``. When the command, channel or URL comes from a parameter of the wrapper, each caller gives its own value, and the link is drawn from the caller.
+
+* **Command and channel names.** These come from the literal each caller passes. Callers are followed through at most three wrappers, as in `load("open_workspace")`, then `invoke(command)`, then `__TAURI__.core.invoke(command)`.
+* **URLs.** A URL binds the wrapper's parameter to a caller's value, but only when that value is fully known. The wrapper keeps its own reading for callers whose value is unknown.
+* **Shared resolver.** All three go through one resolver, `CallIndex::passed`, so the next bridge only needs to name the argument.
+
+tree-sitter-typescript reads `await f<T>(x)` as a call of `await f`, which hid typed, awaited calls such as `await invoke<Graph>("workspace")` or `await axios.get<T>(url)`. Callees are now read through `syntax::callee`, which looks through the `await`.
+
+| Repository | Effect |
+| --- | --- |
+| marco | All 7 Tauri commands are linked from the UI, where none were before, and the UI reaches 88 Rust functions. A Tauri command declared inside a Rust test file is no longer counted. |
+| trigger | 12 more requests. `GET {?}` and `{baseUrl}{path}` were replaced by per-caller routes such as `GET /resources/orgs/:organizationSlug/billing-usage`. |
+| actual, opencode | Small changes of the same kind. |
+| libredex | No change. |
+
+The scored goldens are unchanged.
+
+### meilisearch: a Rust golden from source review
+
+meilisearch (`7269adc7`, MIT) is a larger Rust codebase with no hand-written rules behind it. Its golden covers the persisted task lifecycle, `Task.status` in `crates/index-scheduler`. It was written from source review before marco was run on the repository. The golden's notes list what it leaves out and why: the in-memory `Processing` overlay, the dump copy, and a response DTO that shares the enum.
+
+Two features make it hard:
+
+* **Two enums named `Status`.** The second is `network::Status`.
+* **Cross-function priors.** Batches are built from the `Enqueued` status bitmap in one function and written in others, so most priors have no local guard.
+
+Baseline:
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| meilisearch | 100.00% / 100.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+
+Each creation evaluates to `*`, and most batch writes are not found.
+
+**Grouped imports.** `resolve` picked between enums of one name by searching `use` text for `::Status`. A name inside a group (`use meilisearch_types::tasks::{Details, Status, Task};`) never matched. Use trees are now expanded into full paths and the names they bind, including `self` and `as`. Crate directories match their crate names: `crates/meilisearch-types/src/tasks/mod.rs` is `meilisearch_types::tasks`.
+
+**Golden correction.** Source review of the first run's extras found one creation the golden lacked. Importing a dump (`register_dumped_task`) stores each task with the status it had in the dump. It was added as a creation in any state. The other extras were checked and stay out:
+
+* the `Processing` overlay
+* the dump copy
+* the compaction response DTO
+* the dump crate's in-memory format conversions
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| meilisearch | 100.00% / 100.00% | 25.00% / 100.00% | 25.00% / 40.00% | 21.05% / 28.57% |
+
+Every write in the scope is now found, with the right target state. The misses are the priors: marco reads `*` where the batch's tasks came from the `Enqueued` bitmap in another function. The other goldens are unchanged.
+
+### Go: typed constants, fields and writes
+
+Go is the fourth adapter (`crates/marco-engine/src/go/`). A domain is a named type over a basic type (`type StatusValue string`, `type State int`) with two or more typed constants, `iota` runs included. String constants give their stored values; other constants give their names. A struct field declared with the type holds it. Writes are assignments to such a field and composite literals that set it (`Step{State: StatusPending}`, a creation). Tests, `vendor/` and `testdata/` are skipped.
+
+* **Values.** A value can be a constant (bare or package-qualified), a conversion (`StatusValue("done")`), or a string literal of the type. It can also be a local: its last binding in a block around the write, plus every conditional binding after that. A parameter takes what each of its callers passes, up to 8 call sites.
+* **Owners.** The struct is found from a method receiver, a parameter's type or a local's composite literal. A package qualifier must name the holder's package (`metadata.Pipeline` is not `model.Pipeline`). An unqualified name must be in the holder's directory. A struct of unknown type counts only when its field name is unique to one type and the value is one of that type's states.
+* **Creations.** A field set on a value built in the same function, before anything is passed it, is part of building that value.
+* **Priors.** A prior comes from the enclosing `if` (`==`, `!=`, `&&`, `||`, `!`), from an early-exit `if` before the write, or from `switch x.F { case A, B: }`. A switch whose `default` returns leaves the states of its cases that fall out. A check counts only when no write to the field comes before it in the function, so a prior is the state the value came in with. When the function has no check, it takes the checks around every call site, on the argument's field (`UpdateToStatusRunning(store, *pipeline)` under `if pipeline.Status == StatusPending`).
+
+### Go: review fixes, routes and calls
+
+Review of the first Go slice found six soundness faults, now fixed:
+
+* **Shadowing.** A local or parameter now shadows a constant of its name.
+* **Inner-block declarations.** A declaration in a block that does not enclose the write is another variable.
+* **Closure assignments.** A local assigned inside a closure cannot be followed, so it gives `*`.
+* **`fallthrough`.** A case that falls through brings its states into the next case.
+* **`if` initializers.** A write in an `if` initializer comes before that `if`'s check.
+* **Import resolution.** Types, constants, holders and callers are resolved through each file's imports. An aliased import counts as a caller, and a type of the same name in another package no longer hides the right one.
+
+The flow slice (`go/flow.rs`) reads:
+
+* gin and echo routes (`GET`) and chi routes (`Get`, `Method`), under `Group`/`Route` prefixes followed through the variables that hold them
+* net/http routes (`HandleFunc`, `Handle`), including Go 1.22 `"POST /items/{id}"` patterns
+* robfig/cron `AddFunc` jobs
+* calls to functions of the same package, to `pkg.Func` through imports, and to methods of the receiver's type
+
+A second review found five more faults, now fixed:
+
+* **Root-package callers.** Imports resolve through the repository's `go.mod` files: a path under a module path names that module's directory, and any other path is another module. Without `go.mod`, a path ending in a directory names it. A call through an import that only shares the package's name then leaves the callee's callers unknown (`*`).
+* **Route prefixes.** Prefixes follow only the binding in scope, so they ignore inner-block declarations and closure assignments. A router that a closure captures takes its prefix from the enclosing function, unless it is reassigned there. A route whose router has no single binding is left out. A non-literal group path, such as a configured root, adds nothing.
+* **chi `Route` prefixes.** A `Route` prefix applies only to the closure's own router.
+* **echo handlers.** Echo's handler is the argument after the path, and middleware follows it.
+* **Local function values.** A local function value is not linked to the declaration of its name.
+
+On woodpecker, 101 routes are found and 18 reach writes. They include pipeline create, restart, approve, decline and cancel. The goldens are unchanged.
+
+### woodpecker: a Go golden from source review
+
+woodpecker (`0ef63294`, Apache-2.0) is the first Go golden. It covers `model.StatusValue`, the one type behind `Pipeline.Status`, `Workflow.State` and `Step.State`. It was written from source review before marco was run on it. A prior state is the stored state of the row when the write runs, or none while the row is being built; the golden's notes list the callers each prior comes from.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| woodpecker, first run | 100.00% / 100.00% | 100.00% / 33.33% | 23.53% / 16.67% | 12.90% / 13.33% |
+| woodpecker | 100.00% / 100.00% | 100.00% / 66.67% | 50.00% / 54.17% | 48.28% / 46.67% |
+
+The first run exposed three faults:
+
+* `metadata.Pipeline{Status: ...}` was matched to `model.Pipeline`.
+* `m.Curr.Status = s` in the CLI was matched by field name alone.
+* `CalcStepStatus` lost its `switch` prior once a case wrote the field.
+
+The fixes are the package, value and check-order rules above. The second run adds creations built in place, caller checks, caller values, and switches that return by default. The other goldens are unchanged.
+
+The misses left need more:
+
+* **Helper checks.** Workflows are checked by a helper (`checkWorkflowState`) that returns an error.
+* **Merged status.** The status merged from children by `MergeStatusValues`.
+* **Earlier steps.** Priors that come from earlier steps of `Create` and `Approve`.
+
+`PipelineFilter.Status`, a query filter of the same type, is the one extra outside the three holders.
+
+## Baseline, 2026-12-08
+
+Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
+commits. Leaflogue's original working directory contained uncommitted changes;
+both baselines use temporary clean local clones of the committed trees, leaving
+both original evaluation repositories unchanged.
+
+### leaflogue
+
+Commit: `c9c34ba3e9b5d106e0285a61afc640db0bd8f081`.
+
+| Machine | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| readingStatus | 100.00% / 100.00% | 100.00% / 25.00% | 33.33% / 33.33% | 20.00% / 14.29% |
+| notes.origin | 100.00% / 100.00% | 0.00% / 0.00% | 50.00% / 25.00% | 33.33% / 20.00% |
+| libraryMembers.role | 100.00% / 100.00% | 100.00% / 33.33% | 100.00% / 50.00% | 100.00% / 50.00% |
+| SyncStatus.state | 100.00% / 100.00% | 100.00% / 66.67% | 60.00% / 50.00% | 50.00% / 50.00% |
+| SyncOperation | 100.00% / 100.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+| Total | 100.00% / 100.00% | 100.00% / 26.67% | 43.75% / 35.00% | 29.17% / 28.00% |
+
+Total matched / predicted / expected: states: 15 / 15 / 15; initial: 4 / 4 / 15; transitions: 7 / 16 / 20; triggers: 7 / 24 / 25.
+
+Default gate: **FAIL** (transition targets not reached).
+
+### libredex
+
+Commit: `d14da02e6687227518c067b94e748a4bbaa74131`.
+
+| Machine | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| readingStatus | 100.00% / 100.00% | 100.00% / 25.00% | 33.33% / 33.33% | 20.00% / 14.29% |
+| notes.origin | 100.00% / 100.00% | 0.00% / 0.00% | 50.00% / 25.00% | 33.33% / 20.00% |
+| libraryMembers.role | 100.00% / 100.00% | 100.00% / 33.33% | 100.00% / 50.00% | 100.00% / 50.00% |
+| ReadingStatus | 100.00% / 100.00% | 100.00% / 50.00% | 25.00% / 50.00% | 25.00% / 33.33% |
+| Total | 100.00% / 100.00% | 100.00% / 28.57% | 45.45% / 38.46% | 35.71% / 26.32% |
+
+Total matched / predicted / expected: states: 14 / 14 / 14; initial: 4 / 4 / 14; transitions: 5 / 11 / 13; triggers: 5 / 14 / 19.
+
+Default gate: **FAIL** (transition targets not reached).
+
+The state domains are recovered completely in this curated set. Transition misses include closed-contract dynamic values, initial writes, and narrowed prior states. The sync renderer crosses an IPC boundary; its first received value may be any sync state, while the main process initializes to idle/off. The alias-level ReadingStatus domain and the Convex readingStatus validator are scored separately because marco exposes them separately. The goldens note this boundary; their scores must not be read as two independent book lifecycles. Trigger scores are tied to expected transition pairs, so an incorrect pair also loses its trigger match.
+
+## Public corpus baseline, 2026-12-09
+
+Engine revision: `dc1ab60358a086887a337711dd2583a9260ae4f4`. These four
+independent public repositories add eight machines on four stacks. The expectations
+were written from source before inspecting predictions. Engine code is unchanged.
+The Progress table includes the new corpus; existing private baselines
+above use their original engine revisions and should not be compared as a single
+engine-change experiment.
+
+All four commands produce a complete report and exit 1 because the default gates
+fail. Zero precision with expected facts and no predictions is the evaluator's
+convention, not an indication of spurious predictions. Machine precision/recall
+is derived from `found` flags using the same empty-prediction convention: unlisted
+machines are outside the benchmark, so machine precision is 100% if any listed
+machine is found, otherwise 0%. The CLI does not itself print machine P/R.
+
+Full JSON reports, including every missed write and trigger, are checked in under
+`eval/baseline/public/`. Counts below are matched / predicted / expected; transitions
+and triggers use the evaluator's set deduplication, not the number of source lines.
+
+* `actual`: states: 3/3/6; initial: 0/0/4; transitions: 0/0/8; triggers: 0/0/8.
+* `medusa`: states: 0/0/6; initial: 0/0/2; transitions: 0/0/5; triggers: 0/0/5.
+* `trigger`: states: 0/0/6; initial: 0/0/2; transitions: 0/0/8; triggers: 0/0/10.
+* `opencode`: states: 0/0/5; initial: 0/0/2; transitions: 0/0/5; triggers: 0/0/7.
+
+### Repositories and review boundaries
+
+* [Actual Budget](https://github.com/actualbudget/actual), commit
+  `5359007d5bbfee60a99d88be3681a3d8fdffd857`, MIT (`LICENSE.txt`, also
+  `packages/desktop-client/package.json`). React/Redux Toolkit front end;
+  `packages/desktop-client` has 1,203 tracked TS/TSX files. The golden reviews
+  `SavedStatus` (custom report local React state) and
+  `EnableBankingCallback.status` (bank authorization callback progress), including
+  all writes to those holders. The latter needs inline `useState` literal-union
+  detection; its name follows `Owner.field`, using the component as owner. The
+  existing named alias `SavedStatus` is detected, but its React writes are missed.
+  These are real UI lifecycles inside a Redux Toolkit app, not reducer-specific
+  coverage. The separate sessionStorage mirror and nullable sync status are excluded.
+  Evaluation root is the repository root.
+* [Medusa](https://github.com/medusajs/medusa), commit
+  `2c444a06e8fe16b749f1c7303ba93d3df36166c8` (tag `v1.20.11`), MIT (`LICENSE`).
+  Express/TypeORM backend with TypeScript enums. Evaluation root is
+  **`packages/medusa`**, not the entire monorepo; `src` has 1,340 tracked TS/TSX
+  files. The golden reviews the draft-order and return model/service pairs:
+  `DraftOrderStatus` and `ReturnStatus`. Both need TS enum detection. This release
+  keeps the benchmark small and includes a model-default creation, an ORM update,
+  a direct enum assignment, guard exclusions and a dynamic two-value write.
+  Location paths in this golden are relative to the package evaluation root.
+* [Trigger.dev](https://github.com/triggerdotdev/trigger.dev), commit
+  `8dda1708b52e35888c244eb0cc536c9f4a374b1c`, Apache-2.0 (`LICENSE`).
+  Remix/Prisma backend. The large webapp is deliberately narrowed to four files
+  in `apps/webapp/app`: `services/oidc/signingKeyService.server.ts`,
+  `v3/webhookEndpointStatus.ts`, `v3/services/createBackgroundWorker.server.ts`
+  (`syncDeclarativeWebhooks` only), and `mcp/tools/webhooksEndpointWrite.server.ts`.
+  This is a subsystem review, not an inventory of the app folder. It covers every
+  production status write found for `OidcSigningKeyStatus` and
+  `WebhookEndpointStatus`; shared Prisma definitions live at
+  `internal-packages/database/prisma/schema.prisma:868` and `:1176`.
+  Both machines need Prisma enum detection. `DELETING` belongs to the enum but
+  has no production write at this pin; it is retained in the domain without an
+  invented transition. Tests and seed fixtures are excluded. Evaluation root is
+  the repository root, preserving imports across packages.
+* [OpenCode](https://github.com/anomalyco/opencode), commit
+  `ffc000de8e446c63d41a2e352d119d9ff43530d0` (tag `v1.2.0`), MIT (`LICENSE`).
+  Bun runtime with Zod validators; `packages/opencode` has 359 tracked TS/TSX
+  files. The golden reviews PTY `Info.status` (`z.enum`) and session execution
+  `Info.type` (`z.union` of literal-bearing objects). Both need Zod detection.
+  These names follow the existing TS `Owner.field` convention using the inferred
+  type name `Info`; the different fields distinguish the two owners. Namespaces
+  and Zod metadata refs are not additional invented prefixes. Session idle is
+  represented by an absent map entry; stateful setter calls are the evidence,
+  not extra transitions for event copies. PTY exit changes retained object state
+  before deleting its map entry. Unbounded `Todo.status: z.string()` and other
+  message/tool/MCP domains are outside this review. Evaluation root is the
+  repository root.
+
+Goldens describe these selected holders, not every lifecycle in any repository.
+They intentionally include syntax the current engine cannot detect. A zero result
+for a missing domain does not independently measure the quality of subsequent
+write attribution or guard analysis. Future engine work must keep these pins and
+expectations fixed unless source review establishes a correction.
+
+### Reproduce the checkouts and runs
+
+Set `base` to any empty folder (it defaults to `~/marco-evalrepos` below). Clone
+without a worktree first, fetch the full commit, and detach at that commit; this
+avoids depending on the default branch or on mutable tag names.
+
+```sh
+base="${MARCO_EVAL_REPOS:-$HOME/marco-evalrepos}"
+mkdir -p "$base"
+
+clone_pinned() {
+  git clone --filter=blob:none --no-checkout "$1" "$base/$2"
+  git -C "$base/$2" fetch --depth 1 origin "$3"
+  git -C "$base/$2" checkout --detach "$3"
+  git -C "$base/$2" status --porcelain
+}
+
+# Use an empty base, or skip cloning already-existing pinned clean copies.
+clone_pinned https://github.com/actualbudget/actual.git actual 5359007d5bbfee60a99d88be3681a3d8fdffd857
+clone_pinned https://github.com/medusajs/medusa.git medusa 2c444a06e8fe16b749f1c7303ba93d3df36166c8
+clone_pinned https://github.com/triggerdotdev/trigger.dev.git trigger 8dda1708b52e35888c244eb0cc536c9f4a374b1c
+clone_pinned https://github.com/anomalyco/opencode.git opencode ffc000de8e446c63d41a2e352d119d9ff43530d0
+
+cargo run --release -p marco -- eval eval/golden/actual.yml "$base/actual"
+cargo run --release -p marco -- eval eval/golden/medusa.yml "$base/medusa/packages/medusa"
+cargo run --release -p marco -- eval eval/golden/trigger.yml "$base/trigger"
+cargo run --release -p marco -- eval eval/golden/opencode.yml "$base/opencode"
+```
+
+Append `--json > report.json` to retain a machine-readable report. Expected exit
+status is 1 for a threshold failure; malformed YAML, dirty/mismatched revisions,
+and indexing errors are different failures and do not yield a complete report.
+No dependencies need to be installed in the evaluation repositories.
+
+### Five recurring gaps exposed by this corpus
+
+These are overlapping source patterns behind the misses, ordered by the number
+of selected machines they affect; they are not mutually exclusive causal counts.
+Missing domain detection blocks downstream transition and trigger evaluation.
+
+1. **ORM entity/default/write association (four machines).** Neither Prisma's
+   generated models nor TypeORM decorated properties are associated with a closed
+   domain, and ORM `data`/update payloads need state-write semantics. Medusa
+   `packages/medusa/src/services/draft-order.ts:434` writes
+   `DraftOrderStatus.COMPLETED` through `draftOrderRepo.update`; creation at
+   `:297` gets `open` from the model decorator rather than a TS initializer.
+   Trigger's `apps/webapp/app/services/oidc/signingKeyService.server.ts:224`
+   additionally requires reading the update's `where.status` as a prior-state guard.
+2. **TypeScript enum domains (two machines).** Medusa
+   `packages/medusa/src/models/return.ts:27-43` declares `ReturnStatus`, whose
+   values are later assigned through enum members (`services/return.ts:197`).
+   Literal-only alias discovery misses the entire machine, not just that write.
+3. **Prisma schema enum domains (two machines).** Trigger.dev
+   `internal-packages/database/prisma/schema.prisma:868-872` declares
+   `OidcSigningKeyStatus`; the TS client imports its generated types. Looking only
+   for TS literal aliases cannot recover this closed contract.
+4. **Zod domain and inferred-holder association (two machines).** OpenCode
+   `packages/opencode/src/pty/index.ts:57` declares an inline `z.enum`, and
+   `session/status.ts:7-26` declares a union of objects with literal discriminants.
+   Both export `z.infer` types named `Info`. Neither is recovered. The PTY callback
+   assignment at `pty/index.ts:206` is a concrete downstream miss.
+5. **React hook domain/holder/setter association (two machines).** Actual
+   `packages/desktop-client/src/components/reports/reports/CustomReport.tsx:841`
+   calls `setSavedStatus('modified')`. The alias is found but no writes are
+   attributed to it. `components/EnableBankingCallback.tsx:21` additionally puts
+   its complete domain directly in `useState<...>` rather than a named alias;
+   `:69` changes it to success. Trigger chains must retain named callback
+   `EnableBankingCallback > handleCallback` without inventing names for effects.

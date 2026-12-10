@@ -1,0 +1,36 @@
+id: typeorm
+description: >-
+  TypeORM repository writes. The repository variable names its entity
+  (`draftOrderRepo`, `this.returnRepository_` for DraftOrder and Return), which
+  the engine resolves to the entity class that holds the state.
+detect:
+  npm: [typeorm]
+rules:
+  - id: create
+    rule:
+      any:
+        - pattern: $REPO.create($DOC)
+        - pattern: $REPO.insert($DOC)
+    constraints:
+      REPO: { regex: '(?i)repo(sitory)?_?$' }
+    emit:
+      write: { kind: create, document: DOC, table: REPO, store: database }
+  - id: update
+    rule:
+      pattern: $REPO.update($WHERE, $DOC)
+    constraints:
+      REPO: { regex: '(?i)repo(sitory)?_?$' }
+    emit:
+      write: { kind: update, document: DOC, table: REPO, target: WHERE, store: database }
+examples:
+  - code: |
+      const draft = draftOrderRepo.create({ cart_id: id });
+      await this.returnRepository_.insert({ status: ReturnStatus.REQUESTED });
+    match: [create]
+  - code: |
+      await draftOrderRepo.update({ id }, { status: DraftOrderStatus.COMPLETED });
+    match: [update]
+  - code: |
+      cache.create({ a: 1 });
+      list.update(a, b);
+    match: []

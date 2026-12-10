@@ -1,0 +1,40 @@
+id: setters
+description: >-
+  Calls that replace a held value with a new one, in any framework or none:
+  set(...) with one argument, setX(...), setState(...), and updater callbacks.
+rules:
+  - id: set
+    rule:
+      any:
+        - pattern: $SET($DOC)
+    constraints:
+      SET:
+        regex: '^(set|(.*\.)?(set[A-Z]\w*|setState|update|patch|replace))$'
+        not: { regex: 'set(Timeout|Interval|Immediate)$' }
+    emit:
+      write: { kind: update, document: DOC, store: memory }
+  - id: set-updater
+    rule:
+      any:
+        - pattern: $SET(($$$PARAMS) => $DOC)
+        - pattern: $SET($PARAM => $DOC)
+    constraints:
+      SET:
+        regex: '^(set|(.*\.)?(set[A-Z]\w*|setState|update))$'
+        not: { regex: 'set(Timeout|Interval|Immediate)$' }
+    emit:
+      write: { kind: update, document: DOC, store: memory }
+examples:
+  - tsx: true
+    code: |
+      setS({ status: "loading" });
+      set({ state: "syncing" });
+      store.setState({ status: "idle" });
+      setS((prev) => ({ ...prev, status: "done" }));
+    match: [set, set-updater]
+  - code: |
+      setTimeout(() => ({ a: 1 }), 10);
+      map.set(key, value);
+      settle(x);
+      reset({ a: 1 });
+    match: []

@@ -1,0 +1,1 @@
+{ "name": "xstate-redux", "private": true, "dependencies": { "xstate": "5.0.0", "@reduxjs/toolkit": "2.0.0" } }

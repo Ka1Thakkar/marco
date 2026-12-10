@@ -1,0 +1,4125 @@
+use marco_graph::{Confidence, FromSource, Graph, MachineKind, StateMachine, WriteKind};
+use serde_json::json;
+
+use crate::index_sources;
+
+fn machine<'a>(g: &'a Graph, name: &str) -> &'a StateMachine {
+    g.state_machines.iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no machine {name}"))
+}
+
+fn values(m: &StateMachine) -> Vec<&str> {
+    m.states.iter().map(|s| s.value.as_str()).collect()
+}
+
+fn initial(m: &StateMachine) -> Vec<&str> {
+    m.states.iter().filter(|s| s.initial).map(|s| s.value.as_str()).collect()
+}
+
+fn updates(m: &StateMachine) -> Vec<&marco_graph::Transition> {
+    m.transitions.iter().filter(|t| t.kind == WriteKind::Update).collect()
+}
+
+#[test]
+fn convex_guard_narrows_prior_state() {
+    let schema = r#"
+        export const tables = { conflicts: defineTable({ status: v.union(v.literal("pending"), v.literal("kept"), v.literal("accepted")) }) };
+    "#;
+    let code = r#"
+        export const open = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("conflicts", { status: "pending" }); } });
+        export const resolve = mutation({ args: { id: v.id("conflicts"), keep: v.boolean() }, handler: async (ctx, args) => {
+            const c = await ctx.db.get(args.id);
+            if (!c || c.status !== "pending") throw new Error("gone");
+            await ctx.db.patch(c._id, { status: args.keep ? "kept" : "accepted" });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("conflicts.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "conflicts.status");
+    assert!(m.lifecycle);
+    assert_eq!(initial(m), vec!["pending"]);
+    let update = updates(m)[0];
+    assert_eq!(update.from, vec!["pending"]);
+    assert_eq!(update.to, vec!["accepted", "kept"]);
+    assert_eq!(update.from_source, FromSource::Guard);
+    assert_eq!(update.trigger, "mutation:resolve > handler");
+    assert_eq!(update.provenance.confidence, Confidence::High);
+    assert_eq!(update.provenance.rule.as_deref(), Some("convex/patch"));
+    let sh = &m.shapes[0];
+    assert_eq!(sh.owner, "conflicts");
+    assert_eq!(sh.examples["*"], json!({ "status": "pending" }));
+    assert_eq!(sh.schema["properties"]["status"]["enum"], json!(["pending", "kept", "accepted"]));
+    // "kept" and "accepted" are written; every state is reachable.
+    assert!(m.states.iter().all(|s| !s.never_written));
+    assert!(m.states.iter().find(|s| s.value == "kept").unwrap().terminal_candidate);
+}
+
+#[test]
+fn shorthand_properties_write_the_const_they_name() {
+    let schema = r#"
+        export const tables = { members: defineTable({ role: v.union(v.literal("owner"), v.literal("editor"), v.literal("viewer")) }) };
+    "#;
+    let code = r#"
+        export const join = mutation({ args: { role: v.optional(v.union(v.literal("editor"), v.literal("viewer"))) }, handler: async (ctx, args) => {
+            const role = args.role ?? "viewer";
+            await ctx.db.insert("members", { role, createdAt: 1 });
+        } });
+        export const promote = mutation({ args: { id: v.id("members") }, handler: async (ctx, args) => {
+            const role = "owner";
+            { const role = "viewer"; }
+            const later = () => { const role = "editor"; return role; };
+            await ctx.db.patch(args.id, { role });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("members.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "members.role");
+    let join = m.transitions.iter().find(|t| t.trigger == "mutation:join > handler").expect("the shorthand insert");
+    assert!(join.to.contains(&"viewer".to_string()), "the const's fallback: {:?}", join.to);
+    let promote = m.transitions.iter().find(|t| t.trigger == "mutation:promote > handler").expect("the shorthand patch");
+    assert_eq!(promote.to, vec!["owner".to_string()]);
+}
+
+#[test]
+fn narrower_arg_validators_give_the_values_written() {
+    let schema = r#"
+        export const tables = {
+            notes: defineTable({ origin: v.union(v.literal("reader"), v.literal("import"), v.literal("ai")) }),
+            books: defineTable({ origin: v.union(v.literal("import"), v.literal("ai")) }),
+        };
+    "#;
+    let contracts = r#"
+        export const baseArgs = { text: v.string() };
+        export const internalArgs = { ...baseArgs, noteOrigin: v.optional(v.union(v.literal("reader"), v.literal("import"))) };
+    "#;
+    let code = r#"
+        import { internalArgs } from "./contracts";
+        export const create = internalMutation({ args: internalArgs, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.noteOrigin ?? "reader" });
+        } });
+        async function retag(ctx: MutationCtx, current: DocumentByName<DataModel, "notes"> | null, origin: string) {
+            if (current) await ctx.db.patch(current._id, { origin: "ai" });
+        }
+        async function other(ctx: MutationCtx, current: Doc<"notes">) {
+            await ctx.db.patch(current.bookId, { origin: "import" });
+        }
+        async function nested(ctx: MutationCtx, x: { _id: Id<"books">; note: Doc<"notes"> }, y: MyDoc<"notes">) {
+            await ctx.db.patch(x._id, { origin: "import" });
+            await ctx.db.patch(y._id, { origin: "import" });
+        }
+        export const either = internalMutation({ args: internalArgs, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.noteOrigin || "reader" });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("contracts.ts", contracts), ("notes.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "notes.origin");
+    let create = m.transitions.iter().find(|t| t.trigger == "internalMutation:create > handler").expect("create");
+    assert_eq!(create.to, vec!["reader".to_string(), "import".to_string()], "the argument's own values and the fallback");
+    assert!(m.transitions.iter().any(|t| t.trigger == "retag" && t.to == vec!["ai".to_string()]), "a parameter typed as a notes document");
+    for f in ["other", "nested"] {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == f).collect();
+        assert!(
+            !ts.is_empty() && ts.iter().all(|t| t.provenance.reason.as_deref().is_some_and(|r| r.starts_with("could belong"))),
+            "{f}: another field's id, a nested Doc, or another generic names no table"
+        );
+    }
+    let either = m.transitions.iter().find(|t| t.trigger == "internalMutation:either > handler").expect("either");
+    assert_eq!(either.to, vec!["reader".to_string(), "import".to_string()], "`||` drops nothing here, nor adds the empty string");
+}
+
+#[test]
+fn or_fallback_replaces_a_falsy_argument() {
+    let code = r#"
+        export const tables = { notes: defineTable({ origin: v.union(v.literal(""), v.literal("reader"), v.literal("import")) }) };
+        export const create = mutation({ args: { origin: v.union(v.literal(""), v.literal("import")) }, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.origin || "reader" });
+        } });
+        export const keep = mutation({ args: { origin: v.union(v.literal(""), v.literal("import")) }, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.origin ?? "reader" });
+        } });
+    "#;
+    let g = index_sources(&[("notes.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "notes.origin");
+    let to = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).expect(trigger).to.clone();
+    assert_eq!(to("mutation:create > handler"), vec!["reader".to_string(), "import".to_string()]);
+    assert_eq!(to("mutation:keep > handler"), vec!["".to_string(), "reader".to_string(), "import".to_string()]);
+}
+
+#[test]
+fn dynamic_write_typed_by_args_validator_excludes_self_loop() {
+    let code = r#"
+        const readingStatus = v.union(v.literal("unread"), v.literal("reading"), v.literal("finished"));
+        export const tables = { books: defineTable({ status: readingStatus }) };
+        export const setStatus = mutation({ args: { id: v.id("books"), status: readingStatus }, handler: async (ctx, args) => {
+            const book = await ctx.db.get(args.id);
+            if (book.status === args.status) return;
+            await ctx.db.patch(book._id, { status: args.status });
+        } });
+    "#;
+    let g = index_sources(&[("library.ts", code)], &["convex"]).unwrap();
+    let t = &machine(&g, "readingStatus").transitions[0];
+    // The validator limits the written value to the domain, so every state is a target.
+    assert_eq!(t.from, vec!["*".to_string()]);
+    assert_eq!(t.to, vec!["unread", "reading", "finished"]);
+    assert!(t.excludes_self_loop);
+    assert!(t.provenance.reason.as_deref().unwrap().contains("validated argument"));
+}
+
+#[test]
+fn discriminated_union_with_react_state() {
+    let code = r#"
+        type Load = { status: "idle" | "loading" } | { status: "done"; data: string } | { status: "failed"; error: string };
+        export function View() {
+            const [s, setS] = useState<Load>({ status: "idle" });
+            useEffect(() => {
+                setS({ status: "loading" });
+                fetchIt().then((data) => setS({ status: "done", data }), (error) => setS({ status: "failed", error }));
+            }, []);
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("view.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "Load.status");
+    assert_eq!(values(m), vec!["idle", "loading", "done", "failed"]);
+    assert_eq!(initial(m), vec!["idle"]);
+    assert_eq!(updates(m).len(), 3);
+    assert!(m.lifecycle);
+    // The callbacks run after `setS(loading)`, so it is their prior state.
+    for t in updates(m).iter().filter(|t| t.to != ["loading"]) {
+        assert_eq!(t.from, vec!["loading"], "{:?}", t.to);
+        assert_eq!(t.from_source, FromSource::Sequence);
+    }
+    let sh = &m.shapes[0];
+    assert_eq!(sh.examples["idle"], json!({ "status": "idle" }));
+    assert_eq!(sh.examples["done"], json!({ "status": "done", "data": "text" }));
+    assert_eq!(sh.examples["failed"], json!({ "status": "failed", "error": "text" }));
+}
+
+#[test]
+fn comments_between_union_members_keep_the_union() {
+    let code = r#"
+        type Load =
+          | { status: "idle" }
+          /** Fetching. */
+          | { status: "loading" }
+          // Done or not.
+          | { status: "done"; data: string };
+        type Mode = "explore" /* the default */ | "compare";
+        export function View() {
+            const [s, setS] = useState<Load>({ status: "idle" });
+            const [mode, setMode] = useState<Mode>("explore");
+            useEffect(() => { setS({ status: "loading" }); setS({ status: "done", data: "x" }); setMode("compare"); }, []);
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("view.tsx", code)], &["react"]).unwrap();
+    assert_eq!(values(machine(&g, "Load.status")), vec!["idle", "loading", "done"]);
+    assert_eq!(values(machine(&g, "Mode")), vec!["explore", "compare"]);
+}
+
+#[test]
+fn nested_unions_list_every_shape_and_recursion_stops() {
+    let code = r#"
+        type Outcome = { kind: "ok"; count: number } | { kind: "error"; message: string };
+        type Node = { name: string; children: Node[] };
+        interface Job { state: "queued" | "running" | "done"; last?: Outcome; tree: Node }
+        export function run(job: Job) { job.state = "running"; }
+    "#;
+    let g = index_sources(&[("job.ts", code)], &[]).unwrap();
+    let sh = &machine(&g, "Job.state").shapes[0];
+    let alt = &sh.alternatives[0];
+    assert_eq!(alt.path, "last");
+    assert_eq!(alt.discriminator.as_deref(), Some("kind"));
+    let labels: Vec<&str> = alt.variants.iter().map(|v| v.label.as_str()).collect();
+    assert_eq!(labels, vec!["ok", "error"]);
+    assert_eq!(sh.examples["*"]["tree"]["children"][0], json!("<Node, recursive>"));
+}
+
+#[test]
+fn creation_only_fields_are_value_kinds() {
+    let code = r#"
+        type Change = { kind: "book" | "note"; id: string };
+        export function make(): Change[] { return [{ kind: "book", id: "1" }, { kind: "note", id: "2" }]; }
+    "#;
+    let g = index_sources(&[("change.ts", code)], &[]).unwrap();
+    assert!(!machine(&g, "Change.kind").lifecycle);
+}
+
+#[test]
+fn earlier_write_gives_the_prior_state() {
+    let code = r#"
+        type SyncState = { status: "idle" | "syncing" | "error" };
+        export const useSync = create<SyncState>()((set) => ({
+            status: "idle",
+            sync: async () => {
+                set({ status: "syncing" });
+                try {
+                    await run();
+                    set({ status: "idle" });
+                } catch (e) {
+                    set({ status: "error" });
+                }
+            },
+        }));
+    "#;
+    let g = index_sources(&[("sync.ts", code)], &["zustand"]).unwrap();
+    let m = machine(&g, "SyncState.status");
+    assert_eq!(initial(m), vec!["idle"]);
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(by_to("syncing").from, vec!["*"]);
+    for v in ["idle", "error"] {
+        let t = by_to(v);
+        assert_eq!(t.from, vec!["syncing"], "{v}");
+        assert_eq!(t.from_source, FromSource::Sequence);
+        // Knowing or not knowing the prior state does not change confidence; only
+        // which machine the write belongs to does.
+        assert_eq!(t.provenance.confidence, Confidence::High);
+        assert_eq!(t.trigger, "useSync > sync");
+    }
+}
+
+#[test]
+fn conditional_earlier_write_is_not_a_prior_state() {
+    let code = r#"
+        type S = { status: "idle" | "busy" | "done" };
+        export function step(s: S, go: boolean) {
+            if (go) { s.status = "busy"; }
+            s.status = "done";
+        }
+    "#;
+    let g = index_sources(&[("s.ts", code)], &[]).unwrap();
+    let m = machine(&g, "S.status");
+    let done = updates(m).into_iter().find(|t| t.to == ["done"]).unwrap();
+    assert_eq!(done.from, vec!["*"]);
+}
+
+#[test]
+fn redux_cases_name_the_action() {
+    let code = r#"
+        type BooksState = { status: "idle" | "loading" | "failed" };
+        const slice = createSlice({ name: "books", initialState: { status: "idle" } as BooksState, reducers: {}, extraReducers: (builder) => {
+            builder.addCase(fetchBooks.pending, (state) => { state.status = "loading"; })
+                   .addCase(fetchBooks.rejected, (state) => { state.status = "failed"; });
+        } });
+    "#;
+    let g = index_sources(&[("books.ts", code)], &["@reduxjs/toolkit"]).unwrap();
+    let m = machine(&g, "BooksState.status");
+    let triggers: Vec<&str> = updates(m).iter().map(|t| t.trigger.rsplit(" > ").next().unwrap()).collect();
+    assert_eq!(triggers, vec!["fetchBooks.pending", "fetchBooks.rejected"]);
+}
+
+#[test]
+fn xstate_machines_are_read_from_config() {
+    let code = r#"
+        export const fetcher = createMachine({
+            id: "fetcher",
+            initial: "idle",
+            states: {
+                idle: { on: { FETCH: "loading" } },
+                loading: { invoke: { src: "load", onDone: { target: "done" }, onError: "failed" } },
+                failed: { on: { RETRY: { target: "loading" } }, after: { 5000: "idle" } },
+                done: { type: "final" },
+            },
+        });
+    "#;
+    let g = index_sources(&[("fetcher.ts", code)], &["xstate"]).unwrap();
+    let m = machine(&g, "fetcher");
+    assert_eq!(m.kind, MachineKind::Explicit);
+    assert!(m.lifecycle);
+    assert_eq!(values(m), vec!["idle", "loading", "failed", "done"]);
+    assert_eq!(initial(m), vec!["idle"]);
+    let edges: Vec<(String, String, String)> = updates(m).iter().map(|t| (t.from[0].clone(), t.event.clone().unwrap(), t.to[0].clone())).collect();
+    let expect = [
+        ("idle", "FETCH", "loading"),
+        ("loading", "onDone", "done"),
+        ("loading", "onError", "failed"),
+        ("failed", "RETRY", "loading"),
+        ("failed", "after 5000", "idle"),
+    ];
+    assert_eq!(edges, expect.map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).to_vec());
+    assert!(m.states.iter().find(|s| s.value == "done").unwrap().terminal_candidate);
+}
+
+#[test]
+fn recognizers_only_run_for_their_packages() {
+    // Without xstate in package.json, `createMachine` is someone else's function.
+    let code = r#"export const m = createMachine({ initial: "a", states: { a: { on: { GO: "b" } }, b: {} } });"#;
+    let g = index_sources(&[("m.ts", code)], &["react"]).unwrap();
+    assert!(!g.workspace.recognizers.contains(&"xstate".to_string()));
+    assert!(g.state_machines.is_empty());
+    // Setters apply in any framework, or none.
+    assert!(g.workspace.recognizers.contains(&"setters".to_string()));
+}
+
+#[test]
+fn objects_inside_a_written_array_are_not_updates() {
+    let code = r#"
+        type Message = { role: "reader" | "companion"; text: string };
+        export function Chat() {
+            const [messages, setMessages] = useState<Message[]>([]);
+            setMessages([...messages, { role: "reader", text: "hi" }]);
+            setMessages((existing) => [...existing, { role: "companion", text: "hello" }]);
+        }
+    "#;
+    let g = index_sources(&[("chat.tsx", code)], &["react"]).unwrap();
+    assert!(!machine(&g, "Message.role").lifecycle);
+}
+
+#[test]
+fn local_setter_with_sequence() {
+    // A hand-written `set` in a plain module, as in a status tracker.
+    let code = r#"
+        type SyncStatus = { state: "off" | "idle" | "syncing" };
+        export function tracker(configured: () => boolean) {
+            let status: SyncStatus = { state: configured() ? "idle" : "off" };
+            const set = (next: SyncStatus) => { status = next; };
+            return {
+                run() {
+                    set({ ...status, state: "syncing" });
+                    (async () => {
+                        try { await work(); set({ state: configured() ? "idle" : "off" }); }
+                        catch (e) { set({ state: "idle" }); }
+                    })();
+                },
+            };
+        }
+    "#;
+    let g = index_sources(&[("tracker.ts", code)], &[]).unwrap();
+    let m = machine(&g, "SyncStatus.state");
+    assert!(m.lifecycle);
+    let after: Vec<&marco_graph::Transition> = updates(m).into_iter().filter(|t| t.to != ["syncing"]).collect();
+    assert_eq!(after.len(), 2);
+    for t in after {
+        assert_eq!(t.from, vec!["syncing"], "{:?}", t.to);
+    }
+}
+
+#[test]
+fn mermaid_export() {
+    let code = r#"
+        type S = { status: "idle" | "busy" };
+        export function start(s: S) { if (s.status === "idle") { s.status = "busy"; } }
+    "#;
+    let g = index_sources(&[("s.ts", code)], &[]).unwrap();
+    let d = crate::export::mermaid(machine(&g, "S.status")).unwrap();
+    assert_eq!(d, "stateDiagram-v2\n    state \"idle\" as idle\n    state \"busy\" as busy\n    idle --> busy: start\n");
+}
+
+#[test]
+fn effects_do_not_follow_the_initial_value() {
+    let code = r#"
+        type LibraryState = { status: "signed-out" | "opening" | "open" };
+        export function Provider({ authed }: { authed: boolean }) {
+            const [state, setState] = useState<LibraryState>({ status: "signed-out" });
+            useEffect(() => {
+                if (!authed) { setState({ status: "signed-out" }); return; }
+                setState({ status: "opening" });
+                connect().then(() => setState({ status: "open" }));
+            }, [authed]);
+        }
+    "#;
+    let g = index_sources(&[("p.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "LibraryState.status");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap();
+    assert_eq!(by_to("signed-out").from, vec!["*"]);
+    assert_eq!(by_to("opening").from, vec!["*"]);
+    assert_eq!(by_to("open").from, vec!["opening"]);
+}
+
+#[test]
+fn a_ternary_on_the_state_splits_its_prior_states() {
+    let code = r#"
+        export const tables = { orders: defineTable({ status: v.union(v.literal("placed"), v.literal("paid"), v.literal("shipped"), v.literal("cancelled"), v.literal("refunded")) }) };
+        export const cancel = mutation({ args: { id: v.id("orders") }, handler: async (ctx, args) => {
+            const order = await ctx.db.get(args.id);
+            if (order.status === "shipped") throw new Error("too late");
+            await ctx.db.patch(order._id, { status: order.status === "paid" ? "refunded" : "cancelled" });
+        } });
+    "#;
+    let g = index_sources(&[("orders.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "orders.status");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(by_to("refunded").from, vec!["paid"]);
+    assert_eq!(by_to("cancelled").from, vec!["cancelled", "placed", "refunded"]);
+}
+
+#[test]
+fn an_earlier_write_after_the_guard_wins() {
+    let code = r#"
+        type Checkout = { step: "address" } | { step: "paying" } | { step: "confirmed" } | { step: "declined" };
+        export function Flow() {
+            const [checkout, setCheckout] = useState<Checkout>({ step: "address" });
+            async function pay() {
+                if (checkout.step !== "address") return;
+                setCheckout({ step: "paying" });
+                try { await charge(); setCheckout({ step: "confirmed" }); }
+                catch (e) { setCheckout({ step: "declined" }); }
+            }
+        }
+    "#;
+    let g = index_sources(&[("flow.tsx", code)], &["react"]).unwrap();
+    let m = machine(&g, "Checkout.step");
+    let by_to = |v: &str| updates(m).into_iter().find(|t| t.to == [v]).unwrap();
+    assert_eq!(by_to("paying").from, vec!["address"]);
+    assert_eq!(by_to("paying").from_source, FromSource::Guard);
+    for v in ["confirmed", "declined"] {
+        assert_eq!(by_to(v).from, vec!["paying"], "{v}");
+        assert_eq!(by_to(v).from_source, FromSource::Sequence);
+    }
+}
+
+#[test]
+fn declared_return_type_picks_the_domain() {
+    // Two types allow "failed", declared in other files; the return type decides.
+    let contracts = r#"
+        export type UpdateStatus = { state: "checking" } | { state: "up-to-date" } | { state: "failed"; problem: string };
+    "#;
+    let web = r#"
+        type Opening = { state: "opening" } | { state: "open" } | { state: "failed"; message: string };
+    "#;
+    let service = r#"
+        export class UpdateService {
+            async check(ok: boolean): Promise<UpdateStatus> {
+                if (!ok) return { state: "failed", problem: "network" };
+                return ok ? { state: "up-to-date" } : ({ state: "failed", problem: "verification" });
+            }
+        }
+        const fallback = (): UpdateStatus => ({ state: "checking" });
+        const opened = { state: "failed", message: "x" } satisfies Opening;
+    "#;
+    let g = index_sources(&[("contracts.ts", contracts), ("web.ts", web), ("service.ts", service)], &[]).unwrap();
+    let writes_in = |name: &str| machine(&g, name).transitions.iter().filter(|t| t.write.file == "service.ts").count();
+    assert_eq!(writes_in("UpdateStatus.state"), 4);
+    assert_eq!(writes_in("Opening.state"), 1);
+}
+
+#[test]
+fn confidence_follows_how_the_machine_was_chosen() {
+    // Book and Shelf both allow "reading", in other folders. An import decides one
+    // write; nothing decides the other, which stays listed under both.
+    let book = r#"export type Book = { status: "unread" | "reading" | "done" };"#;
+    let shelf = r#"export type Shelf = { status: "reading" | "archived" };"#;
+    let reader = r#"
+        import { Book } from "../types/book";
+        export function open(b: any) { b.status = "reading"; }
+    "#;
+    let other = r#"export function tidy(x: any) { x.status = "reading"; }"#;
+    let only = r#"export function finish(b: any) { b.status = "done"; }"#;
+    let g = index_sources(
+        &[("types/book.ts", book), ("models/shelf.ts", shelf), ("app/reader.ts", reader), ("app/other.ts", other), ("app/only.ts", only)],
+        &[],
+    )
+    .unwrap();
+    let write = |m: &str, file: &str| {
+        machine(&g, m).transitions.iter().find(|t| t.write.file == file).unwrap_or_else(|| panic!("no write in {file} for {m}")).provenance.clone()
+    };
+    let p = write("Book.status", "app/reader.ts");
+    assert_eq!(p.confidence, Confidence::Medium);
+    assert!(p.reason.as_deref().unwrap().contains("imports Book"), "{p:?}");
+    assert!(!machine(&g, "Shelf.status").transitions.iter().any(|t| t.write.file == "app/reader.ts"));
+    for m in ["Book.status", "Shelf.status"] {
+        let p = write(m, "app/other.ts");
+        assert_eq!(p.confidence, Confidence::Low);
+        assert!(p.reason.as_deref().unwrap().starts_with("could belong to any of"), "{p:?}");
+    }
+    // A prior state that is not known ("from any state") does not lower confidence.
+    let p = write("Book.status", "app/only.ts");
+    assert_eq!(p.confidence, Confidence::High);
+    assert_eq!(p.reason.as_deref(), Some("the only state machine with this field and value"));
+}
+
+#[test]
+fn http_clients_resolve_routes_and_keep_callsite_provenance() {
+    let code = include_str!("../tests/fixtures/http-clients/client.ts");
+    let g = index_sources(&[("client.ts", code)], &["axios"]).unwrap();
+    let calls: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect();
+    assert_eq!(calls.len(), 12);
+    for call in &calls {
+        assert_eq!(g.node(&call.from).unwrap().kind, marco_graph::NodeKind::Function);
+        assert_eq!(g.node(&call.from).unwrap().name, "books");
+        assert_eq!(g.node(&call.to).unwrap().kind, marco_graph::NodeKind::Endpoint);
+        assert_eq!(call.locations[0].file, "client.ts");
+        assert!(call.attrs["rawUrl"].is_string());
+    }
+    let route = |key: &str| calls.iter().find(|c| g.node(&c.to).unwrap().name == key).unwrap();
+    assert_eq!(route("GET /api/books").provenance.confidence, Confidence::High);
+    assert_eq!(route("PATCH /api/books/{id}").provenance.confidence, Confidence::Medium);
+    assert_eq!(route("GET {?}").provenance.confidence, Confidence::Low);
+    assert_eq!(route("GET https://example.com/v1/books/{id}").provenance.rule.as_deref(), Some("http/axios"));
+    assert!(crate::export::markdown(&g, false).contains("## Calls across layers"));
+}
+
+#[test]
+fn http_resolution_is_lexical_and_bounded() {
+    let code = r#"
+      import http from 'axios';
+      const url = '/outer';
+      const a = b; const b = a;
+      function first() { const url = '/inner'; fetch(url); }
+      function second(url: string) { fetch(url); }
+      function third() { fetch(url); http.get(a); }
+      function shadow(fetch: any, http: any) { fetch('/fake'); http.get('/fake'); }
+      const client = http.create({ baseURL: 'https://api.example/' });
+      client.get('/x'); client.get('https://other.example/x');
+      axios.create({}); other.get('/fake');
+    "#;
+    let g = index_sources(&[("client.ts", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 6);
+    for name in ["GET /inner", "GET /outer", "GET {?}", "GET https://api.example/x", "GET https://other.example/x"] {
+        assert!(routes.contains(&name), "missing {name}: {routes:?}");
+    }
+}
+
+#[test]
+fn http_config_constants_overrides_and_javascript() {
+    let code = r#"
+      import axios from 'axios';
+      const root = '/api';
+      const method = 'put';
+      const config = { url: root + '/books', method };
+      const api = axios.create({ baseURL: 'https://example.com', method: 'post' });
+      axios(config);
+      api.request({ url: '/books' });
+      api.get('/books', { baseURL: 'https://override.com/' });
+      fetch('/books', { baseURL: 'ignored' });
+      fetch('/books', { ...options });
+      fetch('/books', { method: getMethod() });
+      const shadow = fetch => fetch('/fake');
+    "#;
+    let g = index_sources(&[("client.jsx", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 6, "{routes:?}");
+    for name in ["PUT /api/books", "POST https://example.com/books", "GET https://override.com/books", "GET /books", "{?} /books"] {
+        assert!(routes.contains(&name), "missing {name}: {routes:?}");
+    }
+}
+
+#[test]
+fn http_generic_calls_and_tsx() {
+    let code = r#"
+      import axios from 'axios';
+      export const App = () => {
+        axios.get<Book[]>('/books');
+        fetch(`/books/${book.id}/${compute()}`);
+        return <div />;
+      };
+    "#;
+    let g = index_sources(&[("app.tsx", code)], &["axios"]).unwrap();
+    let routes: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| g.node(&e.to).unwrap().name.as_str()).collect();
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    assert!(routes.contains(&"GET /books"));
+    assert!(routes.contains(&"GET /books/{book.id}/{?}"));
+}
+
+fn caller_write(body: &str) -> marco_graph::Transition {
+    let code = format!(r#"type Order = {{ status: "placed" | "pending" | "paid" }}; {body}"#);
+    let g = index_sources(&[("orders.ts", &code)], &[]).unwrap();
+    machine(&g, "Order.status").transitions.iter().find(|t| t.to == ["paid"]).unwrap().clone()
+}
+
+#[test]
+fn caller_guard_maps_parameter_and_keeps_provenance() {
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        export function pay(order: Order) { if (order.status !== "placed") throw Error(); markPaid(order); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    assert_eq!(t.from_source, FromSource::Caller);
+    assert_eq!(t.guards[0].caller.as_deref(), Some("pay"));
+    assert_eq!(t.guards[0].location.file, "orders.ts");
+    assert_eq!(t.guards[0].location.line, 3);
+    assert!(t.guards[0].text.contains("placed"));
+}
+
+#[test]
+fn caller_guards_union_all_callers() {
+    let t = caller_write(
+        r#"
+        const markPaid = (o: Order) => { o.status = "paid"; };
+        function pay(o: Order) { if (o.status === "placed") markPaid(o); }
+        function settle(o: Order) { if (o.status === "pending") markPaid(o); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending", "placed"]);
+    assert_eq!(t.guards.len(), 2);
+}
+
+#[test]
+fn caller_guard_depth_two_and_depth_limit() {
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        function middle(x: Order) { markPaid(x); }
+        function pay(y: Order) { if (y.status === "placed") middle(y); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    assert_eq!(t.guards[0].caller.as_deref(), Some("pay"));
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "paid"; }
+        function middle(x: Order) { markPaid(x); }
+        function outer(y: Order) { middle(y); }
+        function pay(z: Order) { if (z.status === "placed") outer(z); }
+    "#,
+    );
+    assert_eq!(t.from, ["*"]);
+}
+
+#[test]
+fn caller_guard_unknown_paths_do_not_narrow() {
+    for body in [
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }
+            function other(o: Order) { markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order, other: Order) { if (other.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function loop(o: Order) { markPaid(o); loop(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function a(o: Order) { markPaid(o); b(o); }
+            function b(o: Order) { a(o); }"#,
+        r#"export function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            const callback = markPaid;
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+    ] {
+        assert_eq!(caller_write(body).from, ["*"], "{body}");
+    }
+}
+
+#[test]
+fn caller_imported_helper_remains_open_to_external_callers() {
+    let g = index_sources(
+        &[
+            ("helpers.ts", r#"type Order = { status: "placed" | "paid" }; export function markPaid(o: Order) { o.status = "paid"; }"#),
+            (
+                "routes/pay.ts",
+                r#"import { markPaid as finish } from "../helpers";
+            export function pay(o) { if (o.status !== "placed") return; finish(o); }"#,
+            ),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(machine(&g, "Order.status").transitions[0].from, ["*"]);
+}
+
+#[test]
+fn caller_object_method_and_this() {
+    let t = caller_write(
+        r#"
+        const service = {
+            markPaid(o: Order) { o.status = "paid"; },
+            pay(x: Order) { if (x.status === "placed") this.markPaid(x); }
+        };
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    let t = caller_write(
+        r#"
+        const service = { markPaid(o: Order) { o.status = "paid"; } };
+        function pay(x: Order) { if (x.status === "placed") service.markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_shared_module_store() {
+    let t = caller_write(
+        r#"
+        const store = { status: "pending" };
+        function markPaid() { store.status = "paid"; }
+        function pay() { if (store.status === "placed") markPaid(); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_stale_checks_and_shadowing_stay_unknown() {
+    for body in [
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status !== "placed") return; o.status = "pending"; markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status !== "placed") return; mutate(o); markPaid(o); }"#,
+        r#"function markPaid(o: Order) { if (flag) o.status = "pending"; o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") markPaid(o); }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") { const o = another; markPaid(o); } }"#,
+        r#"function markPaid(o: Order) { o.status = "paid"; }
+            function pay(o: Order) { if (o.status === "placed") { const alias = o; alias.status = "pending"; markPaid(o); } }"#,
+    ] {
+        assert_eq!(caller_write(body).from, ["*"], "{body}");
+    }
+}
+
+#[test]
+fn caller_class_method_same_this() {
+    let t = caller_write(
+        r#"
+        class Checkout {
+            markPaid() { this.status = "paid"; }
+            pay() { if (this.status === "placed") this.markPaid(); }
+        }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+}
+
+#[test]
+fn caller_guard_argument_position_and_local_precedence() {
+    let t = caller_write(
+        r#"
+        function markPaid(unrelated: Order, o: Order) { o.status = "paid"; }
+        function pay(x: Order, y: Order) { if (y.status === "placed") markPaid(x, y); }
+    "#,
+    );
+    assert_eq!(t.from, ["placed"]);
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { if (o.status === "pending") o.status = "paid"; }
+        function pay(x: Order) { if (x.status === "placed") markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending"]);
+    assert_eq!(t.from_source, FromSource::Guard);
+    let t = caller_write(
+        r#"
+        function markPaid(o: Order) { o.status = "pending"; o.status = "paid"; }
+        function pay(x: Order) { if (x.status === "placed") markPaid(x); }
+    "#,
+    );
+    assert_eq!(t.from, ["pending"]);
+    assert_eq!(t.from_source, FromSource::Sequence);
+    assert_eq!(caller_write(r#"function markPaid(o: Order) { o.status = "paid"; }"#).from, ["*"]);
+}
+
+#[test]
+fn flow_reads_and_calls_lead_to_state() {
+    let types = r#"
+        export type Order = { status: "open" | "paid" | "shipped" };
+    "#;
+    let code = r#"
+        import type { Order } from "./types";
+        function ship(o: Order) { if (o.status === "paid") { o.status = "shipped"; } }
+        function badge(o: Order) { switch (o.status) { case "open": return "a"; case "paid": return "b"; } }
+        function isDone(o: Order) { return ["paid", "shipped"].includes(o.status); }
+        export function checkout(o: Order) { ship(o); log(o); }
+        function log(o: Order) { console.log(o); }
+    "#;
+    let g = index_sources(&[("types.ts", types), ("orders.ts", code)], &[]).unwrap();
+    let edges = |kind: marco_graph::EdgeKind| -> Vec<(String, String)> {
+        let mut v: Vec<_> = g.edges.iter().filter(|e| e.kind == kind).map(|e| (e.from.clone(), e.to.clone())).collect();
+        v.sort();
+        v
+    };
+    let domain = &machine(&g, "Order.status").domain;
+    let reads = edges(marco_graph::EdgeKind::Reads);
+    for f in ["badge", "isDone", "ship"] {
+        assert!(reads.contains(&(format!("fn:orders.ts:{f}"), domain.clone())), "{f} reads: {reads:?}");
+    }
+    let read = g.edges.iter().find(|e| e.from == "fn:orders.ts:badge").unwrap();
+    assert_eq!(read.attrs["values"], json!(["open", "paid"]));
+    // checkout -> ship leads to a write; checkout -> log leads nowhere and is left out.
+    assert_eq!(edges(marco_graph::EdgeKind::Calls), vec![("fn:orders.ts:checkout".to_string(), "fn:orders.ts:ship".to_string())]);
+    // The writer is the same node the transition's writes edge points from.
+    assert!(g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Writes && e.from == "fn:orders.ts:ship"));
+}
+
+#[test]
+fn ts_enum_on_a_class_field_is_a_machine() {
+    let entity = r#"
+        export enum OrderStatus { Draft = "draft", Paid = "paid", Shipped = "shipped", Cancelled = "cancelled" }
+        export class Order { id: string; status: OrderStatus; }
+    "#;
+    let service = r#"
+        import { Order, OrderStatus } from "./order.entity";
+        export class OrderService {
+            create(): Order { const o = new Order(); o.status = OrderStatus.Draft; return o; }
+            pay(o: Order) {
+                if (o.status !== OrderStatus.Draft) throw new Error("not a draft");
+                o.status = OrderStatus.Paid;
+            }
+            ship(o: Order) { if (OrderStatus.Paid === o.status) { o.status = OrderStatus.Shipped; } }
+            label(o: Order) { switch (o.status) { case OrderStatus.Cancelled: return "x"; default: return "y"; } }
+        }
+    "#;
+    let g = index_sources(&[("order.entity.ts", entity), ("order.service.ts", service)], &[]).unwrap();
+    let m = machine(&g, "OrderStatus");
+    assert_eq!(values(m), vec!["draft", "paid", "shipped", "cancelled"]);
+    assert_eq!(m.holders, vec!["holder:Order.status"]);
+    let to = |v: &str| m.transitions.iter().find(|t| t.to == vec![v.to_string()]).unwrap_or_else(|| panic!("no write of {v}"));
+    assert_eq!(to("paid").from, vec!["draft"]);
+    assert_eq!(to("shipped").from, vec!["paid"]);
+    assert!(
+        g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Reads
+            && e.from == "fn:order.service.ts:OrderService.label"
+            && e.attrs["values"] == json!(["cancelled"])),
+        "{:#?}",
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Reads).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn const_arrays_and_zod_enums_name_states() {
+    let code = r#"
+        export const JOB_STATES = ["queued", "running", "done"] as const;
+        export type JobState = (typeof JOB_STATES)[number];
+        export interface Job { state: JobState }
+        export const InvoiceStatus = z.enum(["open", "paid", "void"]);
+        export type InvoiceStatus = z.infer<typeof InvoiceStatus>;
+        export interface Invoice { status: InvoiceStatus }
+        export function run(j: Job) { if (j.state === "queued") j.state = "running"; }
+        export function pay(i: Invoice) { if (i.status !== "open") return; i.status = "paid"; }
+    "#;
+    let g = index_sources(&[("jobs.ts", code)], &[]).unwrap();
+    let job = machine(&g, "JobState");
+    assert_eq!(values(job), vec!["queued", "running", "done"]);
+    assert_eq!(updates(job)[0].from, vec!["queued"]);
+    let invoice = machine(&g, "InvoiceStatus");
+    assert_eq!(values(invoice), vec!["open", "paid", "void"]);
+    assert_eq!(invoice.holders, vec!["holder:Invoice.status"]);
+    assert_eq!(updates(invoice)[0].from, vec!["open"]);
+}
+
+#[test]
+fn prisma_enum_with_client_writes() {
+    let schema = r#"
+        enum DocumentStatus {
+          DRAFT
+          PENDING
+          COMPLETED
+        }
+        model Document {
+          id     Int            @id
+          status DocumentStatus @default(DRAFT)
+        }
+    "#;
+    let code = r#"
+        import { DocumentStatus, prisma } from "@documenso/prisma";
+        export async function createDocument(title: string) {
+            return prisma.document.create({ data: { title, status: DocumentStatus.DRAFT } });
+        }
+        export async function sendDocument(id: number) {
+            const doc = await prisma.document.findUniqueOrThrow({ where: { id } });
+            if (doc.status !== DocumentStatus.DRAFT) throw new Error("already sent");
+            await prisma.document.update({ where: { id }, data: { status: DocumentStatus.PENDING } });
+        }
+        export async function complete(id: number) {
+            await prisma.document.update({ where: { id }, data: { status: "COMPLETED" } });
+        }
+        export async function reopen(id: number, draft: boolean) {
+            await prisma.document.updateMany({
+                where: { id, status: { in: [DocumentStatus.PENDING, "COMPLETED"] } },
+                data: draft ? { status: DocumentStatus.DRAFT } : { status: DocumentStatus.PENDING },
+            });
+        }
+        export async function finish(id: number) {
+            await prisma.document.updateMany({ where: { id, status: { not: "COMPLETED" } }, data: { status: "COMPLETED" } });
+        }
+    "#;
+    let g = index_sources(&[("prisma/schema.prisma", schema), ("document.ts", code)], &["@prisma/client"]).unwrap();
+    let m = machine(&g, "DocumentStatus");
+    assert_eq!(values(m), vec!["DRAFT", "PENDING", "COMPLETED"]);
+    assert_eq!(m.holders, vec!["holder:Document.status"]);
+    assert_eq!(initial(m), vec!["DRAFT"]);
+    let to = |v: &str| m.transitions.iter().find(|t| t.trigger == "sendDocument" && t.to == vec![v.to_string()]).unwrap();
+    assert_eq!(to("PENDING").from, vec!["DRAFT"]);
+    assert_eq!(to("PENDING").provenance.rule.as_deref(), Some("prisma/update"));
+    let by = |trigger: &str, v: &str| {
+        m.transitions.iter().find(|t| t.trigger == trigger && t.to == vec![v.to_string()]).unwrap_or_else(|| panic!("{trigger} -> {v}"))
+    };
+    assert_eq!(by("complete", "COMPLETED").from, vec!["*"]);
+    assert_eq!(by("reopen", "DRAFT").from, vec!["COMPLETED", "PENDING"]);
+    assert_eq!(by("reopen", "PENDING").from, vec!["COMPLETED", "PENDING"]);
+    assert_eq!(by("finish", "COMPLETED").from, vec!["DRAFT", "PENDING"]);
+    assert!(g.nodes.iter().any(|n| n.id == "table:Document"));
+}
+
+#[test]
+fn react_state_variables_hold_states() {
+    let menu = r#"export type SavedStatus = "saved" | "new" | "modified";"#;
+    let code = r#"
+        import type { SavedStatus } from "./menu";
+        export function Report({ session }) {
+            const [saved, setSaved] = useState<SavedStatus>(session ? (session.saved as SavedStatus) : "new");
+            const [status, setStatus] = useState<"loading" | "success" | "error">("loading");
+            function onChange(dirty: boolean) { setSaved(dirty ? "modified" : "saved"); }
+            async function load() {
+                try { await fetchIt(); setStatus("success"); } catch { setStatus(() => "error"); }
+            }
+            return null;
+        }
+    "#;
+    let g = index_sources(&[("menu.ts", menu), ("report.tsx", code)], &["react"]).unwrap();
+    let status = machine(&g, "Report.status");
+    assert_eq!(values(status), vec!["loading", "success", "error"]);
+    assert_eq!(initial(status), vec!["loading"]);
+    let tos: Vec<_> = updates(status).iter().map(|t| (t.trigger.as_str(), t.to.clone())).collect();
+    assert_eq!(tos, vec![("Report > load", vec!["success".to_string()]), ("Report > load", vec!["error".to_string()])]);
+    let saved = machine(&g, "SavedStatus");
+    assert!(saved.holders.contains(&"holder:Report.saved".to_string()));
+    assert_eq!(initial(saved), vec!["saved", "new", "modified"]);
+    // One write that can store either value (the condition is not about the state).
+    assert_eq!(updates(saved).iter().map(|t| t.to.clone()).collect::<Vec<_>>(), vec![vec!["modified".to_string(), "saved".to_string()]]);
+    assert!(saved.transitions.iter().all(|t| t.provenance.confidence == Confidence::High));
+}
+
+#[test]
+fn zod_object_fields_and_unions_hold_states() {
+    let code = r#"
+        export const Info = z.object({ id: z.string(), status: z.enum(["running", "exited"]) }).meta({ ref: "Pty" });
+        export type Info = z.infer<typeof Info>;
+        export const Status = z.union([
+            z.object({ type: z.literal("idle") }),
+            z.object({ type: z.literal("retry"), attempt: z.number() }),
+            z.object({ type: z.literal("busy") }),
+        ]);
+        export function exit(session: { info: Info }) { session.info.status = "exited"; }
+    "#;
+    let g = index_sources(&[("pty.ts", code)], &[]).unwrap();
+    let info = machine(&g, "Info.status");
+    assert_eq!(values(info), vec!["running", "exited"]);
+    assert_eq!(updates(info)[0].to, vec!["exited"]);
+    assert_eq!(values(machine(&g, "Status.type")), vec!["idle", "retry", "busy"]);
+}
+
+#[test]
+fn prisma_create_without_the_field_starts_at_its_default() {
+    let schema = r#"
+        enum Status {
+          DRAFT
+          SENT
+        }
+        model Invoice {
+          id     Int    @id
+          status Status @default(DRAFT)
+        }
+    "#;
+    let code = r#"
+        import { prisma } from "./db";
+        export async function draft(total: number) {
+            return prisma.invoice.create({ data: { total } });
+        }
+        export async function copy(source: object) {
+            return prisma.invoice.create({ data: { ...source } });
+        }
+        export async function send(id: number) {
+            await prisma.invoice.update({ where: { id, status: "DRAFT" }, data: { status: "SENT" } });
+        }
+    "#;
+    let g = index_sources(&[("prisma/schema.prisma", schema), ("invoice.ts", code)], &["@prisma/client"]).unwrap();
+    let m = machine(&g, "Status");
+    assert_eq!(initial(m), vec!["DRAFT"]);
+    let creates: Vec<_> = m.transitions.iter().filter(|t| t.initial).collect();
+    // The spread may set the status, so only `draft` is known to use the default.
+    assert_eq!(creates.len(), 1, "{creates:?}");
+    assert_eq!((creates[0].trigger.as_str(), creates[0].to.clone()), ("draft", vec!["DRAFT".to_string()]));
+    assert!(creates[0].provenance.reason.as_deref().unwrap().contains("column default"));
+}
+
+#[test]
+fn typeorm_column_default_and_repository_writes() {
+    let entity = r#"
+        export enum DraftOrderStatus { OPEN = "open", COMPLETED = "completed" }
+        @Entity()
+        export class DraftOrder {
+          @Column({ type: "enum", enum: DraftOrderStatus, default: "open" })
+          status: DraftOrderStatus
+        }
+    "#;
+    let service = r#"
+        import { DraftOrder, DraftOrderStatus } from "../models/draft-order";
+        export class DraftOrderService {
+          async create(cartId: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            const draft = draftOrderRepo.create({ cart_id: cartId });
+            return draftOrderRepo.save(draft);
+          }
+          async copy(key: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            return draftOrderRepo.create({ [key]: "completed" });
+          }
+          async registerCartCompletion(id: string) {
+            const draftOrderRepo = this.manager.withRepository(this.draftOrderRepository_);
+            return draftOrderRepo.update({ id }, { status: DraftOrderStatus.COMPLETED });
+          }
+        }
+    "#;
+    let g = index_sources(&[("models/draft-order.ts", entity), ("services/draft-order.ts", service)], &["typeorm"]).unwrap();
+    let m = machine(&g, "DraftOrderStatus");
+    assert_eq!(initial(m), vec!["open"]);
+    let create = m.transitions.iter().find(|t| t.initial).expect("create from the default");
+    assert_eq!((create.trigger.as_str(), create.to.clone()), ("create", vec!["open".to_string()]));
+    assert_eq!(create.provenance.rule.as_deref(), Some("typeorm/create"));
+    assert!(!m.transitions.iter().any(|t| t.trigger == "copy" && t.initial), "a computed key may set the column");
+    let done = m.transitions.iter().find(|t| t.to == vec!["completed".to_string()]).expect("update");
+    assert_eq!((done.kind, done.trigger.as_str()), (marco_graph::WriteKind::Update, "registerCartCompletion"));
+}
+
+fn edges(g: &Graph, kind: marco_graph::EdgeKind) -> Vec<(&str, &str)> {
+    g.edges.iter().filter(|e| e.kind == kind).map(|e| (e.from.as_str(), e.to.as_str())).collect()
+}
+
+#[test]
+fn convex_references_link_to_their_functions() {
+    let server = r#"
+        import { mutation, query } from "./_generated/server";
+        import { v } from "convex/values";
+        export const list = query({ args: {}, handler: async (ctx) => ctx.db.query("books").collect() });
+        export const setStatus = mutation({
+            args: { id: v.id("books"), status: v.union(v.literal("unread"), v.literal("read")) },
+            handler: async (ctx, args) => { await ctx.db.patch(args.id, { status: args.status }); },
+        });
+    "#;
+    let schema = r#"
+        import { defineSchema, defineTable } from "convex/server";
+        import { v } from "convex/values";
+        export default defineSchema({ books: defineTable({ status: v.union(v.literal("unread"), v.literal("read")) }) });
+    "#;
+    let client = r#"
+        import { useMutation, useQuery } from "convex/react";
+        import { api } from "../convex/_generated/api";
+        export type BookStatus = "unread" | "read";
+        export function Shelf() {
+            const books = useQuery(api.books.list);
+            const setStatus = useMutation(api.books.setStatus);
+            const [filter, setFilter] = useState<BookStatus>("unread");
+            return null;
+        }
+        export const reference = () => makeFunctionReference("books:list");
+        export const unrelated = () => format("time:hours");
+    "#;
+    let g = index_sources(&[("convex/books.ts", server), ("convex/schema.ts", schema), ("src/Shelf.tsx", client)], &["convex"]).unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:src/Shelf.tsx:Shelf", "endpoint:convex:books.setStatus")), "{requests:?}");
+    assert!(requests.contains(&("fn:src/Shelf.tsx:Shelf", "endpoint:convex:books.list")));
+    assert!(requests.contains(&("fn:src/Shelf.tsx:reference", "endpoint:convex:books.list")), "{requests:?}");
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(serves.contains(&("endpoint:convex:books.setStatus", "fn:convex/books.ts:mutation:setStatus > handler")), "{serves:?}");
+    // The handler is the same node the write comes from.
+    let writes = edges(&g, marco_graph::EdgeKind::Writes);
+    assert!(writes.iter().any(|(from, _)| *from == "fn:convex/books.ts:mutation:setStatus > handler"), "{writes:?}");
+    // The client's union mirrors the table's validator.
+    let mirrors = edges(&g, marco_graph::EdgeKind::Mirrors);
+    assert_eq!(mirrors.len(), 1, "{mirrors:?}");
+}
+
+#[test]
+fn http_calls_link_to_declared_routes() {
+    let index = r#"
+        import express from "express";
+        import books from "./routes/books";
+        const app = express();
+        app.use("/api", books);
+    "#;
+    let routes = r#"
+        import { Router } from "express";
+        const router = Router();
+        router.get("/books/:id", async (req, res) => { res.json({}); });
+        router.post("/books/:id/finish", finish);
+        async function finish(req, res) { book.status = "read"; }
+        export default router;
+    "#;
+    let next = r#"
+        export async function GET(request: Request) { return Response.json([]); }
+    "#;
+    let client = r#"
+        import axios from "axios";
+        export async function load(id: string) { return axios.get(`/api/books/${id}`); }
+        export async function done(id: string) { return axios.post(`/api/books/${id}/finish`, {}); }
+        export async function shelves() { return fetch("https://example.com/api/shelves?all=1"); }
+        export async function unknown() { return fetch("/api/nowhere"); }
+    "#;
+    let g = index_sources(
+        &[("server/index.ts", index), ("server/routes/books.ts", routes), ("web/app/api/shelves/route.ts", next), ("web/client.ts", client)],
+        &["express", "axios"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:web/client.ts:load", "endpoint:http:GET /api/books/:id")), "{requests:?}");
+    assert!(requests.contains(&("fn:web/client.ts:done", "endpoint:http:POST /api/books/:id/finish")));
+    assert!(requests.contains(&("fn:web/client.ts:shelves", "endpoint:http:GET /api/shelves")));
+    assert!(requests.contains(&("fn:web/client.ts:unknown", "endpoint:http:GET /api/nowhere")), "unmatched calls keep their own endpoint");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(serves.contains(&("endpoint:http:GET /api/books/:id", "fn:server/routes/books.ts:GET /api/books/:id")), "{serves:?}");
+    assert!(serves.contains(&("endpoint:http:POST /api/books/:id/finish", "fn:server/routes/books.ts:finish")));
+    assert!(serves.contains(&("endpoint:http:GET /api/shelves", "fn:web/app/api/shelves/route.ts:GET")));
+    // A client call is not a route: `axios.post(url, {})` names no handler.
+    assert!(!g.nodes.iter().any(|n| n.id.starts_with("endpoint:http:POST /api/books/{id}")));
+    // A URL naming another host may be someone else's API: matched, but not certain.
+    let external = g.edges.iter().find(|e| e.from == "fn:web/client.ts:shelves" && e.kind == marco_graph::EdgeKind::Requests).unwrap();
+    assert_eq!(external.provenance.confidence, marco_graph::Confidence::Medium);
+}
+
+#[test]
+fn remix_routes_and_the_fetchers_and_forms_that_call_them() {
+    let cancel = r#"
+        import { json } from "@remix-run/node";
+        export async function action({ params }) { run.status = "canceled"; return json({}); }
+    "#;
+    let page = r#"
+        import { Form, useFetcher } from "@remix-run/react";
+        export async function loader() { return null; }
+        export async function action() { run.status = "queued"; return null; }
+        export default function Run({ id }) {
+            const fetcher = useFetcher();
+            const refresh = () => fetcher.load(`/resources/runs/${id}/logs`);
+            return (
+                <>
+                    <Form method="post" action={`/resources/runs/${id}/cancel`}><button /></Form>
+                    <fetcher.Form method="post"><button /></fetcher.Form>
+                </>
+            );
+        }
+    "#;
+    let logs = r#"
+        export const loader = createLoaderApiRoute({}, async ({ params }) => { return null; });
+    "#;
+    let helper = r#"export function format() { return 1; }"#;
+    let g = index_sources(
+        &[
+            ("app/routes/resources.runs.$runId.cancel.ts", cancel),
+            ("app/routes/_app.runs.$runId/route.tsx", page),
+            ("app/routes/_app.runs.$runId/format.ts", helper),
+            ("app/routes/resources.runs.$runId.logs.ts", logs),
+        ],
+        &["@remix-run/react"],
+    )
+    .unwrap();
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).filter(|i| i.starts_with("endpoint:http:")).collect();
+    assert!(ids.contains(&"endpoint:http:ACTION /resources/runs/:runId/cancel"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:GET /runs/:runId") && ids.contains(&"endpoint:http:ACTION /runs/:runId"), "{ids:?}");
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    let page_fn = "fn:app/routes/_app.runs.$runId/route.tsx:Run";
+    assert!(requests.contains(&(page_fn, "endpoint:http:ACTION /resources/runs/:runId/cancel")), "{requests:?}");
+    assert!(requests.contains(&(page_fn, "endpoint:http:ACTION /runs/:runId")), "a form without an action posts to its own route");
+    assert!(requests.iter().any(|(_, to)| *to == "endpoint:http:GET /resources/runs/:runId/logs"), "{requests:?}");
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(
+        serves.contains(&(
+            "endpoint:http:GET /resources/runs/:runId/logs",
+            "fn:app/routes/resources.runs.$runId.logs.ts:loader > GET /resources/runs/:runId/logs"
+        )),
+        "{serves:?}"
+    );
+}
+
+#[test]
+fn ipc_directions_and_trpc_routers_resolve_per_module() {
+    let main = r#"
+        import { ipcMain } from "electron";
+        ipcMain.on("status", (_event, s) => { job.state = s; });
+        export function push(win) { win.webContents.send("status", "done"); }
+    "#;
+    let preload = r#"
+        import { ipcRenderer } from "electron";
+        ipcRenderer.on("status", (_event, s) => { view.state = s; });
+        export function report(s) { ipcRenderer.send("status", s); }
+    "#;
+    let books = r#"
+        import { router, publicProcedure } from "../trpc";
+        export const router = createTRPCRouter({
+            finish: publicProcedure.mutation(async () => 1),
+        });
+    "#;
+    let users = r#"
+        export const router = createTRPCRouter({
+            ban: publicProcedure.mutation(async () => 1),
+        });
+    "#;
+    let root = r#"
+        import { router as books } from "./books";
+        export const appRouter = createTRPCRouter({ books });
+    "#;
+    let g = index_sources(
+        &[("desktop/main.ts", main), ("desktop/preload.ts", preload), ("api/books.ts", books), ("api/users.ts", users), ("api/root.ts", root)],
+        &["electron", "@trpc/server"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:desktop/preload.ts:report", "endpoint:ipc:main:status")), "{requests:?}");
+    assert!(requests.contains(&("fn:desktop/main.ts:push", "endpoint:ipc:renderer:status")), "{requests:?}");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).filter(|i| i.starts_with("endpoint:trpc:")).collect();
+    assert!(ids.contains(&"endpoint:trpc:books.finish"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:trpc:ban") && !ids.contains(&"endpoint:trpc:books.ban"), "{ids:?}");
+}
+
+#[test]
+fn ipc_tauri_and_trpc_link_across_processes() {
+    let main = r#"
+        import { ipcMain } from "electron";
+        const SAVE = "notes:save";
+        ipcMain.handle(SAVE, async (_event, note) => { note.state = "saved"; });
+    "#;
+    let preload = r#"
+        import { ipcRenderer } from "electron";
+        export function save(note) { return ipcRenderer.invoke("notes:save", note); }
+        export function dynamic(channel) { return ipcRenderer.invoke(channel); }
+    "#;
+    let rust = r#"
+        /// Opens a book.
+        #[tauri::command]
+        #[allow(unused)]
+        pub async fn open_book(path: String) -> Result<(), String> { Ok(()) }
+        fn helper() {}
+    "#;
+    let ui = r#"
+        import { invoke } from "@tauri-apps/api/core";
+        export async function open(path: string) { await invoke("open_book", { path }); }
+        export async function missing() { await invoke("not_a_command"); }
+    "#;
+    let router = r#"
+        import { createTRPCRouter, publicProcedure } from "../trpc";
+        export const booksRouter = createTRPCRouter({
+            finish: publicProcedure.input(z.string()).mutation(async ({ input }) => { return input; }),
+        });
+        export const appRouter = createTRPCRouter({ books: booksRouter });
+    "#;
+    let page = r#"
+        import { api } from "~/trpc/react";
+        export function Finish() { const m = api.books.finish.useMutation(); return null; }
+    "#;
+    let g = index_sources(
+        &[
+            ("desktop/main.ts", main),
+            ("desktop/preload.ts", preload),
+            ("src-tauri/src/lib.rs", rust),
+            ("src/open.ts", ui),
+            ("server/api/root.ts", router),
+            ("app/Finish.tsx", page),
+        ],
+        &["electron", "@tauri-apps/api", "@trpc/server"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(requests.contains(&("fn:desktop/preload.ts:save", "endpoint:ipc:main:notes:save")), "{requests:?}");
+    assert!(serves.contains(&("endpoint:ipc:main:notes:save", "fn:desktop/main.ts:ipc:notes:save")), "{serves:?}");
+    assert!(requests.contains(&("fn:src/open.ts:open", "endpoint:tauri:open_book")));
+    assert!(serves.contains(&("endpoint:tauri:open_book", "fn:src-tauri/src/lib.rs:open_book")));
+    assert!(!requests.iter().any(|(_, to)| to.contains("not_a_command") || to.ends_with(":ipc:")));
+    assert!(requests.contains(&("fn:app/Finish.tsx:Finish", "endpoint:trpc:books.finish")));
+    assert!(serves.iter().any(|(from, _)| *from == "endpoint:trpc:books.finish"), "{serves:?}");
+    assert!(!g.nodes.iter().any(|n| n.id == "endpoint:tauri:helper"));
+}
+
+#[test]
+fn functions_carry_a_fingerprint_of_their_code() {
+    let types = r#"export type Order = { status: "open" | "paid" };"#;
+    let hash = |code: String| {
+        let g = index_sources(&[("types.ts", types), ("orders.ts", &code)], &[]).unwrap();
+        g.nodes.iter().find(|n| n.id == "fn:orders.ts:pay").and_then(|n| n.attrs.get("hash")).cloned()
+    };
+    let src = |body: &str| format!("import type {{ Order }} from \"./types\";\nfunction pay(o: Order) {{ {body} }}\n");
+    let one = hash(src(r#"if (o.status === "open") { o.status = "paid"; }"#)).expect("a writer has a hash");
+    assert_eq!(hash(src(r#"if (o.status === "open") {   o.status  =  "paid"; }"#)), Some(one.clone()), "whitespace does not count");
+    assert_eq!(hash(format!("\n\n{}", src(r#"if (o.status === "open") { o.status = "paid"; }"#))), Some(one.clone()), "moving does not count");
+    assert_ne!(hash(src(r#"if (o.status === "open") { audit(o); o.status = "paid"; }"#)), Some(one), "an edit does");
+}
+
+#[test]
+fn java_enums_fields_and_guarded_writes() {
+    let state = r#"
+        package shop.api;
+        public enum JobState { QUEUED, RUNNING, PAUSED, DONE, FAILED }
+    "#;
+    let job = r#"
+        package shop.domain;
+        import shop.api.JobState;
+        import static shop.api.JobState.RUNNING;
+        public class Job {
+            private JobState state = JobState.QUEUED;
+            private JobState saved;
+            public Job() { this.state = JobState.QUEUED; }
+            public void start() {
+                switch (state) {
+                    case QUEUED:
+                    case PAUSED:
+                        this.state = RUNNING;
+                        break;
+                    default:
+                        throw new IllegalStateException();
+                }
+            }
+            public void pause() {
+                if (state != RUNNING) throw new IllegalStateException();
+                saved = state;
+                state = JobState.PAUSED;
+            }
+            public void resume() { if (state == JobState.PAUSED) { state = saved; } }
+            public void finish(boolean ok) { if (state.equals(RUNNING)) { this.state = ok ? JobState.DONE : JobState.FAILED; } }
+            public void reset() { this.state = JobState.QUEUED; }
+        }
+    "#;
+    let service = r#"
+        package shop.service;
+        import shop.api.JobState;
+        class Admin { void kill(Job job) { job.setState(JobState.FAILED); } }
+    "#;
+    let copy = r#"
+        package shop.client;
+        public enum JobState { QUEUED, RUNNING }
+    "#;
+    let test = r#"
+        package shop.domain;
+        class JobTest { private JobState state; void t() { state = JobState.DONE; } }
+    "#;
+    let g = index_sources(
+        &[
+            ("api/src/main/java/shop/api/JobState.java", state),
+            ("core/src/main/java/shop/domain/Job.java", job),
+            ("core/src/main/java/shop/service/Admin.java", service),
+            ("client/src/main/java/shop/client/JobState.java", copy),
+            ("core/src/test/java/shop/domain/JobTest.java", test),
+        ],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "JobState");
+    assert_eq!(m.domain, "domain:java:JobState", "the unused client copy does not force a qualified id");
+    assert_eq!(values(m), vec!["QUEUED", "RUNNING", "PAUSED", "DONE", "FAILED"]);
+    assert_eq!(initial(m), vec!["QUEUED"]);
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("start"), vec![(v(&["QUEUED", "PAUSED"]), v(&["RUNNING"]))], "fall-through cases");
+    assert_eq!(t("pause"), vec![(v(&["RUNNING"]), v(&["PAUSED"]))], "an earlier throw guards the write");
+    assert_eq!(t("resume"), vec![(v(&["PAUSED"]), v(&["RUNNING"]))], "restores the state it saved while RUNNING");
+    assert_eq!(t("finish"), vec![(v(&["RUNNING"]), v(&["DONE", "FAILED"]))], "equals() and a ternary");
+    assert_eq!(t("reset"), vec![(v(&["*"]), v(&["QUEUED"]))], "no guard");
+    assert_eq!(t("kill"), vec![(v(&["*"]), v(&["FAILED"]))], "a setter named for the field");
+    assert!(m.transitions.iter().any(|t| t.initial && t.trigger == "new Job"));
+    assert!(!m.transitions.iter().any(|t| t.write.file.contains("/src/test/")), "tests are not the app");
+}
+
+#[test]
+fn java_flow_from_spring_routes_events_and_schedules_to_writes() {
+    let order = r#"
+        package shop.domain;
+        public class Order {
+            private OrderState state;
+            public Order() { this.state = OrderState.NEW; }
+            public void pay() { if (state == OrderState.NEW) { state = OrderState.PAID; } }
+            public void ship() { state = OrderState.SHIPPED; }
+            public void expire() { state = OrderState.EXPIRED; }
+        }
+        enum OrderState { NEW, PAID, SHIPPED, EXPIRED }
+    "#;
+    let service = r#"
+        package shop.service;
+        import shop.domain.Order;
+        public interface OrderService { Order pay(long id); }
+        class DefaultOrderService implements OrderService {
+            private final OrderRepository orders;
+            private final ApplicationEventPublisher events;
+            public Order pay(long id) {
+                Order order = orders.find(id);
+                order.pay();
+                events.publishEvent(new OrderPaid(id));
+                return order;
+            }
+            public Order create() { return new Order(); }
+            @EventListener
+            public void onPaid(OrderPaid paid) { Order o = orders.find(paid.id()); o.ship(); }
+            @Scheduled(fixedRate = 60000)
+            public void sweep() { for (Order o : orders.stale()) { o.expire(); } }
+        }
+        record OrderPaid(long id) {}
+    "#;
+    let web = r#"
+        package shop.web;
+        import shop.service.OrderService;
+        @RestController
+        @RequestMapping("/api/orders")
+        class OrderController {
+            private final OrderService service;
+            @PostMapping("/{id}/pay")
+            Order pay(@PathVariable long id) { return service.pay(id); }
+            @RequestMapping(path = "/{id:\\d+}", method = RequestMethod.GET)
+            Order get(@PathVariable long id) { return null; }
+        }
+    "#;
+    let client = r#"export const pay = (id: string) => fetch(`/api/orders/${id}/pay`, { method: "POST" });"#;
+    let g = index_sources(
+        &[
+            ("core/src/main/java/shop/domain/Order.java", order),
+            ("core/src/main/java/shop/service/OrderService.java", service),
+            ("core/src/main/java/shop/web/OrderController.java", web),
+            ("web/api.ts", client),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    assert!(edge("serves", "endpoint:http:POST /api/orders/:id/pay", "OrderController.java:OrderController.pay"), "route with class prefix");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:GET /api/orders/:id"), "regex path variable and method=");
+    assert!(
+        edge("calls", "OrderController.java:OrderController.pay", "OrderService.java:DefaultOrderService.pay"),
+        "through the interface to its implementation"
+    );
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.pay", "Order.java:Order.pay"), "a local's declared type");
+    assert!(edge("requests", "OrderService.java:DefaultOrderService.pay", "endpoint:event:OrderPaid"), "publishEvent");
+    assert!(edge("serves", "endpoint:event:OrderPaid", "OrderService.java:DefaultOrderService.onPaid"), "@EventListener by parameter type");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.onPaid", "Order.java:Order.ship"));
+    assert!(edge("serves", "endpoint:schedule:DefaultOrderService.sweep", "OrderService.java:DefaultOrderService.sweep"), "@Scheduled");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.sweep", "Order.java:Order.expire"), "an enhanced-for variable's type");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.create", "Order.java:Order.new Order"), "a constructor that sets the state");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("OrderService.java:DefaultOrderService.find")), "calls that reach no state are dropped");
+    assert!(edge("requests", "web/api.ts:pay", "endpoint:http:POST /api/orders/:id/pay"), "a TypeScript client reaches the Spring route");
+}
+
+#[test]
+fn java_jpa_defaults_and_pre_persist_are_initial_states() {
+    let entity = r#"
+        package shop;
+        enum Status { DRAFT, OPEN, CLOSED }
+        enum Stage { NEW, DONE }
+        enum Kind { A, B }
+        @Entity
+        class Ticket {
+            @ColumnDefault("'OPEN'") @Enumerated(EnumType.STRING) private Status status;
+            @Column(columnDefinition = "varchar(8) DEFAULT 'NEW'") private Stage stage;
+            private Kind kind;
+            @PrePersist void onCreate() { if (kind == null) kind = Kind.A; }
+            void close() { status = Status.CLOSED; stage = Stage.DONE; kind = Kind.B; }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/Ticket.java", entity)], &[]).unwrap();
+    assert_eq!(initial(machine(&g, "Status")), vec!["OPEN"], "@ColumnDefault");
+    assert_eq!(initial(machine(&g, "Stage")), vec!["NEW"], "columnDefinition default");
+    let kind = machine(&g, "Kind");
+    assert_eq!(initial(kind), vec!["A"], "@PrePersist creates");
+    assert!(kind.transitions.iter().any(|t| t.initial && t.trigger == "onCreate"));
+}
+
+#[test]
+fn java_routes_and_topics_named_by_constants_and_split_by_service() {
+    let paths = r#"
+        package shop.api;
+        public interface Paths { String API = "/api"; String ORDERS = API + "/orders"; }
+    "#;
+    let topics = r#"
+        package shop.api;
+        public final class Topics { public static final String PAID = "orders.paid"; private Topics() {} }
+    "#;
+    let order = r#"
+        package shop.order;
+        import shop.api.Paths;
+        import static shop.api.Topics.PAID;
+        enum State { NEW, PAID }
+        class Order { State state; void pay() { state = State.PAID; } }
+        @RestController @RequestMapping(Paths.ORDERS)
+        class OrderController {
+            KafkaTemplate<String, String> kafka;
+            @GetMapping("/{id}") Order get() { return null; }
+            @PostMapping(Paths.API + "/pay") void pay() { kafka.send(PAID, "x"); }
+        }
+    "#;
+    let billing = r#"
+        package shop.billing;
+        import shop.api.Topics;
+        import shop.order.Order;
+        @RestController @RequestMapping("/api/orders")
+        class BillingController {
+            @GetMapping("/{id}") Object get() { return null; }
+            @KafkaListener(topics = Topics.PAID) void onPaid(Order order) { order.pay(); }
+        }
+    "#;
+    let g = index_sources(
+        &[
+            ("api/src/main/java/shop/api/Paths.java", paths),
+            ("api/src/main/java/shop/api/Topics.java", topics),
+            ("order-service/src/main/java/shop/order/Order.java", order),
+            ("billing-service/src/main/java/shop/billing/BillingController.java", billing),
+        ],
+        &[],
+    )
+    .unwrap();
+    let ids: Vec<&str> = g.nodes.iter().filter(|n| n.id.starts_with("endpoint:")).map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:order-service:GET /api/orders/:id"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:billing-service:GET /api/orders/:id"), "one path in two services stays two routes");
+    assert!(ids.contains(&"endpoint:http:order-service:POST /api/orders/api/pay"), "a constant joined with a literal, under the class prefix");
+    assert!(ids.contains(&"endpoint:topic:orders.paid"), "a listener topic held in a constant");
+    assert!(
+        g.edges.iter().any(|e| e.to == "endpoint:topic:orders.paid" && e.from.ends_with("Order.java:OrderController.pay")),
+        "a statically imported topic: one file's two `pay` methods stay apart"
+    );
+    let named = g.nodes.iter().find(|n| n.id == "endpoint:http:billing-service:GET /api/orders/:id").unwrap();
+    assert_eq!(named.name, "GET /api/orders/:id (billing-service)");
+}
+
+#[test]
+fn java_initial_states_from_liquibase_and_flyway() {
+    let entity = r#"
+        package shop;
+        enum Status { DRAFT, OPEN, CLOSED }
+        enum Stage { NEW, DONE }
+        enum Kind { A, B }
+        @Entity @Table(name = "jhi_ticket")
+        class Ticket {
+            @Enumerated(EnumType.STRING) @Column(name = "ticket_status") private Status status;
+            @Enumerated private Kind kind;
+            void close() { status = Status.CLOSED; kind = Kind.B; }
+        }
+        @Entity
+        class WorkItem { @Enumerated(EnumType.STRING) private Stage currentStage; void done() { currentStage = Stage.DONE; } }
+    "#;
+    let changelog = r#"<databaseChangeLog><changeSet id="1" author="x">
+        <createTable tableName="jhi_ticket">
+          <column name="ticket_status" type="varchar(16)" defaultValue="OPEN"/>
+          <column name="kind" type="integer" defaultValueNumeric="1"/>
+        </createTable></changeSet></databaseChangeLog>"#;
+    let flyway = "CREATE TABLE work_item (id bigint, current_stage varchar(8) NOT NULL DEFAULT 'NEW');";
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/Ticket.java", entity),
+            ("src/main/resources/config/liquibase/changelog/0001_ticket.xml", changelog),
+            ("src/main/resources/db/migration/V1__work.sql", flyway),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(initial(machine(&g, "Status")), vec!["OPEN"], "@Table and @Column names");
+    assert_eq!(initial(machine(&g, "Kind")), vec!["B"], "an ordinal default");
+    assert_eq!(initial(machine(&g, "Stage")), vec!["NEW"], "snake-case table and column");
+}
+
+#[test]
+fn java_table_and_column_names_from_nested_constants() {
+    let names = r#"
+        package shop.common;
+        public final class DataDictionary {
+            public static final class Table {
+                public static final class Job {
+                    public static final String NAME = "reprocess_job";
+                    public static final class Column { public static final String STATUS = "job_status"; }
+                }
+                public static final class Other {
+                    public static final class Column { public static final String STATUS = "other_status"; }
+                }
+            }
+        }
+    "#;
+    let job = r#"
+        package shop.jobs;
+        import shop.common.DataDictionary;
+        enum JobStatus { QUEUED, SCHEDULED, DONE }
+        @Entity @Table(name = DataDictionary.Table.Job.NAME, schema = "synthesis")
+        class Job {
+            @Enumerated(EnumType.STRING) @Column(name = DataDictionary.Table.Job.Column.STATUS) private JobStatus status;
+            void done() { status = JobStatus.DONE; }
+        }
+    "#;
+    let changelog = r#"<databaseChangeLog><changeSet id="1"><sql>
+        CREATE TABLE synthesis.reprocess_job (id bigint, job_status VARCHAR(20) NOT NULL DEFAULT 'SCHEDULED');
+    </sql></changeSet></databaseChangeLog>"#;
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/common/DataDictionary.java", names),
+            ("src/main/java/shop/jobs/Job.java", job),
+            ("src/main/resources/db/changelog/ddl/001-job.xml", changelog),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(initial(machine(&g, "JobStatus")), vec!["SCHEDULED"], "Column is one of several nested classes so named");
+}
+
+#[test]
+fn java_holders_have_a_data_shape() {
+    let src = r#"
+        package shop;
+        import java.util.*;
+        enum OrderState { NEW, PAID }
+        enum Channel { WEB, STORE }
+        @MappedSuperclass abstract class Audited { private Instant createdAt; private String createdBy; }
+        record Money(BigDecimal amount, String currency) {}
+        class Line { private String sku; private int quantity; private Order order; }
+        @Entity class Order extends Audited {
+            public static final String TABLE = "orders";
+            @Id private Long id;
+            private OrderState state;
+            private Channel channel;
+            private Money total;
+            private List<Line> lines = new ArrayList<>();
+            private Map<String, String> tags;
+            private Optional<String> note;
+            @Nullable private Customer customer;
+            @Transient private boolean dirty;
+            private byte[] receipt;
+            void pay() { state = OrderState.PAID; }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/Order.java", src)], &[]).unwrap();
+    let m = machine(&g, "OrderState");
+    let shape = m.shapes.first().expect("a shape for the Order entity");
+    assert_eq!(shape.owner, "Order");
+    let props = shape.schema["properties"].as_object().unwrap();
+    let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+    for k in ["createdAt", "createdBy", "id", "state", "channel", "total", "lines", "tags", "note", "customer", "receipt"] {
+        assert!(keys.contains(&k), "{k} in {keys:?}");
+    }
+    assert!(!keys.contains(&"TABLE") && !keys.contains(&"dirty"), "static and @Transient fields are not stored");
+    assert_eq!(props["state"]["enum"], serde_json::json!(["NEW", "PAID"]));
+    assert_eq!(props["id"]["type"], "number");
+    assert_eq!(props["createdAt"]["type"], "string", "superclass fields come first");
+    assert_eq!(props["total"]["properties"]["amount"]["type"], "number", "a record expands");
+    assert_eq!(props["lines"]["type"], "array");
+    assert_eq!(props["lines"]["items"]["properties"]["quantity"]["type"], "number");
+    assert!(props["lines"]["items"]["properties"]["order"].get("properties").is_none(), "a class does not expand inside itself");
+    assert_eq!(props["receipt"]["type"], "string");
+    let mut optional = shape.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["customer", "note"]);
+    assert_eq!(shape.examples["*"]["state"], "NEW");
+}
+
+#[test]
+fn java_repository_updates_are_transitions() {
+    let entity = r#"
+        package shop;
+        public enum JobStatus { PENDING, RUNNING, DONE, FAILED }
+        @Entity(name = "job") class Job { private JobStatus status = JobStatus.PENDING; }
+    "#;
+    let repo = r#"
+        package shop;
+        interface JobRepository extends JpaRepository<Job, UUID> {
+            @Modifying
+            @Query("UPDATE job j SET j.status = :newStatus, j.updatedAt = :now "
+                    + "WHERE j.id = :id AND j.status = :expectedStatus")
+            int move(@Param("id") UUID id, @Param("expectedStatus") JobStatus expectedStatus,
+                    @Param("newStatus") JobStatus newStatus, @Param("now") Date now);
+            @Modifying @Query("UPDATE job j SET j.status = shop.JobStatus.PENDING WHERE j.status IN :stuck")
+            int reset(@Param("stuck") List<JobStatus> stuck);
+        }
+    "#;
+    let service = r#"
+        package shop;
+        class Jobs {
+            private final JobRepository jobs;
+            void start(UUID id) { jobs.move(id, JobStatus.PENDING, JobStatus.RUNNING, new Date()); }
+            void finish(UUID id, JobStatus result) { jobs.move(id, JobStatus.RUNNING, result, new Date()); }
+            void sweep() { jobs.reset(List.of(JobStatus.RUNNING, JobStatus.FAILED)); }
+        }
+        class Mailer {
+            void finish(UUID id, JobStatus result) {}
+            void send(UUID id) { finish(id, JobStatus.PENDING); }
+        }
+        class Worker {
+            private final Jobs jobs;
+            void run(UUID id) {
+                JobStatus outcome;
+                try { work(); outcome = JobStatus.DONE; } catch (Exception e) { outcome = JobStatus.FAILED; }
+                jobs.finish(id, outcome);
+            }
+        }
+    "#;
+    let g = index_sources(
+        &[("src/main/java/shop/Job.java", entity), ("src/main/java/shop/JobRepository.java", repo), ("src/main/java/shop/Jobs.java", service)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "JobStatus");
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("start"), vec![(v(&["PENDING"]), v(&["RUNNING"]))], "SET and WHERE parameters bound by @Param");
+    assert_eq!(
+        t("finish"),
+        vec![(v(&["RUNNING"]), v(&["DONE", "FAILED"]))],
+        "a parameter followed to a caller's local, not to Mailer.finish's caller"
+    );
+    assert_eq!(t("sweep"), vec![(v(&["FAILED", "RUNNING"]), v(&["PENDING"]))], "a literal SET and an IN list");
+}
+
+#[test]
+fn java_string_fields_written_from_a_closed_set_are_states() {
+    let entity = r#"
+        package shop;
+        @Entity class Upload {
+            public static final String RECEIVED = "received";
+            private String status;
+            private String stage = "new";
+            private String label;
+        }
+        class Report { private String status; }
+        class Address { private String state; }
+    "#;
+    let repo = r#"
+        package shop;
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query("UPDATE Upload u SET u.status = :status WHERE u.id = :id")
+            void setStatus(@Param("id") UUID id, @Param("status") String status);
+            @Modifying @Query("UPDATE Upload u SET u.status = CASE WHEN u.errors > 0 THEN 'failed' ELSE 'done' END WHERE u.id = :id AND u.status = 'checking'")
+            int settle(@Param("id") UUID id);
+        }
+    "#;
+    let service = r#"
+        package shop;
+        class Uploads {
+            private final UploadRepository uploads;
+            void open(HttpServletResponse response) {
+                Upload u = new Upload();
+                u.setStatus("pending");
+                u.setLabel("x");
+                response.setStatus(HttpServletResponse.SC_OK);
+            }
+            void receive(Upload u) {
+                if (!"pending".equals(u.getStatus())) { throw new IllegalStateException(); }
+                u.setStatus(Upload.RECEIVED);
+                u.setStage("seen");
+            }
+            void check(UUID id, boolean quick) { uploads.setStatus(id, quick ? "checking" : "queued"); }
+            void finish(UUID id) { uploads.settle(id); }
+            Report report() { Report r = new Report(); r.setStatus("ok"); return r; }
+            Report fail(Report r) { r.setStatus(r.getStatus()); return r; }
+            void move(Address a) { a.setState("CA"); }
+        }
+    "#;
+    let g = index_sources(
+        &[
+            ("src/main/java/shop/Upload.java", entity),
+            ("src/main/java/shop/UploadRepository.java", repo),
+            ("src/main/java/shop/Uploads.java", service),
+        ],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "Upload.status");
+    let states: Vec<&str> = m.states.iter().map(|s| s.value.as_str()).collect();
+    assert_eq!(states, ["pending", "received", "checking", "queued", "done", "failed"], "the values written, in order");
+    let t = |trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("open"), vec![(v(&[]), v(&["pending"]))], "a literal set on a new object is a create");
+    assert_eq!(t("receive"), vec![(v(&["pending"]), v(&["received"]))], "a String constant, guarded by an early exit");
+    assert_eq!(t("check"), vec![(v(&["*"]), v(&["checking", "queued"]))], "a String parameter of an UPDATE, both sides of a ternary");
+    assert_eq!(t("finish"), vec![(v(&["checking"]), v(&["done", "failed"]))], "a CASE in SET, a literal in WHERE");
+    let stage = machine(&g, "Upload.stage");
+    assert_eq!(stage.states.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(), ["new", "seen"], "a field initializer is the initial state");
+    let names: Vec<&str> = g.state_machines.iter().map(|m| m.name.as_str()).collect();
+    assert!(!names.contains(&"Upload.label"), "not named like a state");
+    assert!(!names.contains(&"Report.status"), "only set when made, or from itself: a label, not a state");
+    assert!(!names.contains(&"Address.state"), "one value is not a set of states");
+}
+
+#[test]
+fn java_string_states_keep_to_their_class_and_table() {
+    let src = r#"
+        package shop;
+        public enum State { NEW, DONE }
+        class Labels { public static final String DONE = "finished"; }
+        @Entity class Order { private State status = State.NEW; }
+        @Entity @Table(name = "uploads") class Upload { private String status = "NEW"; }
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query(value = "UPDATE public.uploads SET status = 'DONE' WHERE status = 'NEW'", nativeQuery = true)
+            int finish(@Param("id") UUID id);
+        }
+        class Uploads {
+            private final UploadRepository uploads;
+            void label(Upload u) { u.setStatus(Labels.DONE); }
+            void done(UUID id) { uploads.finish(id); }
+        }
+    "#;
+    let g = index_sources(&[("src/main/java/shop/All.java", src)], &[]).unwrap();
+    let upload = machine(&g, "Upload.status");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = upload.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("label", v(&["*"]), v(&["finished"]))), "the receiver's String field, not Order's enum: {t:?}");
+    assert!(t.contains(&("done", v(&["NEW"]), v(&["DONE"]))), "a native UPDATE on the @Table name: {t:?}");
+    let order = machine(&g, "State");
+    assert!(order.transitions.iter().all(|t| t.trigger != "label" && t.trigger != "done"), "nothing lands on Order's enum");
+}
+
+#[test]
+fn java_string_states_by_package_and_column() {
+    let a = r#"
+        package a;
+        @Entity @Table(name = "uploads") public class Upload {
+            @Column(name = "upload_status") private String status = "NEW";
+        }
+    "#;
+    let b = r#"
+        package b;
+        @Entity public class Upload { private String status = "OPEN"; }
+    "#;
+    let service = r#"
+        package svc;
+        import a.Upload;
+        interface UploadRepository extends JpaRepository<Upload, UUID> {
+            @Modifying @Query(value = "UPDATE uploads SET upload_status = 'DONE' WHERE upload_status = 'SENT'", nativeQuery = true)
+            int finish();
+        }
+        class Uploads {
+            private final UploadRepository uploads;
+            void send(Upload u) { u.setStatus("SENT"); }
+            void done() { uploads.finish(); }
+        }
+    "#;
+    let g =
+        index_sources(&[("src/main/java/a/Upload.java", a), ("src/main/java/b/Upload.java", b), ("src/main/java/svc/Uploads.java", service)], &[])
+            .unwrap();
+    let ms: Vec<&StateMachine> = g.state_machines.iter().filter(|m| m.name == "Upload.status").collect();
+    assert_eq!(ms.len(), 1, "b.Upload is never moved, so it is no machine");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = ms[0].transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("send", v(&["*"]), v(&["SENT"]))), "the imported Upload, not b's: {t:?}");
+    assert!(t.contains(&("done", v(&["SENT"]), v(&["DONE"]))), "a native UPDATE on the @Column name: {t:?}");
+}
+
+#[test]
+fn python_enums_and_django_choices_are_machines() {
+    let enums = r#"
+from enum import StrEnum
+
+class BaseEnum(StrEnum):
+    pass
+
+class JobStatus(BaseEnum):
+    queued = "Queued"
+    running = "Running"
+    done = "Done"
+    failed = "Failed"
+"#;
+    let models = r#"
+from django.db import models
+from sqlalchemy import Column, String
+from .enums import JobStatus
+
+STATES = (("open", "Open"), ("held", "Held"), ("shut", "Shut"))
+
+class Job(Base):
+    status = Column(String, default=JobStatus.queued)
+
+class JobUpdate(BaseModel):
+    status: JobStatus | None = None
+
+class Ticket(models.Model):
+    OPEN = "open"
+    state = models.CharField(max_length=8, choices=STATES, default=OPEN)
+
+    def hold(self):
+        if self.state != self.OPEN:
+            raise ValueError("not open")
+        self.state = "held"
+
+    def release(self):
+        if self.state == "shut":
+            return
+        self.state = "open"
+
+    def close(self, hard):
+        if self.state not in ("open", "held"):
+            raise ValueError()
+        self.state = "shut" if hard else "held"
+"#;
+    let service = r#"
+from .models import Job, JobUpdate, Ticket
+from .enums import JobStatus
+
+def start(job: Job):
+    if job.status == JobStatus.queued:
+        job.status = JobStatus.running
+
+def finish(job_id, ok):
+    outcome = JobStatus.done if ok else JobStatus.failed
+    update(job_id, JobUpdate(status=outcome))
+
+def open_ticket():
+    return Ticket.objects.create(state="open")
+
+def sweep():
+    Ticket.objects.filter(state="held").update(state="shut")
+
+def preview():
+    sample = Ticket(state="shut")
+    render(owner=sample)
+
+jobs = {}
+
+def run(job_id):
+    if jobs[job_id]["status"] != JobStatus.queued:
+        return
+    jobs[job_id]["status"] = JobStatus.running
+"#;
+    let g = index_sources(
+        &[
+            ("app/enums.py", enums),
+            ("app/models.py", models),
+            ("app/service.py", service),
+            ("app/tests/test_service.py", "def test(j):\n    j.status = JobStatus.done\n"),
+        ],
+        &[],
+    )
+    .unwrap();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let t = |m: &StateMachine, trigger: &str| -> Vec<(Vec<String>, Vec<String>)> {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect()
+    };
+    let job = machine(&g, "JobStatus");
+    assert_eq!(values(job), ["queued", "running", "done", "failed"], "members of an enum built on a project base enum");
+    assert_eq!(job.states.iter().filter(|s| s.initial).map(|s| s.value.as_str()).collect::<Vec<_>>(), ["queued"], "a column default");
+    assert_eq!(t(job, "start"), vec![(v(&["queued"]), v(&["running"]))], "a typed parameter, guarded by ==");
+    assert_eq!(t(job, "finish"), vec![(v(&["*"]), v(&["done", "failed"]))], "an Update payload is a move, its value a ternary local");
+    assert!(t(job, "test").is_empty(), "tests are skipped");
+    assert_eq!(t(job, "run"), vec![(v(&["queued"]), v(&["running"]))], "a dict entry, read and written by key");
+
+    let ticket = machine(&g, "Ticket.state");
+    assert_eq!(values(ticket), ["open", "held", "shut"], "literal choices");
+    assert_eq!(t(ticket, "hold"), vec![(v(&["open"]), v(&["held"]))], "an early raise on != a class constant");
+    assert_eq!(t(ticket, "release"), vec![(v(&["held", "open"]), v(&["open"]))], "an early return on == leaves every other state");
+    assert_eq!(t(ticket, "close"), vec![(v(&["held", "open"]), v(&["held", "shut"]))], "not in, and a ternary");
+    assert_eq!(t(ticket, "open_ticket"), vec![(v(&[]), v(&["open"]))], "objects.create is a create");
+    assert_eq!(t(ticket, "sweep"), vec![(v(&["held"]), v(&["shut"]))], "a filtered queryset update");
+    assert!(t(ticket, "preview").is_empty(), "a model never stored is a stand-in");
+}
+
+#[test]
+fn python_guards_and_machines_stay_with_their_object() {
+    let a = r#"
+from enum import Enum
+
+class Status(Enum):
+    A = "a"
+    B = "b"
+
+class Job:
+    status: Status = Status.A
+
+class Other:
+    pass
+
+def loop(job: Job, flag):
+    s = Status.A
+    s = s if flag else Status.B
+    job.status = s
+
+def other_guard(job: Job, other: Job):
+    if other.status == Status.A:
+        job.status = Status.B
+
+def rewrite(job: Job):
+    if job.status == Status.A:
+        job.status = Status.B
+        job.status = Status.A
+
+def unrelated(obj: Other):
+    obj.status = Status.B
+"#;
+    let b = r#"
+from enum import Enum
+from a import Job
+
+class Status(Enum):
+    A = "different_a"
+    B = "different_b"
+
+def lookalike(job: Job):
+    job.status = Status.B
+"#;
+    let g = index_sources(&[("a.py", a), ("b.py", b)], &[]).unwrap();
+    let m = g.state_machines.iter().find(|m| m.name == "Status" && !m.transitions.is_empty()).expect("a.Status");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = m.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.iter().all(|x| x.0 != "loop"), "a local defined through itself is unknown, not a crash: {t:?}");
+    assert!(t.contains(&("other_guard", v(&["*"]), v(&["B"]))), "a guard on another object says nothing: {t:?}");
+    assert!(t.contains(&("rewrite", v(&["A"]), v(&["B"]))), "{t:?}");
+    assert!(t.contains(&("rewrite", v(&["*"]), v(&["A"]))), "a guard before an earlier write is stale: {t:?}");
+    assert!(t.iter().all(|x| x.0 != "unrelated"), "a known class without the field takes no write: {t:?}");
+    assert!(t.iter().all(|x| x.0 != "lookalike"), "b.Status is another enum: {t:?}");
+}
+
+#[test]
+fn python_str_fields_written_from_a_closed_set_are_states() {
+    let src = r#"
+from sqlalchemy import Column, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+DONE = "done"
+
+class Run(Base):
+    status = Column(String, default="queued")
+    job_state: Mapped[str] = mapped_column(String(16))
+    label = Column(String)
+
+class Result:
+    status: str = "ok"
+
+class Address:
+    state: str
+
+class Named(Base):
+    status = Column("status", String(16), default="new")
+    phase: Optional[str] = None
+
+class Bag:
+    status: list[str]
+
+def advance(n: Named):
+    n.status = "open"
+    n.phase = "a"
+
+def close(n: Named, b: Bag, obj, ok):
+    n.status = "shut"
+    n.phase = "b"
+    b.status = "one"
+    b.status = "two"
+    obj.status = "running" if ok else "done"
+
+def start(run: Run):
+    if run.status != "queued":
+        raise ValueError()
+    run.status = "running"
+
+def finish(run: Run, ok):
+    run.status = DONE if ok else "failed"
+    run.label = "x"
+
+def report():
+    r = Result()
+    r.status = "partial"
+    return r
+
+def move(a: Address):
+    a.state = "CA"
+"#;
+    let g = index_sources(&[("app/runs.py", src)], &[]).unwrap();
+    let m = machine(&g, "Run.status");
+    assert_eq!(values(m), ["queued", "running", "done", "failed"], "the default, then the values written in order");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = m.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("start", v(&["queued"]), v(&["running"]))), "{t:?}");
+    assert!(t.contains(&("finish", v(&["*"]), v(&["done", "failed"]))), "a module constant and a literal: {t:?}");
+    let names: Vec<&str> = g.state_machines.iter().map(|m| m.name.as_str()).collect();
+    assert!(!names.contains(&"Run.label"), "not named like a state");
+    assert!(!names.contains(&"Run.job_state"), "never written");
+    assert!(!names.contains(&"Result.status"), "only set when made: a label, not a state");
+    assert!(!names.contains(&"Address.state"), "one value is not a set of states");
+    assert_eq!(values(machine(&g, "Named.status")), ["new", "open", "shut"], "a named Column with a sized String");
+    assert_eq!(values(machine(&g, "Named.phase")), ["a", "b"], "Optional[str]");
+    assert!(!names.contains(&"Bag.status"), "a list of strings is not a state");
+    assert!(m.transitions.iter().all(|t| t.trigger != "close"), "an object of unknown class takes no write on a str field");
+}
+
+#[test]
+fn python_flow_from_routes_tasks_and_schedules_to_writes() {
+    let models = r#"
+from enum import Enum
+
+class Status(str, Enum):
+    NEW = "new"
+    PAID = "paid"
+    SHIPPED = "shipped"
+    EXPIRED = "expired"
+
+class Order:
+    status: Status
+
+    def __init__(self):
+        self.status = Status.NEW
+
+    def pay(self):
+        self.status = Status.PAID
+
+    def ship(self):
+        self.status = Status.SHIPPED
+
+    def expire(self):
+        self.status = Status.EXPIRED
+"#;
+    let service = r#"
+from shop.models import Order
+
+class OrderService:
+    def pay(self, order: Order):
+        order.pay()
+        ship_order.delay(order.id)
+
+    def create(self):
+        return Order()
+
+def lookup(id):
+    return None
+
+@shared_task
+def ship_order(id):
+    order = Order()
+    order.ship()
+
+@app.task(name="orders.sweep")
+def sweep():
+    for o in []:
+        lookup(o)
+    expire_all()
+
+def expire_all():
+    Order().expire()
+"#;
+    let api = r#"
+from fastapi import APIRouter, Depends
+from shop.service import OrderService, expire_all
+
+router = APIRouter(prefix="/orders")
+
+@router.post("/{order_id}/pay")
+def pay(order_id: int, service: OrderService = Depends()):
+    service.pay(None)
+
+@router.post("/sweep")
+def sweep_now(background_tasks: BackgroundTasks):
+    background_tasks.add_task(expire_all)
+
+@router.api_route("/new", methods=["PUT", "POST"])
+def create(service: OrderService = Depends()):
+    return service.create()
+"#;
+    let main = r#"
+from fastapi import FastAPI
+from shop import api
+
+app = FastAPI()
+app.include_router(api.router, prefix="/api")
+"#;
+    let flask = r#"
+from flask import Blueprint
+from shop.service import expire_all
+
+bp = Blueprint("admin", __name__, url_prefix="/admin")
+
+@bp.route("/expire/<int:id>", methods=["POST"])
+def expire(id):
+    expire_all()
+"#;
+    let flask_app = r#"
+from flask import Flask
+from shop.admin import bp
+
+app = Flask(__name__)
+app.register_blueprint(bp, url_prefix="/v1")
+"#;
+    let views = r#"
+from django.views import View
+from shop.models import Order
+from shop.service import expire_all
+
+class ExpireView(View):
+    def post(self, request):
+        expire_all()
+
+def ship(request, pk):
+    from shop.service import OrderService
+    OrderService().pay(None)
+
+def cancel(request, pk, order: Order | None = None):
+    order.expire()
+
+def expire_one(request, pk):
+    order = get_object_or_404(Order, pk=pk)
+    order.expire()
+
+def expire_many(request):
+    for order in Order.objects.filter(status="paid"):
+        order.expire()
+"#;
+    let app_urls = r#"
+from django.urls import path
+from shop import views
+
+one = [
+    re_path(r"^cancel/$", views.cancel),
+    path("expire/", views.expire_one),
+]
+
+urlpatterns = [
+    path("expire/", views.ExpireView.as_view()),
+    path("<int:pk>/ship/", views.ship),
+    path("<int:pk>/", include(one)),
+]
+urlpatterns += [path("expire-all/", views.expire_many)]
+"#;
+    let root_urls = r#"
+from django.urls import include, path
+
+base = "shop/"
+
+urlpatterns = [path(f"{base}", include("shop.urls"))]
+"#;
+    let beat = r#"
+app.conf.beat_schedule = {
+    "sweep-every-hour": {"task": "orders.sweep", "schedule": crontab(minute=0)},
+}
+"#;
+    let g = index_sources(
+        &[
+            ("shop/models.py", models),
+            ("shop/service.py", service),
+            ("shop/api.py", api),
+            ("shop/main.py", main),
+            ("shop/admin.py", flask),
+            ("shop/web.py", flask_app),
+            ("shop/views.py", views),
+            ("shop/urls.py", app_urls),
+            ("site/urls.py", root_urls),
+            ("site/celery.py", beat),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(edge("serves", "endpoint:http:POST /api/orders/:order_id/pay", "shop/api.py:pay"), "router prefix under include_router: {all:#?}");
+    assert!(edge("serves", "endpoint:http:PUT /api/orders/new", "shop/api.py:create"), "api_route methods");
+    assert!(edge("calls", "shop/api.py:sweep_now", "shop/service.py:expire_all"), "a background task");
+    assert!(edge("calls", "shop/api.py:pay", "shop/service.py:OrderService.pay"), "a Depends() parameter's class");
+    assert!(edge("calls", "shop/service.py:OrderService.pay", "shop/models.py:Order.pay"), "an annotated parameter");
+    assert!(edge("calls", "shop/service.py:OrderService.create", "shop/models.py:Order.__init__"), "a constructor that sets the state");
+    assert!(edge("requests", "shop/service.py:OrderService.pay", "endpoint:topic:shop.service.ship_order"), ".delay queues the task");
+    assert!(edge("serves", "endpoint:topic:shop.service.ship_order", "shop/service.py:ship_order"), "@shared_task");
+    assert!(edge("calls", "shop/service.py:ship_order", "shop/models.py:Order.ship"), "a local made from a class");
+    assert!(edge("serves", "endpoint:schedule:orders.sweep", "shop/service.py:sweep"), "a beat schedule: {all:#?}");
+    assert!(edge("calls", "shop/service.py:sweep", "shop/service.py:expire_all"));
+    assert!(edge("serves", "endpoint:http:POST /v1/expire/:id", "shop/admin.py:expire"), "register_blueprint's url_prefix replaces the blueprint's");
+    assert!(edge("serves", "endpoint:http:POST /shop/expire", "shop/views.py:ExpireView.post"), "a Django class view through include()");
+    assert!(edge("serves", "endpoint:http:* /shop/:pk/ship", "shop/views.py:ship"), "a Django function view");
+    assert!(edge("serves", "endpoint:http:* /shop/:pk/cancel", "shop/views.py:cancel"), "include() of a list, re_path anchors: {all:#?}");
+    assert!(edge("serves", "endpoint:http:* /shop/expire-all", "shop/views.py:expire_many"), "urlpatterns +=");
+    assert!(edge("calls", "shop/views.py:cancel", "shop/models.py:Order.expire"), "an optional annotated parameter");
+    assert!(edge("calls", "shop/views.py:expire_one", "shop/models.py:Order.expire"), "get_object_or_404");
+    assert!(edge("calls", "shop/views.py:expire_many", "shop/models.py:Order.expire"), "a loop over a manager query");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("service.py:lookup")), "calls that reach no state are dropped");
+}
+
+#[test]
+fn python_routes_through_view_registries_and_property_dispatch() {
+    let models = r#"
+from enum import Enum
+
+class Status(str, Enum):
+    DRAFT = "draft"
+    REVIEW = "review"
+    LIVE = "live"
+
+class Page:
+    status: Status
+
+    def submit(self):
+        self.status = Status.REVIEW
+
+    def publish(self):
+        self.status = Status.LIVE
+"#;
+    let generic = r#"
+from django.views import View
+
+class BaseAction(View):
+    def post(self, request):
+        return self.page.publish()
+
+class Action:
+    def run(self):
+        pass
+"#;
+    let views = r#"
+from app.views import generic
+from app.models import Page
+
+class Action(generic.BaseAction):
+    pass
+
+class EditView(View):
+    @property
+    def chosen(self):
+        if self.request.POST.get("submit"):
+            return ("submit", self.submit_action)
+        return ("save", self.save_action)
+
+    @property
+    def action_method(self):
+        audit = self.delete_action
+        return self.chosen[1]
+
+    def post(self, request):
+        return self.action_method()
+
+    def submit_action(self):
+        self.page.submit()
+
+    def save_action(self):
+        pass
+
+    def delete_action(self):
+        self.page.publish()
+
+class QuickEditView(EditView):
+    def submit_action(self):
+        self.page.publish()
+
+    def post(self, request):
+        return self.action_method()
+"#;
+    let viewsets = r#"
+from app.views.pages import Action, EditView
+
+class BaseViewSet:
+    edit_view = Action
+
+class PageViewSet(BaseViewSet):
+    edit_view_class = EditView
+    action_view_class = Action
+
+    def construct_view(self, cls):
+        return cls.as_view(model=self.model)
+
+    @property
+    def edit_view(self):
+        return self.construct_view(self.edit_view_class)
+
+    @property
+    def action_view(self):
+        return self.construct_view(self.action_view_class)
+
+    @property
+    def views(self):
+        return {"edit": self.edit_view, "action": self.action_view}
+
+class PageViewSetRegistry:
+    def as_view(self, name, page_id_kwarg=None):
+        pass
+
+registry = PageViewSetRegistry()
+other = make_registry()
+"#;
+    let urls = r#"
+from django.urls import path
+from app.viewsets import registry, other
+
+urlpatterns = [
+    path("<int:page_id>/edit/", registry.as_view("edit", page_id_kwarg="page_id")),
+    path("<int:page_id>/action/", registry.as_view("action", page_id_kwarg="page_id")),
+    path("other/<int:page_id>/edit/", other.as_view("edit")),
+]
+"#;
+    let g = index_sources(
+        &[
+            ("app/models.py", models),
+            ("app/views/generic.py", generic),
+            ("app/views/pages.py", views),
+            ("app/viewsets.py", viewsets),
+            ("app/urls.py", urls),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(edge("serves", "POST /:page_id/edit", "app/views/pages.py:EditView.post"), "a view the registry picks by name: {all:#?}");
+    assert!(edge("serves", "POST /:page_id/action", "app/views/generic.py:BaseAction.post"), "a base named through its module: {all:#?}");
+    assert!(
+        edge("calls", "app/views/pages.py:EditView.post", "app/views/pages.py:EditView.submit_action"),
+        "a method the property returns: {all:#?}"
+    );
+    assert!(edge("calls", "app/views/generic.py:BaseAction.post", "app/models.py:Page.publish"), "{all:#?}");
+    assert!(!edge("serves", "POST /:page_id/edit", "app/views/generic.py:BaseAction.post"), "the subclass's property hides the base attribute");
+    assert!(
+        !edge("calls", "app/views/pages.py:EditView.post", "app/views/pages.py:EditView.delete_action"),
+        "a reference the property does not return"
+    );
+    assert!(edge("calls", "app/views/pages.py:QuickEditView.post", "app/views/pages.py:QuickEditView.submit_action"), "the receiver's override");
+    assert!(!edge("calls", "app/views/pages.py:QuickEditView.post", "app/views/pages.py:EditView.submit_action"), "not the base method");
+    assert!(!g.nodes.iter().any(|n| n.id.contains("other/:page_id/edit")), "a registry no class owns stays unresolved");
+}
+
+#[test]
+fn python_flow_mounts_receivers_and_signatures() {
+    let models = r#"
+from enum import Enum
+
+class Status(Enum):
+    OPEN = "open"
+    DONE = "done"
+
+class Ticket:
+    status: Status
+
+    def finish(self):
+        self.status = Status.DONE
+
+    def reopen(self):
+        self.status = Status.OPEN
+"#;
+    let notes = r#"
+class Note:
+    def finish(self):
+        pass
+
+    def reopen(self):
+        pass
+"#;
+    let api = r#"
+from fastapi import APIRouter
+from shop.models import Ticket
+from shop.notes import Note
+
+parent = APIRouter(prefix="/api")
+child = APIRouter(prefix="/tickets")
+parent.include_router(child)
+
+@child.post("/{id}/done")
+def done(id):
+    t = Ticket()
+    t = Note()
+    t.finish()
+
+@child.post("/{id}/close")
+def close(id):
+    current_ticket = lookup(id)
+    current_ticket.finish()
+    note = lookup(id)
+    note.finish()
+
+def lookup(id):
+    return None
+
+@child.post("/{id}/finish")
+def finish_it(id):
+    ticket = lookup(id)
+    ticket.finish()
+
+class Payload:
+    def __init__(self):
+        self.ticket = {}
+
+    def update(self, other):
+        self.ticket.finish()
+
+@child.post("/{id}/merge")
+def merge(id, response):
+    ticket = {}
+    ticket.finish()
+    response.ticket.finish()
+
+@child.post("/{id}/again")
+def again(id):
+    t = Note()
+    def inner():
+        t = Ticket()
+    t = Ticket()
+    t.reopen()
+"#;
+    let flask = r#"
+from flask import Blueprint, Flask
+from shop.models import Ticket
+
+bp = Blueprint("t", __name__, url_prefix="/default")
+plain = Blueprint("p", __name__, url_prefix="/plain")
+app = Flask(__name__)
+app.register_blueprint(bp, url_prefix="/custom")
+app.register_blueprint(plain)
+
+@bp.route("/close", methods=["POST"])
+def close():
+    Ticket().finish()
+
+@plain.route("/open", methods=["POST"])
+def reopen():
+    Ticket().reopen()
+"#;
+    let tasks = r#"
+from shop.models import Ticket
+
+@shared_task
+def close_later():
+    Ticket().finish()
+
+def plan():
+    return close_later.s()
+"#;
+    let urls = r#"
+from django.urls import include, path
+from shop import child_urls as child
+
+urlpatterns = [path("t/", include(child))]
+"#;
+    let child_urls = r#"
+from django.urls import path
+from shop.tasks import close_later
+
+def view(request):
+    close_later.delay()
+
+urlpatterns = [path("close/", view)]
+"#;
+    let g = index_sources(
+        &[
+            ("shop/models.py", models),
+            ("shop/notes.py", notes),
+            ("shop/api.py", api),
+            ("shop/flaskapp.py", flask),
+            ("shop/tasks.py", tasks),
+            ("shop/urls.py", urls),
+            ("shop/child_urls.py", child_urls),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /api/tickets/:id/done"), "nested mounts without a doubled slash: {all:#?}");
+    assert!(!edge("calls", "shop/api.py:done", "shop/models.py:Ticket.finish"), "the last binding before the call wins");
+    assert!(edge("calls", "shop/api.py:again", "shop/models.py:Ticket.reopen"), "a nested function's binding is its own");
+    let named = g.edges.iter().find(|e| e.from.ends_with("shop/api.py:close") && e.to.ends_with("shop/models.py:Ticket.finish")).is_some();
+    assert!(!named, "`current_ticket` is not named after `Ticket`; `note` names `Note`, which writes nothing");
+    let by_name = g
+        .edges
+        .iter()
+        .find(|e| e.from.ends_with("shop/api.py:finish_it") && e.to.ends_with("shop/models.py:Ticket.finish"))
+        .expect("`ticket` names `Ticket`");
+    assert_eq!(by_name.provenance.confidence, marco_graph::Confidence::Medium);
+    assert!(
+        !edge("calls", "shop/api.py:merge", "shop/models.py:Ticket.finish"),
+        "a dict literal and another object's attribute are not named after a class"
+    );
+    assert!(edge("calls", "shop/api.py:Payload.update", "shop/models.py:Ticket.finish"), "`self.ticket` is");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /custom/close"), "a Flask mount prefix replaces the blueprint's: {all:#?}");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /plain/open"), "a Flask mount without a prefix keeps the blueprint's");
+    assert!(!edge("requests", "shop/tasks.py:plan", "endpoint:topic:shop.tasks.close_later"), "a signature is not a dispatch");
+    assert!(edge("requests", "shop/child_urls.py:view", "endpoint:topic:shop.tasks.close_later"), "include() of an imported module alias: {all:#?}");
+    assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:* /t/close"));
+}
+
+#[test]
+fn python_holders_have_a_data_shape() {
+    let models = r#"
+from enum import Enum
+from typing import Literal, Optional
+from django.db import models
+from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+class Status(str, Enum):
+    NEW = "new"
+    PAID = "paid"
+
+class Stamped(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        abstract = True
+
+class Customer(models.Model):
+    name = models.CharField(max_length=80)
+
+class Order(Stamped):
+    STATUS_NEW = "new"
+    objects = models.Manager()
+    status = models.CharField(max_length=10, choices=[("new", "New"), ("paid", "Paid")], default="new")
+    total = models.DecimalField(max_digits=9, decimal_places=2)
+    paid = models.BooleanField(default=False)
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, null=True)
+    tags = models.ManyToManyField("Tag")
+    extra = models.JSONField(default=dict)
+
+    def pay(self):
+        self.status = "paid"
+        self.save()
+
+class Line:
+    pass
+
+class Invoice(Base):
+    __tablename__ = "invoices"
+    id = Column(Integer, primary_key=True)
+    state: Mapped[Status] = mapped_column(default=Status.NEW)
+    note: Mapped[Optional[str]] = mapped_column(String(200))
+    number = Column("invoice_no", String(20), nullable=True)
+    lines = relationship("Line", uselist=True)
+
+    def pay(self):
+        self.state = Status.PAID
+
+class Job(Base):
+    status = Column(String(20), server_default="queued")
+
+    def run(self):
+        self.status = "running"
+
+    def finish(self):
+        self.status = "done"
+
+class Payment(BaseModel):
+    status: Status
+    kind: Literal["card", "cash"]
+    amounts: list[float]
+    memo: str | None = None
+    value: Optional[str] | list[int]
+    code: Literal["a,b", "c]"]
+    either: Union[Optional[str], int]
+    cache: typing.ClassVar[dict] = {}
+    other: "ClassVar[int]" = 0
+
+class A(BaseModel):
+    pick: str
+
+class B(BaseModel):
+    pick: int
+
+class Both(A, B):
+    status: Status
+"#;
+    let g = index_sources(&[("shop/models.py", models)], &[]).unwrap();
+    let shape = |owner: &str| {
+        g.state_machines.iter().flat_map(|m| &m.shapes).find(|s| s.owner == owner).unwrap_or_else(|| panic!("a shape for {owner}")).clone()
+    };
+    let order = shape("Order");
+    let props = order.schema["properties"].as_object().unwrap();
+    let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+    for k in ["created_at", "status", "total", "paid", "customer", "tags", "extra"] {
+        assert!(keys.contains(&k), "{k} in {keys:?}");
+    }
+    assert!(
+        !keys.contains(&"STATUS_NEW") && !keys.contains(&"objects") && !keys.contains(&"pay"),
+        "constants, managers and methods are not data: {keys:?}"
+    );
+    assert_eq!(props["status"]["enum"], serde_json::json!(["new", "paid"]), "a string column holding a state");
+    assert_eq!(props["total"]["type"], "number");
+    assert_eq!(props["paid"]["type"], "boolean");
+    assert_eq!(props["created_at"]["type"], "string", "a base model's fields");
+    assert_eq!(props["customer"]["properties"]["name"]["type"], "string", "a foreign key expands");
+    assert_eq!(props["tags"]["type"], "array");
+    assert_eq!(order.optional_fields, vec!["customer"], "null=True");
+
+    let invoice = shape("Invoice");
+    let props = invoice.schema["properties"].as_object().unwrap();
+    assert_eq!(props["state"]["enum"], serde_json::json!(["NEW", "PAID"]), "Mapped[Enum]");
+    assert_eq!(props["id"]["type"], "number");
+    assert_eq!(props["number"]["type"], "string", "a named Column");
+    assert_eq!(props["lines"]["type"], "array");
+    let mut optional = invoice.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["note", "number"]);
+
+    let payment = shape("Payment");
+    let props = payment.schema["properties"].as_object().unwrap();
+    assert_eq!(props["kind"]["enum"], serde_json::json!(["card", "cash"]), "Literal");
+    assert_eq!(props["amounts"]["items"]["type"], "number");
+    let mut optional = payment.optional_fields.clone();
+    optional.sort();
+    assert_eq!(optional, vec!["either", "memo", "value"], "nullable union branches");
+    assert_eq!(props["value"]["oneOf"][1]["type"], "array", "mixed union syntax keeps every branch: {}", props["value"]);
+    assert_eq!(props["code"]["enum"], serde_json::json!(["a,b", "c]"]), "Literal strings with punctuation");
+    assert!(props.get("cache").is_none() && props.get("other").is_none(), "qualified and quoted ClassVar");
+    let both = shape("Both");
+    assert_eq!(both.schema["properties"]["pick"]["type"], "string", "the first base wins");
+
+    let job = g.state_machines.iter().find(|m| m.name == "Job.status").expect("Job.status");
+    assert!(job.states.iter().any(|s| s.value == "queued" && s.initial), "server_default: {:?}", job.states);
+}
+
+#[test]
+fn a_script_with_a_runtime_base_reaches_a_django_route() {
+    let js = r#"
+function submitForm() {
+    var base = document.getElementById("base-url").getAttribute("href").slice(0, -1);
+    return fetch(base + "/accounts/signup/", {method: "POST", body: payload});
+}
+"#;
+    let views = r#"
+from shop.models import Account
+
+def signup(request):
+    account = Account()
+    account.open()
+"#;
+    let models = r#"
+class Account:
+    status: str
+
+    def open(self):
+        self.status = "open"
+
+    def close(self):
+        self.status = "closed"
+"#;
+    let urls = r#"
+from django.urls import path
+from shop import views
+
+urlpatterns = [path("accounts/signup/", views.signup)]
+"#;
+    let g = index_sources(&[("static/js/signup.js", js), ("shop/views.py", views), ("shop/models.py", models), ("shop/urls.py", urls)], &[]).unwrap();
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(g.edges.iter().any(|e| e.from.ends_with("signup.js:submitForm") && e.to == "endpoint:http:* /accounts/signup"), "{all:#?}");
+}
+
+#[test]
+fn raw_sql_in_typescript_templates_is_a_machine() {
+    let code = r#"
+export const STATES = Object.freeze({ created: 'created', active: 'active', done: 'done' })
+
+function createType (schema: string) {
+  return `CREATE TYPE ${schema}.job_state AS ENUM ('${STATES.created}', '${STATES.active}', '${STATES.done}')`
+}
+
+function createTable (schema: string) {
+  return `CREATE TABLE ${schema}.job (id uuid, state ${schema}.job_state not null default '${STATES.created}')`
+}
+
+export function fetchNext (schema: string, table: string, fenced: boolean) {
+  const where = ['name = $1', `state < '${STATES.active}'`].filter(Boolean).join('\n AND ')
+  return `
+    WITH next AS (SELECT id FROM ${schema}.${table} WHERE ${where} FOR UPDATE SKIP LOCKED)
+    UPDATE ${schema}.${table} j SET state = '${STATES.active}'
+    FROM next WHERE j.id = next.id ${fenced ? "AND j.state = 'active'" : ''}
+  `
+}
+
+export function finish (schema: string) {
+  return `UPDATE ${schema}.job SET state = '${STATES.done}' WHERE id = $1 AND state = '${STATES.active}'`
+}
+"#;
+    let g = index_sources(&[("plans.ts", code)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    assert_eq!(values(m), vec!["created", "active", "done"]);
+    assert_eq!(initial(m), vec!["created"]);
+    let fetch = updates(m).into_iter().find(|t| t.trigger == "fetchNext").expect("fetchNext");
+    assert_eq!(fetch.from, vec!["created"], "the CTE picks rows below active (enum order), joined by id");
+    assert_eq!(fetch.to, vec!["active"]);
+    let finish = updates(m).into_iter().find(|t| t.trigger == "finish").expect("finish");
+    assert_eq!((finish.from.clone(), finish.to.clone()), (vec!["active".to_string()], vec!["done".to_string()]));
+    assert_eq!(finish.write.line, 22);
+}
+
+#[test]
+fn raw_sql_in_python_and_sql_files() {
+    let py = r#"
+def statement(*ctes: str) -> str:
+    return "WITH\n" + ",\n".join(c for c in ctes if c) + "\nSELECT * FROM claimed"
+
+class Queries:
+    def enqueue(self) -> str:
+        return f"INSERT INTO {self.names.queue_table} (id, status) SELECT id, 'queued' FROM input"
+
+    def requeue(self) -> str:
+        queue = self.names.queue_table
+        return f"UPDATE {queue} SET status = 'queued' WHERE id = ANY($1) AND status = 'failed'"
+
+def dequeue(names) -> str:
+    queue = names.queue_table
+    return statement(
+        f"picked AS (SELECT id FROM {queue} WHERE status = 'queued' FOR UPDATE SKIP LOCKED)",
+        f"claimed AS (UPDATE {queue} SET status = 'picked' WHERE id IN (SELECT id FROM picked) RETURNING *)",
+    )
+
+def fail(names) -> str:
+    return "UPDATE {} SET status = 'failed' WHERE id = $1".format(names.queue_table)
+"#;
+    let sql = "CREATE TABLE orders (id int, stage text CHECK (stage IN ('new', 'paid', 'shipped')) DEFAULT 'new');\n\
+               CREATE FUNCTION ship(o int) RETURNS void AS $$\n\
+               BEGIN\n  UPDATE orders SET stage = 'shipped' WHERE id = o AND stage = 'paid';\nEND;\n$$ LANGUAGE plpgsql;\n";
+    let g = index_sources(&[("queue/queries.py", py), ("db/schema.sql", sql), ("tests/test_queue.py", "x = \"UPDATE q SET status = 'gone'\"")], &[])
+        .unwrap();
+    let m = machine(&g, "queue_table.status");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(pair("enqueue"), (v(&[]), v(&["queued"])));
+    assert_eq!(pair("requeue"), (v(&["failed"]), v(&["queued"])), "a local alias of the table");
+    assert_eq!(pair("dequeue"), (v(&["queued"]), v(&["picked"])), "CTEs passed side by side to a *args helper");
+    assert_eq!(pair("fail"), (v(&["*"]), v(&["failed"])), "str.format fills the table");
+    assert!(!values(m).contains(&"gone"), "SQL in tests is not the app");
+    let orders = machine(&g, "orders.stage");
+    assert_eq!(values(orders), vec!["new", "paid", "shipped"]);
+    assert_eq!(initial(orders), vec!["new"]);
+    let ship = &updates(orders)[0];
+    assert_eq!((ship.trigger.as_str(), ship.from.clone(), ship.to.clone()), ("ship", v(&["paid"]), v(&["shipped"])));
+}
+
+#[test]
+fn recordset_fields_pass_only_through_subqueries_that_select_them() {
+    let schema =
+        "CREATE TYPE job_state AS ENUM ('created', 'active', 'completed');\nCREATE TABLE job (id int, state job_state NOT NULL DEFAULT 'created');\n";
+    let plans = r#"
+export function copyJobs() {
+  return `INSERT INTO job (state) SELECT j.state FROM (SELECT 'active' AS state FROM json_to_recordset($1::json) AS x (state text)) j`
+}
+export function finish() { return "UPDATE job SET state = 'completed' WHERE state = 'active'" }
+"#;
+    let caller = r#"
+import * as plans from './plans'
+export function run() {
+  const jobs = [{ state: 'completed' }]
+  return { text: plans.copyJobs(), values: [JSON.stringify(jobs)] }
+}
+"#;
+    let g = index_sources(&[("migrations/1.sql", schema), ("src/plans.ts", plans), ("src/caller.ts", caller)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    let insert = m.transitions.iter().find(|t| t.trigger == "copyJobs").expect("the insert");
+    assert!(!insert.to.contains(&"completed".to_string()), "`j.state` is the subquery's literal, not the recordset's: {:?}", insert.to);
+}
+
+#[test]
+fn tables_declared_in_code_give_defaults_and_keep_placeholders_apart() {
+    let schema = r#"
+from app.schema.model import Table, column
+
+def queue_table(settings):
+    return Table(name=TableName(settings.queue_table), columns=(column("id", "bigint"), column("status", settings.status_type, not_null=True)))
+
+def schedules_table(settings):
+    status = settings.status_type
+    return Table(name=TableName(settings.schedules_table), columns=(column("status", status, default=f"'queued'::{status}"),))
+"#;
+    let queries = r#"
+def requeue(s) -> str:
+    return f"UPDATE {s.queue_table} SET status = 'queued' WHERE status = 'failed'"
+
+def fail(s) -> str:
+    return f"UPDATE {s.queue_table} SET status = 'failed' WHERE status = 'picked'"
+
+def pick(s) -> str:
+    return f"UPDATE {s.schedules_table} SET status = 'picked' WHERE status = 'queued'"
+
+def reset(s) -> str:
+    return f"UPDATE {s.schedules_table} SET status = 'queued' WHERE status = 'picked'"
+"#;
+    // A table that is not a schema: a terminal UI's, with a column default.
+    let ui = "from rich.table import Table\n\ndef show():\n    return Table(\"queue_table\", columns=(column(\"status\", default=\"hidden\"),))\n";
+    let g = index_sources(&[("app/schema.py", schema), ("app/queries.py", queries), ("app/ui.py", ui)], &[]).unwrap();
+    let schedules = machine(&g, "schedules_table.status");
+    assert_eq!(initial(schedules), vec!["queued"], "the f-string default's quoted word");
+    assert!(schedules.transitions.iter().all(|t| ["pick", "reset"].contains(&t.trigger.as_str())), "{:?}", schedules.transitions);
+    let queue = machine(&g, "queue_table.status");
+    assert!(initial(queue).is_empty(), "a column without a default gives no initial state, and a UI table is not a schema");
+    assert!(queue.transitions.iter().any(|t| t.trigger == "fail"), "both tables declare status, so neither takes the other's writes");
+}
+
+#[test]
+fn sql_parameters_take_the_values_their_runs_pass() {
+    let plans = r#"
+export function insertRetryJob (schema: string, table: string): string {
+  return `INSERT INTO ${schema}.job (id, state) VALUES ($1, $2) ON CONFLICT DO NOTHING`
+}
+export function moveJob (schema: string): string {
+  return `UPDATE ${schema}.job SET state = $3 WHERE id = $1 AND state = $2`
+}
+"#;
+    let manager = r#"
+import * as plans from './plans'
+import { STATES } from './states'
+export class Manager {
+  async fail (job, canRetry) {
+    const insertSql = plans.insertRetryJob(this.schema, table)
+    if (canRetry) {
+      await tx.executeSql(insertSql, [job.id, 'retry'])
+    } else {
+      await tx.executeSql(insertSql, [job.id, STATES.failed])
+    }
+  }
+  async start (id) { return this.move(id, STATES.created, 'active') }
+  async finish (id) { return this.move(id, 'active', STATES.done) }
+  async move (id, from, to) {
+    return this.db.query(plans.moveJob(this.schema), [id, from, to])
+  }
+}
+"#;
+    let states = "export const STATES = { created: 'created', failed: 'failed', done: 'done' }";
+    let g = index_sources(&[("src/plans.ts", plans), ("src/manager.ts", manager), ("src/states.ts", states)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    let t = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone()));
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("insertRetryJob"), Some((v(&[]), v(&["failed", "retry"]))), "{:#?}", m.transitions);
+    assert_eq!(t("moveJob"), Some((v(&["active", "created"]), v(&["active", "done"]))), "a caller's arguments, through a parameter");
+}
+
+#[test]
+fn sql_parameters_follow_prepared_statements_and_stop_where_unknown() {
+    let jobs = r#"
+export function finish(db) { db.prepare("UPDATE jobs SET status = ? WHERE id = ?").run('done', 1) }
+export function start(db) {
+  const stmt = db.prepare("UPDATE jobs SET status = ? WHERE id = ? AND status = 'ready'")
+  stmt.run('active', 2)
+}
+export function fail(db, prefix) {
+  const to = 'failed'
+  db.run("UPDATE jobs SET status = ? WHERE status = 'active'", ...prefix, to)
+}
+export function ship(db) {
+  let sql = "UPDATE jobs SET status = $1 WHERE status = 'done'"
+  sql = "UPDATE orders SET status = $1 WHERE status = 'paid'"
+  db.query(sql, ['shipped'])
+}
+export function archive(db, from) { db.query("UPDATE jobs SET status = 'archived' WHERE status <> $1", [from]) }
+export function archiveReady(db) { archive(db, 'ready') }
+export function archiveActive(db) { archive(db, 'active') }
+"#;
+    let g = index_sources(&[("src/jobs.ts", jobs)], &[]).unwrap();
+    let m = machine(&g, "jobs.status");
+    let t = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone()));
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("finish").map(|t| t.1), Some(v(&["done"])), "prepare(...).run binds: {:#?}", m.transitions);
+    assert_eq!(t("start"), Some((v(&["ready"]), v(&["active"]))), "a prepared statement kept in a variable");
+    assert!(
+        t("fail").is_some_and(|(_, to)| to.contains(&"*".to_string())),
+        "a spread leaves later positions unknown: {:?}",
+        m.transitions.iter().map(|t| (&t.trigger, &t.from, &t.to)).collect::<Vec<_>>()
+    );
+    assert!(t("ship").is_none_or(|(_, to)| !to.contains(&"shipped".to_string())), "a reassigned variable no longer runs the jobs update");
+    assert!(
+        t("archive").is_some_and(|(from, _)| from.contains(&"ready".to_string()) || from == v(&["*"])),
+        "<> $1 bound to two values excludes neither"
+    );
+}
+
+#[test]
+fn rust_sqlx_macros_bind_enum_variants() {
+    let create = "create type app.job_state as enum ('pending', 'running', 'done', 'failed');\n\
+                  create table app.job (id uuid primary key, state app.job_state not null default 'pending');";
+    let alter = "alter type app.job_state add value if not exists 'paused' after 'running';";
+    let state = r#"
+#[derive(sqlx::Type)]
+#[sqlx(type_name = "app.job_state", rename_all = "snake_case")]
+pub enum State { Pending, Running, Paused, Done, Failed }
+"#;
+    let queue = r##"
+use crate::state::State as JobState;
+
+pub async fn enqueue(db: &Pool) -> Result {
+    sqlx::query!(r#"insert into app.job (id) values ($1)"#, id).execute(db).await?;
+    Ok(())
+}
+
+pub async fn claim(db: &Pool) -> Result {
+    sqlx::query!(
+        r#"update app.job set state = $2 where id = $1 and state = $3"#,
+        id,
+        JobState::Running as JobState,
+        JobState::Pending as JobState,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn cancel(db: &Pool) -> Result {
+    sqlx::query!("update app.job set state = 'failed' where id = $1 and state < $2", id, JobState::Done as _)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    async fn reset(db: &Pool) {
+        sqlx::query!("update app.job set state = 'done' where id = $1", id).execute(db).await.unwrap();
+    }
+}
+"##;
+    let g = index_sources(
+        &[("migrations/0_init.sql", create), ("migrations/1_paused.sql", alter), ("src/state.rs", state), ("src/queue.rs", queue)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "job.state");
+    let t = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        m.states.iter().map(|s| s.value.clone()).collect::<Vec<_>>(),
+        v(&["pending", "running", "paused", "done", "failed"]),
+        "ADD VALUE ... AFTER in a later migration"
+    );
+    assert_eq!(t("enqueue"), vec![(v(&[]), v(&["pending"]))], "an insert that leaves the state out: {:#?}", m.transitions);
+    assert_eq!(t("claim"), vec![(v(&["pending"]), v(&["running"]))], "enum variants through a `use ... as` alias");
+    assert_eq!(t("cancel"), vec![(v(&["paused", "pending", "running"]), v(&["failed"]))], "`< $2` bound to a variant, in enum order");
+    assert!(t("reset").is_empty(), "test modules are skipped");
+}
+
+#[test]
+fn rust_flow_from_routes_and_jobs_to_writes() {
+    let models = r#"
+pub enum OrderState { Draft, Placed, Shipped, Cancelled }
+pub struct Order { pub id: u64, pub state: OrderState }
+impl Order {
+    pub fn place(&mut self) { self.state = OrderState::Placed; }
+    pub fn ship(&mut self) { self.state = OrderState::Shipped; }
+    pub fn cancel(&mut self) { self.state = OrderState::Cancelled; }
+}
+pub fn find(id: u64) -> Order { Order { id, state: OrderState::Draft } }
+pub fn unrelated() {}
+"#;
+    let rocket_api = r#"
+use rocket::{post, routes, Route};
+use crate::models::{find, Order};
+
+pub fn routes() -> Vec<Route> {
+    let mut r = routes![place_order];
+    r.append(&mut admin::routes());
+    r
+}
+
+#[post("/orders/<id>/place?<force>")]
+fn place_order(id: u64, force: bool) {
+    let mut order = find(id);
+    order.place();
+}
+"#;
+    let rocket_admin = r#"
+use rocket::{post, routes, Route};
+pub fn routes() -> Vec<Route> { routes![cancel_order] }
+
+#[post("/orders/<id>/cancel")]
+fn cancel_order(id: u64) {
+    let mut order: Order = crate::models::find(id);
+    order.cancel();
+}
+"#;
+    let rocket_main = r#"
+use api::routes as core_routes;
+fn launch(base: &str) {
+    rocket::build().mount([base, "/api"].concat(), core_routes());
+    let mut sched = JobScheduler::new();
+    sched.add(Job::new(CONFIG.ship_schedule().parse().unwrap(), || { ship_all(); }));
+}
+fn ship_all() {
+    let mut order = models::find(1);
+    order.ship();
+}
+"#;
+    let axum = r#"
+use axum::{routing::{get, post}, Router};
+pub fn router() -> Router {
+    Router::new().nest("/v2", Router::new().route("/orders/:id/ship", post(ship_handler).get(show)))
+}
+async fn ship_handler() { super::ship_all(); }
+async fn show() { crate::models::unrelated(); }
+fn app() -> Router { Router::new().nest("/svc", router()) }
+"#;
+    let actix = r#"
+use actix_web::web;
+fn config(cfg: &mut web::ServiceConfig) {
+    cfg.service(web::scope("/act").service(web::resource("/orders/{id}/place").route(web::post().to(place_it))));
+}
+async fn place_it() { let mut o = crate::models::find(2); o.place(); }
+fn chained(cfg: &mut web::ServiceConfig) {
+    cfg.service(web::scope("/ch").service(ship_it).service(place_too));
+}
+#[post("/ship")]
+async fn ship_it() { super::super::ship_all(); }
+#[post("/place")]
+async fn place_too() { let mut o = crate::models::find(3); o.place(); }
+use std::mem::drop as drop;
+fn cleanup() { drop(1); }
+"#;
+    let g = index_sources(
+        &[
+            ("src/models.rs", models),
+            ("src/api/mod.rs", rocket_api),
+            ("src/api/admin.rs", rocket_admin),
+            ("src/main.rs", rocket_main),
+            ("src/web/axum_routes.rs", axum),
+            ("src/web/actix_routes.rs", actix),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(
+        edge("serves", "endpoint:http:POST /api/orders/:id/place", "src/api/mod.rs:place_order"),
+        "a mount through a re-exported helper, query dropped: {all:#?}"
+    );
+    assert!(
+        edge("serves", "endpoint:http:POST /api/orders/:id/cancel", "src/api/admin.rs:cancel_order"),
+        "routes appended from another module's helper"
+    );
+    assert!(edge("calls", "src/api/mod.rs:place_order", "src/models.rs:Order.place"), "a method on a local's type");
+    assert!(edge("calls", "src/api/admin.rs:cancel_order", "src/models.rs:Order.cancel"), "an annotated local");
+    assert!(edge("serves", "endpoint:schedule:ship_all", "src/main.rs:ship_all"), "a scheduled job's closure");
+    assert!(
+        edge("serves", "endpoint:http:POST /svc/v2/orders/:id/ship", "axum_routes.rs:ship_handler"),
+        "axum nest around a route and around the router function: {all:#?}"
+    );
+    assert!(edge("calls", "axum_routes.rs:ship_handler", "src/main.rs:ship_all"));
+    assert!(edge("serves", "endpoint:http:POST /act/orders/:id/place", "actix_routes.rs:place_it"), "actix scope and resource");
+    assert!(edge("serves", "endpoint:http:POST /ch/ship", "actix_routes.rs:ship_it"), "one scope prefix for chained services: {all:#?}");
+    assert!(!all.iter().any(|e| e.contains("/ch/ch")), "a sibling service adds no prefix");
+    assert!(edge("serves", "endpoint:http:GET /svc/v2/orders/:id/ship", "axum_routes.rs:show"), "a chained method router");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("models.rs:unrelated")), "calls that reach no state are dropped");
+}
+
+#[test]
+fn rust_enums_fields_writes_and_guards() {
+    let models = r#"
+pub enum OrderState { Draft, Placed, Shipped, Cancelled }
+pub enum PayStatus { Pending = 0, Paid = 1, Refunded = 2 }
+
+pub struct Order { pub id: u64, pub state: OrderState }
+pub struct Payment { pub id: u64, pub status: i32 }
+
+impl Order {
+    pub fn new(id: u64) -> Self { Self { id, state: OrderState::Draft } }
+    pub fn place(&mut self) -> Result<()> {
+        if self.state != OrderState::Draft {
+            bail!("not a draft");
+        }
+        self.state = OrderState::Placed;
+        Ok(())
+    }
+    pub fn ship(&mut self) {
+        match self.state {
+            OrderState::Placed => self.state = OrderState::Shipped,
+            _ => {}
+        }
+    }
+    pub fn cancel(&mut self) {
+        if matches!(self.state, OrderState::Draft | OrderState::Placed) {
+            self.state = OrderState::Cancelled;
+        }
+    }
+}
+
+impl Payment {
+    pub fn new(id: u64, status: i32) -> Self { Payment { id, status } }
+    pub fn move_to(&mut self, from: i32, to: i32, conn: &Conn) {
+        diesel::update(payments::table.filter(payments::status.eq(from))).set(payments::status.eq(to)).execute(conn);
+        self.status = to;
+    }
+}
+"#;
+    let api = r#"
+use crate::models::{Order, Payment, PayStatus};
+
+pub async fn open(id: u64) -> Payment {
+    let status = PayStatus::Pending as i32;
+    Payment::new(id, status)
+}
+
+pub async fn refund(payment: &mut Payment, conn: &Conn) {
+    let from = PayStatus::Paid as i32;
+    payment.move_to(from, PayStatus::Refunded as i32, conn);
+}
+
+pub async fn settle(id: u64, conn: &Conn) -> Result<()> {
+    let mut payment = Payment::find(id, conn).await?;
+    if payment.status != PayStatus::Pending as i32 {
+        err!("already settled");
+    }
+    payment.status = PayStatus::Paid as i32;
+    Ok(())
+}
+
+pub async fn reopen(id: u64, paid: bool, conn: &Conn) {
+    let mut payment = Payment::find(id, conn).await.unwrap();
+    let mut next = PayStatus::Pending as i32;
+    if paid {
+        next = PayStatus::Paid as i32;
+    }
+    payment.status = next;
+}
+
+#[cfg(test)]
+mod tests {
+    fn reset(p: &mut Payment) { p.status = PayStatus::Pending as i32; }
+}
+"#;
+    let g = index_sources(&[("src/models.rs", models), ("src/api.rs", api)], &[]).unwrap();
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let order = machine(&g, "OrderState");
+    let t = |m: &StateMachine, trigger: &str| {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(t(order, "new"), vec![(v(&[]), v(&["Draft"]))], "{:#?}", order.transitions);
+    assert_eq!(t(order, "place"), vec![(v(&["Draft"]), v(&["Placed"]))], "an early exit with bail!");
+    assert_eq!(t(order, "ship"), vec![(v(&["Placed"]), v(&["Shipped"]))], "a match arm");
+    assert_eq!(t(order, "cancel"), vec![(v(&["Draft", "Placed"]), v(&["Cancelled"]))], "matches!");
+    let pay = machine(&g, "PayStatus");
+    assert_eq!(t(pay, "new"), vec![(v(&[]), v(&["Pending"]))], "a creation's value from the caller of Payment::new: {:#?}", pay.transitions);
+    assert_eq!(t(pay, "move_to"), vec![(v(&["Paid"]), v(&["Refunded"]))], "a Diesel filter and the caller's arguments");
+    assert_eq!(t(pay, "settle"), vec![(v(&["Pending"]), v(&["Paid"]))], "an integer field written with `as i32`, guarded by err!");
+    assert_eq!(t(pay, "reopen"), vec![(v(&["*"]), v(&["Pending", "Paid"]))], "a `let mut` assigned again in a branch");
+    assert!(t(pay, "reset").is_empty(), "test modules are skipped");
+}
+
+#[test]
+fn rust_grouped_uses_pick_between_enums_of_one_name() {
+    let tasks = "pub enum Status { Enqueued, Succeeded, Failed }\npub struct Task { pub status: Status }\n";
+    let network = "pub enum Status { Up, Down }\n";
+    let run = r#"
+use my_types::tasks::{Status, Task};
+use my_types::network::{self, Status as NetStatus};
+use my_types::tasks::Status as TaskStatus;
+
+pub fn cancel(task: &mut Task) {
+    task.status = TaskStatus::Failed;
+}
+
+pub fn register() -> Task {
+    Task { status: Status::Enqueued }
+}
+
+pub fn finish(task: &mut Task) {
+    task.status = Status::Succeeded;
+}
+
+pub fn fail(task: &mut Task) {
+    task.status = Status::Failed;
+}
+"#;
+    let g =
+        index_sources(&[("crates/my-types/src/tasks.rs", tasks), ("crates/my-types/src/network.rs", network), ("crates/sched/src/run.rs", run)], &[])
+            .unwrap();
+    let m = g.state_machines.iter().find(|m| m.name == "Status" && m.states.iter().any(|s| s.value == "Enqueued")).expect("the task Status");
+    let register = m.transitions.iter().find(|t| t.trigger == "register").expect("register");
+    assert_eq!(register.to, vec!["Enqueued".to_string()], "`Status` from a `{{..}}` group in another crate's directory");
+    assert!(m.transitions.iter().any(|t| t.trigger == "finish" && t.to == vec!["Succeeded".to_string()]));
+    assert!(m.transitions.iter().any(|t| t.trigger == "cancel" && t.to == vec!["Failed".to_string()]), "an aliased import");
+}
+
+#[test]
+fn rust_offsets_move_an_integer_state_across_its_discriminants() {
+    let src = r#"
+pub enum MemberStatus {
+    Revoked = -1,
+    Invited = 0,
+    Accepted = 1,
+    Confirmed = 2,
+}
+
+const DIFF: i32 = 128;
+
+pub struct Member {
+    pub status: i32,
+}
+
+impl Member {
+    pub fn new() -> Self {
+        Self { status: MemberStatus::Invited as i32 }
+    }
+
+    pub fn accept(&mut self) {
+        if self.status == MemberStatus::Invited as i32 {
+            self.status = MemberStatus::Accepted as i32;
+        }
+    }
+
+    pub fn revoke(&mut self) -> bool {
+        if self.status > MemberStatus::Revoked as i32 {
+            self.status -= DIFF;
+            return true;
+        }
+        false
+    }
+
+    pub fn restore(&mut self) -> bool {
+        if MemberStatus::Invited as i32 > self.status {
+            self.status += DIFF;
+            return true;
+        }
+        false
+    }
+
+    pub fn bump(&mut self) {
+        self.status += 1;
+    }
+
+    pub fn odd(&mut self) {
+        if self.status > MemberStatus::Revoked as u8 {
+            self.status = MemberStatus::Confirmed as i32;
+        }
+    }
+}
+
+pub enum Phase {
+    A,
+    B,
+    C,
+}
+
+pub struct Step {
+    pub phase: i32,
+}
+
+impl Step {
+    pub fn new() -> Self {
+        Self { phase: Phase::A as i32 }
+    }
+
+    pub fn advance(&mut self) {
+        if self.phase < Phase::C as i32 {
+            self.phase += 0x1;
+        }
+    }
+}
+"#;
+    let g = index_sources(&[("src/member.rs", src)], &[]).unwrap();
+    let m = machine(&g, "MemberStatus");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(pair("revoke"), (v(&["Invited", "Accepted", "Confirmed"]), v(&["Revoked"])), "`>` by discriminant, then down past all of them");
+    assert_eq!(pair("restore"), (v(&["Revoked"]), v(&["Invited", "Accepted", "Confirmed"])), "the variant on the left");
+    assert_eq!(pair("bump"), (v(&["*"]), v(&["*"])), "an offset from an unknown state lands anywhere");
+    assert_eq!(pair("odd"), (v(&["*"]), v(&["Confirmed"])), "`as u8` makes -1 the largest, so the order is unknown");
+    let phase = machine(&g, "Phase");
+    let advance = phase.transitions.iter().find(|t| t.trigger == "advance").expect("advance");
+    assert_eq!((advance.from.clone(), advance.to.clone()), (v(&["A", "B"]), v(&["B", "C"])), "a step within the span moves each state");
+}
+
+#[test]
+fn rust_priors_respect_scope_order_and_alternatives() {
+    let src = r#"
+pub enum State { A, B, C }
+pub struct Job { pub id: u64, pub state: State, pub code: i32 }
+pub mod other { pub enum State { A, B, C } }
+
+impl Job {
+    pub fn shadowed(&mut self) {
+        let next = State::A;
+        {
+            let next = State::B;
+        }
+        self.state = next;
+    }
+    pub fn either(&mut self, flag: bool) {
+        let next = if flag { State::A } else { State::B };
+        if self.state != next {
+            self.state = State::C;
+        }
+    }
+    pub fn twice(&mut self) {
+        if self.state != State::A {
+            return;
+        }
+        self.state = State::B;
+        self.state = State::C;
+    }
+    pub fn rebound(&mut self, obj: &mut Job) {
+        if obj.state == State::A {
+            let mut obj = Job { id: 1, state: State::B, code: 0 };
+            obj.state = State::C;
+        }
+    }
+    pub fn unrelated(&mut self, conn: &Conn) {
+        self.state = State::B;
+        let rows = jobs::table.filter(jobs::state.eq(State::A)).load(conn);
+    }
+    pub fn qualified(&mut self) {
+        self.state = crate::State::C;
+    }
+    pub fn chain(&mut self) {
+        let mut s = State::A;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        self.state = s;
+    }
+}
+"#;
+    let g = index_sources(&[("src/lib.rs", src)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let t = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    assert_eq!(t("shadowed"), vec![(v(&["*"]), v(&["A"]))], "a `let` in a closed block does not bind: {:#?}", m.transitions);
+    assert_eq!(t("either"), vec![(v(&["*"]), v(&["C"]))], "`!=` one of two values excludes neither");
+    assert_eq!(t("twice"), vec![(v(&["A"]), v(&["B"])), (v(&["*"]), v(&["C"]))], "a guard ends at the next write");
+    assert_eq!(t("rebound"), vec![(v(&[]), v(&["B"])), (v(&["*"]), v(&["C"]))], "a guard on a receiver bound anew says nothing");
+    assert_eq!(t("unrelated"), vec![(v(&["*"]), v(&["B"]))], "a later select filter is not a prior");
+    assert_eq!(t("qualified"), vec![(v(&["*"]), v(&["C"]))], "a path names its enum among two of one name");
+    assert_eq!(t("chain"), vec![(v(&["*"]), v(&["A"]))], "a long chain of reassignments stays bounded");
+}
+
+#[test]
+fn wrappers_pass_names_and_urls_through_to_their_callers() {
+    let api = r#"
+export const invoke = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
+  window.__TAURI__.core.invoke(command, args);
+export const send = (channel: string) => window.ipcRenderer.invoke(channel);
+export function get(path: string) { return fetch(`/api${path}`); }
+export function post(this: void, path: string, extra?: string) { return fetch("/v1" + path, { method: "POST" }); }
+export function both(p: string) { fetch("/a" + p); fetch("/b" + p); }
+export function fixed(path: string) { { const path = "/fixed"; fetch(path); } }
+"#;
+    let app = r#"
+import { invoke, send, get, post, both, fixed } from "./api";
+export function App() {
+  async function load(command: string) {
+    const g = await invoke<Graph>(command);
+  }
+  async function open() { await load("open_workspace"); }
+  async function refresh() { const r = await invoke<Refs>("refs"); }
+  async function ping() { await send("ping"); }
+  async function books() { await get("/books"); await post("/orders", "/wrong"); }
+  function twice() { both("/x"); fixed("/other"); }
+}
+"#;
+    let main = r#"
+ipcMain.handle("ping", () => pong());
+function pong() {}
+"#;
+    let commands = r#"
+#[tauri::command]
+fn open_workspace() {}
+#[tauri::command]
+fn refs() {}
+"#;
+    let g = index_sources(&[("ui/api.ts", api), ("ui/App.tsx", app), ("electron/main.ts", main), ("src/main.rs", commands)], &[]).unwrap();
+    let requests: Vec<(String, String)> =
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| (e.from.clone(), e.to.clone())).collect();
+    let has = |from: &str, to: &str| requests.iter().any(|(f, t)| f.ends_with(from) && t == to);
+    assert!(has("App > open", "endpoint:tauri:open_workspace"), "a name through two wrappers: {requests:#?}");
+    assert!(has("App > refresh", "endpoint:tauri:refs"), "`await f<T>(x)` is a call of f");
+    assert!(has("App > ping", "endpoint:ipc:main:ping"), "an IPC channel through a wrapper");
+    assert!(has("App > books", "endpoint:http:GET /api/books"), "a template URL through a wrapper");
+    assert!(has("App > books", "endpoint:http:POST /v1/orders"), "a concatenated URL through a wrapper");
+    assert!(!requests.iter().any(|(_, t)| t.contains("{?}") || t.contains("{path}")), "no placeholder routes once callers are known");
+    assert!(has("App > twice", "endpoint:http:GET /a/x") && has("App > twice", "endpoint:http:GET /b/x"), "one caller of two requests keeps both");
+    assert!(has("api.ts:fixed", "endpoint:http:GET /fixed") && !requests.iter().any(|(_, t)| t.ends_with("/other")), "a local shadows the parameter");
+    assert!(!requests.iter().any(|(_, t)| t.contains("wrong")), "an erased `this` parameter takes no argument");
+}
+
+#[test]
+fn reclassified_kinds_are_not_lifecycles() {
+    let code = r#"
+pub enum NodeKind { Function, Endpoint, Ui }
+pub enum Phase { Open, Review, Closed }
+pub enum Color { Red, Green, Blue }
+pub struct Node { pub kind: NodeKind }
+pub struct Doc { pub phase: Phase }
+pub struct Paint { pub color: Color }
+impl Node {
+    pub fn new() -> Self { Self { kind: NodeKind::Function } }
+    pub fn mark(&mut self) { self.kind = NodeKind::Ui; self.kind = NodeKind::Endpoint; }
+}
+impl Doc {
+    pub fn new() -> Self { Self { phase: Phase::Open } }
+    pub fn close(&mut self) { if self.phase == Phase::Review { self.phase = Phase::Closed; } }
+}
+impl Paint {
+    pub fn new() -> Self { Self { color: Color::Red } }
+    pub fn tint(&mut self) { self.color = Color::Green; }
+}
+"#;
+    let g = index_sources(&[("src/model.rs", code)], &[]).unwrap();
+    let lifecycle = |name: &str| g.state_machines.iter().find(|m| m.name == name).map(|m| m.lifecycle);
+    assert_eq!(lifecycle("NodeKind"), Some(false), "a kind stays a value kind however often it is reset");
+    assert_eq!(lifecycle("Phase"), Some(true), "one update guarded by a prior state is a step");
+    assert_eq!(lifecycle("Color"), Some(false), "a single unguarded overwrite is not a lifecycle");
+}
+
+#[test]
+fn methods_of_one_name_in_one_file_are_separate_functions() {
+    let code = r#"
+pub enum OrderState { Open, Closed }
+pub enum TicketState { Open, Closed }
+pub struct Order { pub state: OrderState }
+pub struct Ticket { pub state: TicketState }
+impl Order {
+    pub fn close(&mut self) { if self.state == OrderState::Open { self.state = OrderState::Closed; } }
+}
+impl Ticket {
+    pub fn close(&mut self) { if self.state == TicketState::Open { self.state = TicketState::Closed; } }
+}
+pub fn close_order(o: &mut Order) { o.close(); }
+"#;
+    let g = index_sources(&[("src/model.rs", code)], &[]).unwrap();
+    let writes = |f: &str, d: &str| g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Writes && e.from == f && e.to.ends_with(d));
+    assert!(writes("fn:src/model.rs:Order.close", "OrderState"));
+    assert!(writes("fn:src/model.rs:Ticket.close", "TicketState"));
+    assert!(!writes("fn:src/model.rs:Order.close", "TicketState"), "one method does not take the other's writes");
+    let order = g.state_machines.iter().find(|m| m.name == "OrderState").unwrap();
+    assert!(order.transitions.iter().all(|t| t.trigger == "close" && t.function == "fn:src/model.rs:Order.close"), "the trigger stays the bare name");
+    assert!(
+        g.edges
+            .iter()
+            .any(|e| e.kind == marco_graph::EdgeKind::Calls && e.from == "fn:src/model.rs:close_order" && e.to == "fn:src/model.rs:Order.close")
+    );
+}
+
+#[test]
+fn recordset_columns_take_the_fields_the_caller_serializes() {
+    let schema = "CREATE TYPE job_state AS ENUM ('created', 'active', 'completed');\nCREATE TABLE job (id int, name text, state job_state NOT NULL DEFAULT 'created');\n";
+    let plans = r#"
+export function insertJobs(schema: string) {
+  return `INSERT INTO job (name, state)
+    SELECT j.name, COALESCE(j.state, 'created')
+    FROM json_to_recordset($2::json) AS k (state text), json_to_recordset($1::json) AS j (name text, state text)`
+}
+export function start() { return "UPDATE job SET state = 'active' WHERE state = 'created'" }
+export function finish() { return "UPDATE job SET state = 'completed' WHERE state = 'active'" }
+"#;
+    let caller = r#"
+import * as plans from './plans'
+export function build(schema: string, bridge: boolean) {
+  const jobs: unknown[] = []
+  jobs.push({ name: 'a' })
+  const other = () => { const jobs: unknown[] = []; jobs.push({ name: 'c', state: 'active' }); return jobs }
+  ;[1].forEach(() => { if (bridge) jobs.push({ name: 'b', state: 'completed' }); const inner = () => { const jobs = [] } })
+  return { text: plans.insertJobs(schema), values: [JSON.stringify(jobs)] }
+}
+"#;
+    let g = index_sources(&[("migrations/1.sql", schema), ("src/plans.ts", plans), ("src/caller.ts", caller)], &[]).unwrap();
+    let names: Vec<_> = g
+        .state_machines
+        .iter()
+        .map(|m| (m.name.clone(), m.transitions.iter().map(|t| (t.trigger.clone(), t.to.clone())).collect::<Vec<_>>()))
+        .collect();
+    let m = g.state_machines.iter().find(|m| m.name == "job.state").unwrap_or_else(|| panic!("{names:?}"));
+    let insert = m.transitions.iter().find(|t| t.trigger == "insertJobs").expect("the insert");
+    let mut to = insert.to.clone();
+    to.sort();
+    assert_eq!(to, vec!["completed", "created"], "`j.state` from `j`'s fields, and COALESCE's fallback; not a push onto another `jobs`");
+    assert!(initial(m).contains(&"completed"), "fields of records the caller builds are where new rows start");
+}
+
+#[test]
+fn go_typed_constants_and_struct_fields_make_a_machine() {
+    let models = r#"
+package models
+
+type StatusValue string
+
+const (
+	StatusPending StatusValue = "pending"
+	StatusRunning StatusValue = "running"
+	StatusSuccess StatusValue = "success"
+	StatusFailure StatusValue = "failure"
+	StatusKilled  StatusValue = "killed"
+)
+
+type Kind int
+
+const (
+	KindA Kind = iota
+	KindB
+)
+
+type Step struct {
+	ID    int64
+	State StatusValue
+}
+"#;
+    let pipeline = r#"
+package pipeline
+
+import "example.com/app/models"
+
+func New() *models.Step {
+	return &models.Step{State: models.StatusPending}
+}
+
+func (r *Runner) Start(step *models.Step) {
+	if step.State != models.StatusPending {
+		return
+	}
+	step.State = models.StatusRunning
+}
+
+func Finish(step *models.Step, err error) {
+	switch step.State {
+	case models.StatusRunning:
+		state := models.StatusSuccess
+		if err != nil {
+			state = models.StatusFailure
+		}
+		step.State = state
+	}
+}
+
+func Kill(step *models.Step) {
+	if step.State == models.StatusPending || step.State == models.StatusRunning {
+		step.State = models.StatusValue("killed")
+	}
+}
+
+func Reset(step *models.Step, v models.StatusValue) {
+	step.State = v
+}
+"#;
+    let g = index_sources(&[("models/step.go", models), ("pipeline/run.go", pipeline), ("pipeline/run_test.go", pipeline)], &[]).unwrap();
+    let m = machine(&g, "StatusValue");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let states: Vec<String> = m.states.iter().map(|s| s.value.clone()).collect();
+    assert_eq!(states, v(&["pending", "running", "success", "failure", "killed"]), "string constants give their stored values");
+    let pair = |trigger: &str| {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == trigger).collect();
+        assert_eq!(ts.len(), 1, "{trigger}: one write, tests skipped");
+        (ts[0].from.clone(), ts[0].to.clone())
+    };
+    assert_eq!(pair("New"), (v(&[]), v(&["pending"])), "a composite literal creates");
+    assert_eq!(pair("Start"), (v(&["pending"]), v(&["running"])), "an early return leaves only the other states");
+    assert_eq!(pair("Finish"), (v(&["running"]), v(&["success", "failure"])), "a switch case, and a local's last binding");
+    assert_eq!(pair("Kill"), (v(&["pending", "running"]), v(&["killed"])), "`||` of checks, and a conversion");
+    assert_eq!(pair("Reset"), (v(&["*"]), v(&["*"])), "a parameter cannot be followed");
+    assert!(g.state_machines.iter().all(|m| m.name != "Kind"), "a type no field holds is not a machine");
+}
+
+#[test]
+fn go_follows_packages_callers_and_values_built_in_place() {
+    let model = r#"
+package model
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+	Blocked Status = "blocked"
+	Killed  Status = "killed"
+	Done    Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+"#;
+    let report = r#"
+package report
+
+type Job struct {
+	Status string
+}
+
+func Summary(s string) *Job {
+	return &Job{Status: s}
+}
+"#;
+    let jobs = r#"
+package jobs
+
+import "example.com/app/model"
+
+func Build(blocked bool) *model.Job {
+	job := &model.Job{Status: model.Pending}
+	if blocked {
+		job.Status = model.Blocked
+	}
+	return job
+}
+
+func Saved(store Store) {
+	job := &model.Job{Status: model.Pending}
+	store.Save(job)
+	job.Status = model.Running
+}
+
+func markRunning(job model.Job) {
+	job.Status = model.Running
+}
+
+func kill(job *model.Job, state model.Status) {
+	job.Status = state
+}
+
+func Start(job *model.Job) {
+	if job.Status == model.Pending {
+		markRunning(*job)
+	}
+}
+
+func Cancel(job *model.Job, quiet bool) {
+	if job.Status != model.Pending && job.Status != model.Running {
+		return
+	}
+	state := model.Killed
+	if quiet {
+		state = model.Done
+	}
+	kill(job, state)
+}
+
+func Step(job *model.Job) {
+	switch job.Status {
+	case model.Pending:
+		job.Status = model.Running
+		if job.Status == model.Running {
+			job.Status = model.Done
+		}
+	case model.Running:
+	default:
+		return
+	}
+	job.Status = model.Killed
+}
+
+func Copy(dst *Other, src *model.Job) {
+	dst.Status = src.Status
+}
+"#;
+    let g = index_sources(&[("model/job.go", model), ("report/report.go", report), ("jobs/jobs.go", jobs)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let pairs = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    assert!(pairs("Summary").is_empty(), "report.Job is not model.Job");
+    assert!(pairs("Copy").is_empty(), "a struct of unknown type with a value that is not a state");
+    assert_eq!(pairs("Build"), vec![(v(&[]), v(&["pending"])), (v(&[]), v(&["blocked"]))], "set while the value is still being built");
+    assert_eq!(pairs("Saved")[1], (v(&["*"]), v(&["running"])), "once handed to a call, it is an update");
+    assert_eq!(pairs("markRunning"), vec![(v(&["pending"]), v(&["running"]))], "the check at the call site, on the argument's field");
+    assert_eq!(pairs("kill"), vec![(v(&["pending", "running"]), v(&["killed", "done"]))], "the values the caller passes");
+    let step = pairs("Step");
+    assert_eq!(step[0], (v(&["pending"]), v(&["running"])));
+    assert_eq!(step[1], (v(&["pending"]), v(&["done"])), "a check after a write here says nothing of the stored state");
+    assert_eq!(step[2], (v(&["pending", "running"]), v(&["killed"])), "the cases that leave a switch whose default returns");
+}
+
+#[test]
+fn go_scopes_closures_fallthrough_and_aliased_packages() {
+    let p = r#"
+package p
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+	Done    Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+
+func Shadow(j *Job) {
+	Done := Pending
+	j.Status = Done
+}
+
+func Closure(j *Job) {
+	state := Pending
+	later := func() { state = Done }
+	_ = later
+	j.Status = state
+}
+
+func Block(j *Job, ok bool) {
+	state := Pending
+	if ok {
+		state := Running
+		_ = state
+	}
+	j.Status = state
+}
+
+func Fall(j *Job) {
+	switch j.Status {
+	case Pending:
+		fallthrough
+	case Running:
+		j.Status = Done
+	}
+}
+
+func Init(j *Job) {
+	if j.Status = Running; j.Status != Running {
+		return
+	}
+	j.Status = Done
+}
+
+func Set(j *Job, state Status) {
+	j.Status = state
+}
+
+func Local(j *Job) {
+	Set(j, Pending)
+}
+"#;
+    let q = r#"
+package q
+
+type Status string
+
+const (
+	A Status = "a"
+	B Status = "b"
+)
+"#;
+    let client = r#"
+package client
+
+import alias "example.com/app/p"
+
+func Use(j *alias.Job) {
+	alias.Set(j, alias.Done)
+}
+"#;
+    let g = index_sources(&[("p/status.go", p), ("q/status.go", q), ("client/client.go", client)], &[]).unwrap();
+    let m =
+        g.state_machines.iter().find(|m| m.name == "Status" && m.states.iter().any(|s| s.value == "pending")).expect("p.Status, despite q.Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    assert_eq!(pair("Shadow").1, v(&["pending"]), "a local shadows the constant");
+    assert_eq!(pair("Closure").1, v(&["*"]), "a closure may reassign the local");
+    assert_eq!(pair("Block").1, v(&["pending"]), "a declaration in an inner block is another variable");
+    assert_eq!(pair("Fall").0, v(&["pending", "running"]), "a case falls through into the write");
+    assert_eq!(pair("Init").0, v(&["*"]), "the initializer writes before the check");
+    assert_eq!(pair("Set").1, v(&["pending", "done"]), "a caller importing the package under an alias");
+}
+
+#[test]
+fn go_routes_reach_the_writes_through_calls() {
+    let model = r#"
+package model
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+)
+
+type Job struct {
+	Status Status
+}
+
+func (j *Job) Start() {
+	j.Status = Running
+}
+"#;
+    let api = r#"
+package api
+
+import (
+	"github.com/gin-gonic/gin"
+	"example.com/app/model"
+)
+
+func StartJob(c *gin.Context) {
+	job := load(c)
+	job.Start()
+}
+
+func load(c *gin.Context) *model.Job {
+	return &model.Job{Status: model.Pending}
+}
+"#;
+    let router = r#"
+package router
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"example.com/app/api"
+)
+
+func Load(e *gin.Engine, mux *http.ServeMux) {
+	base := e.Group("/api")
+	jobs := base.Group("/jobs/:id")
+	{
+		jobs.POST("/start", auth, api.StartJob)
+	}
+	mux.HandleFunc("POST /jobs/{id}/start", api.StartJob)
+	e.GET("/health", func(c *gin.Context) {})
+}
+"#;
+    let g = index_sources(&[("model/job.go", model), ("api/jobs.go", api), ("router/router.go", router)], &[]).unwrap();
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:POST /api/jobs/:id/start"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:POST /jobs/:id/start"), "Go 1.22 pattern");
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("POST /api/jobs/:id/start", "api/jobs.go:StartJob"));
+    assert!(edge("api/jobs.go:StartJob", "model/job.go:Job.Start"), "a method of the receiver's type");
+    assert!(g.edges.iter().any(|e| e.from.ends_with("model/job.go:Job.Start") && format!("{:?}", e.kind) == "Writes"));
+}
+
+#[test]
+fn go_root_packages_scoped_prefixes_and_handler_positions() {
+    let root = r#"
+package demo
+
+type Status string
+
+const (
+	Ready Status = "ready"
+	Done  Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+
+func Set(j *Job, s Status) {
+	j.Status = s
+}
+
+func Local(j *Job) {
+	Set(j, Ready)
+}
+
+func (j *Job) Finish() {
+	j.Status = Done
+}
+"#;
+    let worker = r#"
+package worker
+
+import d "example.com/demo"
+
+func Run(j *d.Job) {
+	d.Set(j, d.Done)
+}
+"#;
+    let routes = r#"
+package api
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/go-chi/chi/v5"
+	d "example.com/demo"
+)
+
+func finish(c *gin.Context) {
+	var j d.Job
+	j.Finish()
+}
+
+func other(w http.ResponseWriter, r *http.Request) {
+	var j d.Job
+	j.Finish()
+}
+
+func Register(r, e2 *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
+	api := r.Group("/public")
+	{
+		api := r.Group("/private")
+		_ = api
+	}
+	api.GET("/items", finish)
+	later := func() {
+		api.POST("/later", finish)
+	}
+	later()
+	moved := e2.Group("/old")
+	register := func() { moved.GET("/moved", finish) }
+	moved = e2.Group("/new")
+	register()
+	root.Route("/v1", func(sub chi.Router) {
+		side.Get("/health", other)
+		sub.Get("/ping", other)
+	})
+	finish := other
+	mux.HandleFunc("/shadow", finish)
+}
+"#;
+    let echo = r#"
+package web
+
+import (
+	"github.com/labstack/echo/v4"
+	d "example.com/demo"
+)
+
+func handler(c echo.Context) error {
+	var j d.Job
+	j.Finish()
+	return nil
+}
+
+func middleware(next echo.HandlerFunc) echo.HandlerFunc { return next }
+
+func Register(e *echo.Echo) {
+	e.GET("/items", handler, middleware)
+}
+"#;
+    let g = index_sources(
+        &[
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+            ("status.go", root),
+            ("worker/run.go", worker),
+            ("api/routes.go", routes),
+            ("web/routes.go", echo),
+        ],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "Status");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["ready".to_string(), "done".to_string()], "a caller importing a root package");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    for id in ["endpoint:http:GET /public/items", "endpoint:http:POST /public/later", "endpoint:http:GET /health", "endpoint:http:GET /v1/ping"] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    assert!(!ids.iter().any(|i| i.ends_with("/shadow")), "a local function value is not the declaration of its name");
+    assert!(!ids.iter().any(|i| i.ends_with("/old/moved")), "a captured router reassigned later has no one prefix");
+    let serves = |from: &str, to: &str| g.edges.iter().any(|e| e.from == from && e.to.ends_with(to));
+    assert!(serves("endpoint:http:GET /items", "web/routes.go:handler"), "echo's handler comes before its middleware");
+}
+
+#[test]
+fn go_an_external_package_of_the_same_name_leaves_callers_unknown() {
+    let root = r#"
+package status
+
+type Value string
+
+const (
+	Ready Value = "ready"
+	Done  Value = "done"
+)
+
+type Job struct {
+	State Value
+}
+
+func Set(j *Job, v Value) {
+	j.State = v
+}
+
+func Local(j *Job) {
+	Set(j, Ready)
+}
+"#;
+    let api = r#"
+package api
+
+import external "example.org/dependency/status"
+
+func Run(j *external.Job) {
+	external.Set(j, external.Other)
+}
+"#;
+    let g = index_sources(&[("status.go", root), ("api/run.go", api)], &[]).unwrap();
+    let m = machine(&g, "Value");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["*".to_string()], "without go.mod, the import may or may not be this package");
+    let g = index_sources(
+        &[("go.mod", "module example.com/app\n"), ("status.go", root), ("model/model.go", "package model\n"), ("api/run.go", api)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "Value");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["ready".to_string()], "go.mod shows the import is another module");
+}
+
+#[test]
+fn route_triggers_keep_their_path_in_labels() {
+    assert_eq!(crate::export::mermaid_label("POST /orders/:id/pay, mutation:x"), "POST /orders/{id}/pay, mutation x");
+    assert_eq!(crate::export::mermaid_label("GET /a/:b_c"), "GET /a/{b_c}");
+}

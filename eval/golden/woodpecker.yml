@@ -1,0 +1,44 @@
+repo: woodpecker
+commit: 0ef6329498017155b2fa859783892c0080c1b420
+notes: "Source: https://github.com/woodpecker-ci/woodpecker, Apache-2.0. Scope: model.StatusValue (server/model/const.go), a string type held by Pipeline.Status, Workflow.State and Step.State; one machine over all three holders. Written from source review before running marco. A prior state is the stored state of the row when the write runs, or none when the row is being built: Create sets created, setApprovalState blocked and createNewOutOfOld pending before the row is inserted, and workflowsFromPipelineBuilder builds workflows and steps pending, or blocked under a blocked pipeline. Writes made one after another in a function share the stored prior state. Priors that callers establish are followed: rpc Init moves the pipeline to running only when it is pending, and its workflow passes checkWorkflowState (pending or running; workflows are never created); Done also requires pending or running workflows, and the pipeline is then running, or killed by Cancel; UpdateToStatusPending is reached from Create (created) and Approve (blocked in the store); UpdateToStatusError from Create (created or blocked), Approve (blocked) and Restart (the new pipeline, stored pending); UpdateToStatusKilled from Cancel, which admits running, pending and blocked pipelines and writes killed or canceled. UpdateStepToStatusSkipped takes its state from its callers: Cancel writes canceled over pending steps and skipped over blocked ones, and completeChildrenIfParentCompleted writes killed over pending or running ones; its daemon branch then writes success over a step that had started. Computed values: WorkflowStatus and PipelineStatus merge from success, and the states left when nothing is running (success, failure, killed, skipped, canceled) merge to success, failure or killed."
+machines:
+  - name: "StatusValue"
+    states: ["skipped", "pending", "running", "success", "failure", "killed", "canceled", "error", "blocked", "declined", "created"]
+    initial: ["created", "blocked", "pending"]
+    transitions:
+      # Pipeline.Status
+      - {from: [], to: ["created"], trigger: "Create", write: {file: "server/pipeline/create.go", line: 66}}
+      - {from: [], to: ["blocked"], trigger: "setApprovalState", write: {file: "server/pipeline/gated.go", line: 29}}
+      - {from: ["blocked"], to: ["pending"], trigger: "Approve", write: {file: "server/pipeline/approve.go", line: 58}}
+      - {from: ["pending"], to: ["running"], trigger: "UpdateToStatusRunning", write: {file: "server/pipeline/pipeline_status.go", line: 38}}
+      - {from: ["blocked", "created"], to: ["pending"], trigger: "UpdateToStatusPending", write: {file: "server/pipeline/pipeline_status.go", line: 48}}
+      - {from: ["blocked"], to: ["declined"], trigger: "UpdateToStatusDeclined", write: {file: "server/pipeline/pipeline_status.go", line: 54}}
+      - {from: ["running", "killed"], to: ["success", "failure", "killed"], trigger: "UpdateStatusToDone", write: {file: "server/pipeline/pipeline_status.go", line: 60}}
+      - {from: ["pending", "blocked", "created"], to: ["error"], trigger: "UpdateToStatusError", write: {file: "server/pipeline/pipeline_status.go", line: 67}}
+      - {from: ["pending", "running", "blocked"], to: ["killed", "canceled"], trigger: "UpdateToStatusKilled", write: {file: "server/pipeline/pipeline_status.go", line: 74}}
+      - {from: [], to: ["pending"], trigger: "createNewOutOfOld", write: {file: "server/pipeline/restart.go", line: 152}}
+      # Workflow.State
+      - {from: [], to: ["pending"], trigger: "workflowsFromPipelineBuilder", write: {file: "server/pipeline/items.go", line: 281}}
+      - {from: [], to: ["blocked"], trigger: "workflowsFromPipelineBuilder", write: {file: "server/pipeline/items.go", line: 288}}
+      - {from: ["pending", "running"], to: ["running"], trigger: "UpdateWorkflowStatusToRunning", write: {file: "server/pipeline/workflow_status.go", line: 38}}
+      - {from: ["pending", "blocked"], to: ["skipped"], trigger: "UpdateWorkflowToStatusSkipped", write: {file: "server/pipeline/workflow_status.go", line: 43}}
+      - {from: ["pending", "running"], to: ["skipped"], trigger: "UpdateWorkflowStatusToDone", write: {file: "server/pipeline/workflow_status.go", line: 51}}
+      - {from: ["pending", "running"], to: ["success", "failure", "killed"], trigger: "UpdateWorkflowStatusToDone", write: {file: "server/pipeline/workflow_status.go", line: 53}}
+      - {from: ["pending", "running"], to: ["failure"], trigger: "UpdateWorkflowStatusToDone", write: {file: "server/pipeline/workflow_status.go", line: 56}}
+      - {from: ["pending", "running"], to: ["killed"], trigger: "UpdateWorkflowStatusToDone", write: {file: "server/pipeline/workflow_status.go", line: 59}}
+      - {from: ["blocked"], to: ["declined"], trigger: "Decline", write: {file: "server/pipeline/decline.go", line: 52}}
+      # Step.State
+      - {from: [], to: ["pending"], trigger: "workflowsFromPipelineBuilder", write: {file: "server/pipeline/items.go", line: 301}}
+      - {from: [], to: ["blocked"], trigger: "workflowsFromPipelineBuilder", write: {file: "server/pipeline/items.go", line: 308}}
+      - {from: ["blocked"], to: ["declined"], trigger: "Decline", write: {file: "server/pipeline/decline.go", line: 58}}
+      - {from: ["pending"], to: ["skipped"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 39}}
+      - {from: ["pending"], to: ["running"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 48}}
+      - {from: ["pending"], to: ["success"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 65}}
+      - {from: ["pending"], to: ["failure"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 67}}
+      - {from: ["running"], to: ["success"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 86}}
+      - {from: ["running"], to: ["failure"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 88}}
+      - {from: ["pending", "running"], to: ["killed"], trigger: "CalcStepStatus", write: {file: "server/pipeline/step_status.go", line: 102}}
+      - {from: ["pending"], to: ["canceled"], trigger: "UpdateStepToStatusSkipped", write: {file: "server/pipeline/step_status.go", line: 155}}
+      - {from: ["blocked"], to: ["skipped"], trigger: "UpdateStepToStatusSkipped", write: {file: "server/pipeline/step_status.go", line: 155}}
+      - {from: ["pending", "running"], to: ["killed"], trigger: "UpdateStepToStatusSkipped", write: {file: "server/pipeline/step_status.go", line: 155}}
+      - {from: ["pending", "running"], to: ["success"], trigger: "UpdateStepToStatusSkipped", write: {file: "server/pipeline/step_status.go", line: 157}}
