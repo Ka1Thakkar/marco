@@ -330,6 +330,9 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .toggles .settings .btn { display: inline-flex; }
 .toggles .settings .adot { width: 22px; height: 22px; border-radius: 50%; background: var(--c); display: grid; place-items: center; }
 .toggles .settings .adot[data-accent=""] { width: auto; border-radius: 11px; color: var(--muted); background: none; }
+.settings .check { display: flex; gap: 10px; align-items: flex-start; padding: 2px 14px 8px; cursor: pointer; }
+.settings .check input { margin: 2px 0 0; accent-color: var(--accent); }
+.settings .check small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .settings h5 small { color: var(--faint); font-weight: 400; margin-left: 4px; }
 .settings .accents { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 14px 4px; }
 .adot { width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--line); background: var(--c); padding: 0; position: relative; display: grid; place-items: center; font-size: 0; cursor: pointer; }

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { invoke } from "./api";
 import { useAppearance } from "./appearance";
-import { edited, nextRun, type Pending } from "./autoindex";
+import { changeKey, edited, live, liveComparison, nextRun, type Pending } from "./autoindex";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
 import { FlowView } from "./FlowView";
@@ -16,7 +16,7 @@ import { SourcePane } from "./SourcePane";
 import { storage } from "./storage";
 import { useStore, type AppState, type PaneName } from "./store";
 import { ProjectMenu, Toolbar } from "./Toolbar";
-import type { Comparison, Graph } from "./types";
+import type { Change, Comparison, Graph } from "./types";
 import {
   choicesAt,
   edgeSteps,
@@ -40,26 +40,26 @@ export function App() {
     model?.machines.find((m) => m.name === s.machine) ??
     model?.machines.find((m) => m.lifecycle) ??
     model?.machines[0];
-  /** Show a folder's dataset; true when it is now shown. `refresh` keeps the
-   * view, for the folder already shown. */
+  /** Show a folder's dataset; the graph when it is now shown. `refresh` keeps
+   * the view, for the folder already shown. */
   async function load(
     command: string,
     args?: Record<string, unknown>,
     refresh = false,
-  ): Promise<boolean> {
+  ): Promise<Graph | null> {
     const n = ++loads.current;
     patch({ busy: refresh ? "Updating…" : "Indexing…", error: null });
     try {
-      const graph = await invoke<Graph>(command, args);
-      if (n !== loads.current) return false;
-      dispatch({ type: refresh ? "refresh" : "workspace", graph: normalize(graph) });
+      const graph = normalize(await invoke<Graph>(command, args));
+      if (n !== loads.current) return null;
+      dispatch({ type: refresh ? "refresh" : "workspace", graph });
       const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
       if (n === loads.current) patch({ refs });
       void refreshProjects();
-      return n === loads.current;
+      return n === loads.current ? graph : null;
     } catch (e) {
       if (n === loads.current) patch({ error: String(e), busy: null });
-      return false;
+      return null;
     }
   }
   async function open() {
@@ -101,9 +101,14 @@ export function App() {
     if (!auto) cancelAuto();
     lastRun.current = Date.now();
     running.current = kind;
+    // What following compares with: the graph before the first edit it saw.
+    const before = live(s) ?? (s.dataset && liveComparison(s.dataset, new Date())),
+      shown = live(s) ? (model?.changes ?? []) : [];
     try {
-      if (!(await load("open_workspace", { path, reindex: true }, true))) return;
+      const graph = await load("open_workspace", { path, reindex: true }, true);
+      if (!graph) return;
       if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
+      else if (auto && s.follow && before) follow(graph, before, shown);
     } finally {
       if (running.current === kind) {
         running.current = null;
@@ -111,6 +116,24 @@ export function App() {
       }
     }
   }
+  /** Compare the new graph with the one before the edits; when a state machine
+   * changed, show the comparison and go to the newest change. */
+  function follow(graph: Graph, comparison: Comparison, shown: Change[]) {
+    const changes = buildModel({ ...graph, compare: comparison }, "compare").changes,
+      seen = new Set(shown.map(changeKey)),
+      i = changes.findIndex((c) => !seen.has(changeKey(c)));
+    if (i < 0) return;
+    dispatch({ type: "compare", comparison });
+    following.current = i;
+  }
+  // Go to the change once Compare shows the new comparison.
+  const following = useRef<number | null>(null);
+  useEffect(() => {
+    if (following.current === null || s.mode !== "compare") return;
+    const i = following.current;
+    following.current = null;
+    change(i);
+  }, [model]);
   // Edits to the shown folder index it again, on the schedule in autoindex.ts.
   // An edit during another index waits for it to finish.
   const running = useRef<"auto" | "user" | null>(null),
@@ -361,9 +384,10 @@ export function App() {
       "accents",
       "imported",
       "flow",
+      "follow",
     ] as const)
       storage.set(k, s[k]);
-  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow]);
+  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow]);
   useEffect(() => {
     if (!s.playing || s.view === "flow") return;
     const timer = setInterval(() => step(1), stepDelay(s.speed));

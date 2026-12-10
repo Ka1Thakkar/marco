@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
-import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, edited, nextRun } from "./autoindex";
+import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, nextRun } from "./autoindex";
 import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
@@ -271,5 +271,25 @@ describe("automatic reindex", () => {
     let p = edited(null, 100_000);
     for (let t = 100_000; t < 130_000; t += 200) p = edited(p, t);
     expect(nextRun(p, 0)).toBe(100_000 + MAX_WAIT_MS);
+  });
+});
+
+describe("following changes", () => {
+  const g = { compare: { baseRef: { kind: "branch" } } } as unknown as Graph;
+  it("compares with the graph before the edits, without its old comparison", () => {
+    const c = liveComparison(g, new Date(2026, 0, 1, 9, 5));
+    expect(c.base.compare).toBeUndefined();
+    expect(c.head).toBe("self");
+    expect(live({ mode: "compare", dataset: { ...g, compare: c } })).toBe(c);
+  });
+  it("is not a Git comparison, nor Explore", () => {
+    const c = liveComparison(g, new Date());
+    expect(live({ mode: "compare", dataset: g })).toBeNull();
+    expect(live({ mode: "explore", dataset: { ...g, compare: c } })).toBeNull();
+  });
+  it("knows a change it showed before", () => {
+    const a = { m: "Order", kind: "add", text: "+ refunded", target: null } as const;
+    expect(changeKey(a)).toBe(changeKey({ ...a, target: { state: "refunded" } }));
+    expect(changeKey(a)).not.toBe(changeKey({ ...a, m: "Job" }));
   });
 });

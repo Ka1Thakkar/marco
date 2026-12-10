@@ -304,6 +304,8 @@ try {
   await page.locator(".ksheet").waitFor({ state: "detached" });
   await page.keyboard.press(`${modifier}+,`);
   await page.setViewportSize({ width: 320, height: 360 });
+  await page.locator("[data-appearance]").click();
+  assert.ok(await page.locator("[data-follow]").isChecked(), "following changes is on by default");
   for (const tab of ["[data-appearance]", "[data-keys]"]) {
     await page.locator(tab).click();
     assert.ok(await page.locator(".ksheet").evaluate(el => { const r = el.getBoundingClientRect(); return r.x >= 0 && r.y >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth; }));

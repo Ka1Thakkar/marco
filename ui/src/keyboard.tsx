@@ -114,7 +114,7 @@ export function ShortcutSheet({
             <Icon name="close" />
           </button>
         </div>
-        <div className="settings-tabs"><button data-appearance onClick={() => patch({ keys: false, rec: null, conflict: null })} aria-pressed={!s.keys}>Appearance</button><button data-keys onClick={() => patch({ keys: true })} aria-pressed={s.keys}>Keyboard shortcuts</button></div>
+        <div className="settings-tabs"><button data-appearance onClick={() => patch({ keys: false, rec: null, conflict: null })} aria-pressed={!s.keys}>General</button><button data-keys onClick={() => patch({ keys: true })} aria-pressed={s.keys}>Keyboard shortcuts</button></div>
         {!s.keys ? <div className="kbody"><AppearancePanel /></div> : <>
         {s.kprob && <div className="prob">{s.kprob}</div>}
         <div className="kbody">

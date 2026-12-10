@@ -96,6 +96,19 @@ export function AppearancePanel() {
   }
   return (
     <div className="settings">
+      <h5>Live updates</h5>
+      <label className="check">
+        <input
+          type="checkbox"
+          data-follow
+          checked={s.follow}
+          onChange={(e) => patch({ follow: e.target.checked })}
+        />
+        <span>
+          Follow changes
+          <small>When files change, show what changed in the state machines and go to it.</small>
+        </span>
+      </label>
       <h5>Mode</h5>
       <div className="modes">
         {["system", "light", "dark"].map((mode) => (

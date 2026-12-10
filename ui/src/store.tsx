@@ -72,6 +72,8 @@ export interface AppState {
   speed: number;
   /** In compare mode, fade everything that did not change. */
   fadeSame: boolean;
+  /** After an automatic update, compare with before the edits and go to the newest change. */
+  follow: boolean;
   ci: number | null;
 }
 export function initialState(): AppState {
@@ -117,6 +119,7 @@ export function initialState(): AppState {
     playing: false,
     speed: 1,
     fadeSame: false,
+    follow: storage.get("follow", true),
     ci: null,
   };
 }

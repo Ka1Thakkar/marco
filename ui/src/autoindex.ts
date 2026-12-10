@@ -1,3 +1,5 @@
+import type { Change, Comparison, Graph } from "./types";
+
 /** When edits to the shown folder index it again. Agents edit in bursts and
  * often for minutes, so automatic runs wait for a pause and stay apart;
  * a refresh the user asks for skips all of this. */
@@ -26,3 +28,27 @@ export function nextRun(p: Pending, lastRun: number): number {
 export function edited(p: Pending | null, now: number): Pending {
   return { first: p?.first ?? now, last: now };
 }
+
+/** Following changes compares with the graph from before the edits. */
+const LIVE = "live";
+
+/** The comparison following shows, from `base` (the graph before the edits)
+ * to the folder as it is now. */
+export function liveComparison(base: Graph, since: Date): Comparison {
+  const time = since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return {
+    base: { ...base, compare: undefined },
+    head: "self",
+    baseRef: { name: `Before ${time}`, kind: LIVE },
+    headRef: { name: "Now", kind: LIVE },
+  };
+}
+
+/** The comparison following shows, while Compare shows it. */
+export function live(s: { mode: string; dataset: Graph | null }): Comparison | null {
+  const c = s.dataset?.compare;
+  return s.mode === "compare" && c?.baseRef.kind === LIVE ? c : null;
+}
+
+/** Changes are the same change across updates when they say the same thing. */
+export const changeKey = (c: Change) => `${c.m}\n${c.kind}\n${c.text}`;
