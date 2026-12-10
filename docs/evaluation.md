@@ -490,7 +490,7 @@ Zig is the fifth adapter (`crates/marco-engine/src/zig/`). A domain is an enum w
 * **Writes.** Field assignments, and struct initializers (`Job{ .. }`, or `.{ .. }` typed by its declaration or return type), which are creations.
 * **Values.** A tag (`.done`, `State.done`), either arm of an `if`, the reachable arms of a `switch`, or a local: every binding of it before the write.
 * **Owners.** From a parameter's or local's type, including `*Self` and `*@This()`. Otherwise by a field name unique to one enum, when the value is one of its tags.
-* **Priors.** The enclosing `if`/`else` (`==`, `!=`, `and`, `or`, `!`), `switch` arms with `else`, early exits (`return`, `unreachable`, `break`, `continue`), and `assert(cond)` before the write. A write earlier in the same block is the prior instead. `f = switch (f) { .a => .b, else => unreachable }` takes the arms that run.
+* **Priors.** The enclosing `if`/`else` (`==`, `!=`, `and`, `or`, `!`), `switch` arms with `else`, early exits (`return`, `unreachable`, `break`, `continue`), and `assert(cond)` before the write. A write earlier in the same block is the prior instead. `f = switch (f) { .a => .b, .c => .d, else => unreachable }` gives one transition per arm that runs. Two structs of one name (`a/Job.zig`, `b/Job.zig`) each keep their own enum, and a receiver typed `*jobs.Job` resolves through the import.
 * **Flow.** Routes of http.zig (`router.post("/path", handler, .{})`), tokamak and zap (`handle_func_unbound`), and calls between functions, resolved across files through `@import`.
 
 ### tigerbeetle: a Zig golden from source review

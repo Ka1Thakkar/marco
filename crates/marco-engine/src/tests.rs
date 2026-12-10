@@ -4404,9 +4404,31 @@ fn exit(server: *@This()) void {
 "#;
     let g = index_sources(&[("src/Server.zig", src)], &[]).unwrap();
     let m = machine(&g, "Status");
-    let t = m.transitions.iter().find(|t| t.trigger == "exit").expect("exit");
-    assert_eq!(
-        (t.from.clone(), t.to.clone()),
-        (vec!["initialized".to_string(), "shutdown".into()], vec!["exiting_success".to_string(), "exiting_failure".into()])
-    );
+    let mut arms: Vec<(Vec<String>, Vec<String>)> =
+        m.transitions.iter().filter(|t| t.trigger == "exit").map(|t| (t.from.clone(), t.to.clone())).collect();
+    arms.sort();
+    let v = |s: &str| vec![s.to_string()];
+    assert_eq!(arms, [(v("initialized"), v("exiting_failure")), (v("shutdown"), v("exiting_success"))], "one transition per arm");
+}
+
+#[test]
+fn zig_same_named_file_structs_and_qualified_receivers() {
+    let a = "const State = enum { open, done };\nstate: State = .open,\npub fn close(self: *@This()) void { self.state = .done; }\n";
+    let b = "const State = enum { idle, busy };\nstate: State = .idle,\npub fn close(self: *@This()) void { self.state = .busy; }\n";
+    let entry = r#"
+const httpz = @import("httpz");
+const jobs = @import("jobs.zig");
+fn finish(job: *jobs.Job, req: *httpz.Request) void { job.close(); }
+pub fn main() void { router.post("/finish", finish, .{}); }
+"#;
+    let jobs = "const a = @import(\"a/Job.zig\");\npub const Job = struct {\n    id: u64,\n    pub fn close(self: *Job, inner: *a) void { _ = self; inner.close(); }\n};\n";
+    let g = index_sources(&[("src/a/Job.zig", a), ("src/b/Job.zig", b), ("src/jobs.zig", jobs), ("src/entry.zig", entry)], &[]).unwrap();
+    let to = |first: &str| {
+        let m = g.state_machines.iter().find(|m| m.states.iter().any(|s| s.value == first)).expect(first);
+        m.transitions.iter().map(|t| t.to.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(to("open"), [vec!["done".to_string()]], "each file struct keeps its own enum");
+    assert_eq!(to("idle"), [vec!["busy".to_string()]]);
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("src/entry.zig:finish", "src/jobs.zig:Job.close"), "`*jobs.Job` resolves through the import, among three `close` methods");
 }

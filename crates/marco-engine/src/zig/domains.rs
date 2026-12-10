@@ -100,17 +100,27 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
             holders.push((e, owner, text(name, src).to_string(), fi, n, default));
         });
     }
-    let mut held: HashMap<(&str, &str), usize> = HashMap::new();
+    // Two structs may share a name (`a/Job.zig` and `b/Job.zig`), so each holds its own enum.
+    let mut held: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
     let mut by_field: HashMap<&str, BTreeSet<usize>> = HashMap::new();
-    for (e, owner, field, ..) in &holders {
-        held.insert((owner.as_str(), field.as_str()), *e);
+    for (e, owner, field, hfi, ..) in &holders {
+        held.entry((owner.as_str(), field.as_str())).or_default().push((*e, *hfi));
         by_field.entry(field.as_str()).or_default().insert(*e);
     }
-    // The enum a write to `owner.field` belongs to; with no known owner, the only enum a field
-    // of that name holds, when the value is one of its tags.
+    // The enum a write to `owner.field` belongs to: of the structs of that name, the one whose
+    // enum the value fits, else the writer's own file's. With no known owner, the only enum a
+    // field of that name holds, when the value is one of its tags.
     let attribute = |owner: Option<&str>, field: &str, value: Node, fi: usize| -> Option<usize> {
         if let Some(o) = owner {
-            return held.get(&(o, field)).copied();
+            let found = held.get(&(o, field))?;
+            if let [(e, _)] = found.as_slice() {
+                return Some(*e);
+            }
+            let fits: Vec<&(usize, usize)> = found.iter().filter(|(e, _)| values(value, &enums[*e], &files[fi].text, 0).is_some()).collect();
+            return match fits.as_slice() {
+                [(e, _)] => Some(*e),
+                _ => found.iter().find(|(_, hfi)| *hfi == fi).map(|(e, _)| *e),
+            };
         }
         let only = by_field.get(field).filter(|s| s.len() == 1)?.first().copied()?;
         values(value, &enums[only], &files[fi].text, 0).is_some().then_some(only)
@@ -126,7 +136,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
             if let Some((left, right)) = assignment(n) {
                 let (Some(object), Some(member)) = (left.child_by_field_name("object"), left.child_by_field_name("member")) else { return };
                 let field = text(member, src).to_string();
-                let owner = value_type(object, src).map(|t| this_struct(t, object, f));
+                let owner = value_type(object, src).map(|t| this_struct(type_name(&t).to_string(), object, f));
                 if let Some(ty) = attribute(owner.as_deref(), &field, right, fi) {
                     found.push(Found { ty, field, fi, node: n, target: Some(text(left, src).to_string()), value: right });
                 }
@@ -176,16 +186,17 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         }
     }
     for w in &found {
-        let tr = transition(files, &enums[w.ty], w);
-        let d = &mut machines[w.ty];
-        if tr.initial {
-            for v in &tr.to {
-                if v != "*" && !d.initial.contains(v) {
-                    d.initial.push(v.clone());
+        for tr in transitions(files, &enums[w.ty], w) {
+            let d = &mut machines[w.ty];
+            if tr.initial {
+                for v in &tr.to {
+                    if v != "*" && !d.initial.contains(v) {
+                        d.initial.push(v.clone());
+                    }
                 }
             }
+            d.transitions.push(tr);
         }
-        d.transitions.push(tr);
     }
     let keep = |d: &Domain| !d.holders.is_empty() && !d.transitions.is_empty();
     let mut count: HashMap<String, usize> = HashMap::new();
@@ -206,9 +217,14 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         .collect()
 }
 
+/// `?*const model.State` → `model.State`.
+pub(super) fn bare(t: &str) -> &str {
+    t.trim().trim_start_matches(['?', '*']).trim_start_matches("const ").trim()
+}
+
 /// `?model.State` → `State`.
 pub(super) fn type_name(t: &str) -> &str {
-    let t = t.trim().trim_start_matches(['?', '*']).trim_start_matches("const ").trim();
+    let t = bare(t);
     t.rsplit('.').next().unwrap_or(t)
 }
 
@@ -247,7 +263,7 @@ fn assignment<'t>(n: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
     (left.kind() == "field_expression" && left.child_by_field_name("object").is_some()).then_some((left, right))
 }
 
-/// The struct type of `j` at its use: a parameter (`j: *Job`) or a local declared with a type or
+/// The struct type of `j` at its use, as written (`jobs.Job`): a parameter (`j: *Job`) or a local declared with a type or
 /// built from one (`var j = Job{ .. }`).
 pub(super) fn value_type(object: Node, src: &str) -> Option<String> {
     if object.kind() != "identifier" {
@@ -258,7 +274,7 @@ pub(super) fn value_type(object: Node, src: &str) -> Option<String> {
     if let Some(params) = named_children(f).into_iter().find(|c| c.kind() == "parameters") {
         for p in named_children(params) {
             if p.child_by_field_name("name").is_some_and(|x| text(x, src) == name) {
-                return p.child_by_field_name("type").map(|t| type_name(text(t, src)).to_string());
+                return p.child_by_field_name("type").map(|t| bare(text(t, src)).to_string());
             }
         }
     }
@@ -271,11 +287,11 @@ pub(super) fn value_type(object: Node, src: &str) -> Option<String> {
         if kids.first().is_none_or(|k| k.kind() != "identifier" || text(*k, src) != name) {
             return;
         }
-        ty = d.child_by_field_name("type").map(|t| type_name(text(t, src)).to_string()).or_else(|| {
+        ty = d.child_by_field_name("type").map(|t| bare(text(t, src)).to_string()).or_else(|| {
             kids.iter()
                 .find(|k| k.kind() == "struct_initializer")
                 .and_then(|s| named_children(*s).into_iter().next())
-                .map(|t| type_name(text(t, src)).to_string())
+                .map(|t| bare(text(t, src)).to_string())
         });
     });
     ty
@@ -390,12 +406,35 @@ fn values(n: Node, e: &Enum, src: &str, depth: usize) -> Option<States> {
     }
 }
 
-fn transition(files: &[SourceFile], e: &Enum, w: &Found) -> Transition {
+/// A write's transitions: one, or one per arm of `f = switch (f) { .a => .b, .c => .d, else => unreachable }`,
+/// so each prior state keeps its own target.
+fn transitions(files: &[SourceFile], e: &Enum, w: &Found) -> Vec<Transition> {
+    let src = files[w.fi].text.as_str();
+    let all: States = e.tags.iter().cloned().collect();
+    if let Some(target) = &w.target
+        && w.value.kind() == "switch_expression"
+        && let Some(subject) = named_children(w.value).first().copied().filter(|s| text(*s, src) == target)
+    {
+        let arms: Vec<_> = named_children(w.value)
+            .into_iter()
+            .filter(|c| c.kind() == "switch_case")
+            .filter_map(|c| Some((arm_body(c, src)?, arm_states(w.value, c, e, &all, src), subject)))
+            .collect();
+        if !arms.is_empty() {
+            return arms.into_iter().map(|arm| transition(files, e, w, Some(arm))).collect();
+        }
+    }
+    vec![transition(files, e, w, None)]
+}
+
+/// One transition; for a switch arm, its body is the value and its cases narrow the prior.
+fn transition(files: &[SourceFile], e: &Enum, w: &Found, arm: Option<(Node, States, Node)>) -> Transition {
     let file = &files[w.fi];
     let src = file.text.as_str();
     let creates = w.target.is_none();
     let all: States = e.tags.iter().cloned().collect();
-    let mut to: Vec<String> = match values(w.value, e, src, 0) {
+    let value = arm.as_ref().map_or(w.value, |a| a.0);
+    let mut to: Vec<String> = match values(value, e, src, 0) {
         Some(v) => e.tags.iter().filter(|x| v.contains(*x)).cloned().collect(),
         None => Vec::new(),
     };
@@ -407,19 +446,11 @@ fn transition(files: &[SourceFile], e: &Enum, w: &Found) -> Transition {
         None => (vec![], FromSource::None),
         Some(target) => {
             let mut allowed = prior(w.node, target, e, &all, file, &mut guards);
-            // `f = switch (f) { .a => .b, else => unreachable }`: only the arms that run.
-            if w.value.kind() == "switch_expression"
-                && let Some(subject) = named_children(w.value).first().filter(|s| text(**s, src) == target)
+            if let Some((_, cases, subject)) = &arm
+                && *cases != all
             {
-                let arms: States = named_children(w.value)
-                    .into_iter()
-                    .filter(|c| c.kind() == "switch_case" && arm_body(*c, src).is_some())
-                    .flat_map(|c| arm_states(w.value, c, e, &all, src))
-                    .collect();
-                if arms != all {
-                    allowed = &allowed & &arms;
-                    guards.push(Guard { caller: None, text: one_line(text(*subject, src), 90), about_state: true, location: loc(file, *subject) });
-                }
+                allowed = &allowed & cases;
+                guards.push(Guard { caller: None, text: one_line(text(*subject, src), 90), about_state: true, location: loc(file, *subject) });
             }
             if allowed != all && !allowed.is_empty() {
                 (e.tags.iter().filter(|v| allowed.contains(*v)).cloned().collect(), FromSource::Guard)

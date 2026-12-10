@@ -10,7 +10,7 @@ use crate::lang::{Flow, join};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, text, walk};
 
-use super::domains::{file_struct, function, owner, scoped, struct_name, type_name, value_type};
+use super::domains::{file_struct, function, owner, scoped, struct_name, value_type};
 
 /// Route registrations: `router.get("/path", handler, .{})` (http.zig), `.get("/", handler)`
 /// (tokamak), and zap's `handle_func_unbound("/path", handler)`.
@@ -177,7 +177,11 @@ impl<'t> Cx<'t> {
                     // A value of a known type: `self.finish`, `job.start`.
                     let typed = value_type(object, src);
                     let s = match &typed {
-                        Some(t) => self.named(fi, type_name(t), object, 0),
+                        // `jobs.Job`: the struct `Job` of what `jobs` names.
+                        Some(t) => match t.rsplit_once('.') {
+                            Some((q, last)) => self.named(fi, q, object, 0).map(|(file, _)| (file, Some(last.to_string()))),
+                            None => self.named(fi, t, object, 0),
+                        },
                         None => self.named(fi, name, object, 0),
                     };
                     if let Some(d) = s.and_then(|s| self.find(&s, member)) {
