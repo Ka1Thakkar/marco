@@ -390,6 +390,21 @@ Baseline:
 
 Each creation evaluates to `*`, and most batch writes are not found.
 
+**Grouped imports.** `resolve` picked between enums of one name by searching `use` text for `::Status`. A name inside a group (`use meilisearch_types::tasks::{Details, Status, Task};`) never matched. Use trees are now expanded into full paths and the names they bind, including `self` and `as`. Crate directories match their crate names: `crates/meilisearch-types/src/tasks/mod.rs` is `meilisearch_types::tasks`.
+
+**Golden correction.** Source review of the first run's extras found one creation the golden lacked. Importing a dump (`register_dumped_task`) stores each task with the status it had in the dump. It was added as a creation in any state. The other extras were checked and stay out:
+
+* the `Processing` overlay
+* the dump copy
+* the compaction response DTO
+* the dump crate's in-memory format conversions
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| meilisearch | 100.00% / 100.00% | 25.00% / 100.00% | 25.00% / 40.00% | 21.05% / 28.57% |
+
+Every write in the scope is now found, with the right target state. The misses are the priors: marco reads `*` where the batch's tasks came from the `Enqueued` bitmap in another function. The other goldens are unchanged.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

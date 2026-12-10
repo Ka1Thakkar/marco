@@ -3148,6 +3148,35 @@ mod tests {
 }
 
 #[test]
+fn rust_grouped_uses_pick_between_enums_of_one_name() {
+    let tasks = "pub enum Status { Enqueued, Succeeded, Failed }\npub struct Task { pub status: Status }\n";
+    let network = "pub enum Status { Up, Down }\n";
+    let run = r#"
+use my_types::tasks::{Status, Task};
+use my_types::network::{self, Status as NetStatus};
+
+pub fn register() -> Task {
+    Task { status: Status::Enqueued }
+}
+
+pub fn finish(task: &mut Task) {
+    task.status = Status::Succeeded;
+}
+
+pub fn fail(task: &mut Task) {
+    task.status = Status::Failed;
+}
+"#;
+    let g =
+        index_sources(&[("crates/my-types/src/tasks.rs", tasks), ("crates/my-types/src/network.rs", network), ("crates/sched/src/run.rs", run)], &[])
+            .unwrap();
+    let m = g.state_machines.iter().find(|m| m.name == "Status" && m.states.iter().any(|s| s.value == "Enqueued")).expect("the task Status");
+    let register = m.transitions.iter().find(|t| t.trigger == "register").expect("register");
+    assert_eq!(register.to, vec!["Enqueued".to_string()], "`Status` from a `{{..}}` group in another crate's directory");
+    assert!(m.transitions.iter().any(|t| t.trigger == "finish" && t.to == vec!["Succeeded".to_string()]));
+}
+
+#[test]
 fn rust_offsets_move_an_integer_state_across_its_discriminants() {
     let src = r#"
 pub enum MemberStatus {

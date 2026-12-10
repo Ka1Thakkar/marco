@@ -1090,15 +1090,69 @@ fn same(a: &str, b: &str) -> bool {
 fn uses(root: Node, src: &str, name: &str) -> Option<String> {
     let mut found = None;
     walk(root, &mut |n| {
-        if found.is_none() && n.kind() == "use_declaration" {
-            let t = text(n, src);
-            if let Some(at) = t.find(&format!("::{name}")) {
-                let path = t[..at].trim_start_matches("pub").trim().trim_start_matches("use").trim();
-                found = Some(path.trim_start_matches("crate::").trim_start_matches("super::").replace("::{", "::").to_string());
+        if found.is_some() || n.kind() != "use_declaration" {
+            return;
+        }
+        let t = text(n, src);
+        let t = t.trim_end_matches(';').trim();
+        let t = t.strip_prefix("pub").map_or(t, |r| if r.starts_with('(') { r.split_once(')').map_or(r, |(_, x)| x) } else { r }).trim();
+        let Some(tree) = t.strip_prefix("use") else { return };
+        for (path, alias) in use_paths(tree.trim()) {
+            if alias == name
+                && let Some((module, _)) = path.rsplit_once("::")
+            {
+                found = Some(module.trim_start_matches("crate::").trim_start_matches("super::").trim_start_matches("self::").to_string());
+                return;
             }
         }
     });
     found
+}
+
+/// The paths a use tree names, with the name each is bound to:
+/// `a::{b::C, D as E}` gives (`a::b::C`, `C`) and (`a::D`, `E`).
+fn use_paths(tree: &str) -> Vec<(String, String)> {
+    let tree = tree.trim();
+    let mut out = Vec::new();
+    if let Some(open) = tree.find('{') {
+        let prefix = tree[..open].trim_end_matches("::").trim();
+        let inner = tree[open + 1..].trim_end().trim_end_matches('}');
+        // Split the group at top-level commas.
+        let (mut depth, mut start) = (0, 0);
+        let mut parts = Vec::new();
+        for (i, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&inner[start..]);
+        for part in parts.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
+            for (path, alias) in use_paths(part) {
+                let full = if path == "self" {
+                    prefix.to_string()
+                } else if prefix.is_empty() {
+                    path
+                } else {
+                    format!("{prefix}::{path}")
+                };
+                let alias = if alias == "self" { last_segment(prefix).to_string() } else { alias };
+                out.push((full, alias));
+            }
+        }
+        return out;
+    }
+    let (path, alias) = match tree.split_once(" as ") {
+        Some((p, a)) => (p.trim(), a.trim()),
+        None => (tree, last_segment(tree)),
+    };
+    out.push((path.to_string(), alias.to_string()));
+    out
 }
 
 /// The inline modules (`mod a { mod b { .. } }`) a node is in: `a::b`.
@@ -1119,7 +1173,22 @@ fn mod_path(n: Node, src: &str) -> String {
 
 /// Is the file the module a `use` path names? `src/db/models/status.rs` for `db::models::status`.
 fn module_matches(rel: &str, path: &str) -> bool {
-    let module = rel.trim_end_matches(".rs").trim_end_matches("/mod").replace('/', "::");
+    // `crates/meilisearch-types/src/tasks/mod.rs` is `meilisearch_types::tasks`.
+    let module =
+        rel.trim_end_matches(".rs").trim_end_matches("/mod").trim_end_matches("/lib").replace("/src/", "/").replace('-', "_").replace('/', "::");
     let last = path.rsplit("::").next().unwrap_or(path);
     module.ends_with(path) || module.ends_with(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::use_paths;
+
+    #[test]
+    fn use_trees_expand_to_paths_and_bound_names() {
+        let got = use_paths("a::{b::{C, D as E}, self, F}");
+        let want: Vec<(String, String)> =
+            [("a::b::C", "C"), ("a::b::D", "E"), ("a", "a"), ("a::F", "F")].iter().map(|(p, n)| (p.to_string(), n.to_string())).collect();
+        assert_eq!(got, want);
+    }
 }
