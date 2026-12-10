@@ -303,7 +303,8 @@ export function App() {
         edge: layout(m).edges.find((e) => e.transitions.includes(c.t!))?.key,
       });
     }
-    canvas.current?.fit(c.m);
+    // The flow view frames what changed itself.
+    if (s.view !== "flow") canvas.current?.fit(c.m);
   }
   useKeyboard((id) => {
     if (id.startsWith("panes."))

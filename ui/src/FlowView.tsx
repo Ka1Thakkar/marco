@@ -211,7 +211,9 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
     },
   }));
   // Arriving with a focus frames its path, readable, rather than the whole flow.
-  useEffect(() => void ((lit && frame(lit)) || fit()), [L, lit]);
+  // In Compare, open on what changed (a followed edit lands on it), else on everything.
+  const changed = useMemo(() => (s.mode === "compare" ? flow.nodes.filter((n) => n.diff).map((n) => n.id) : []), [flow, s.mode]);
+  useEffect(() => void ((lit && frame(lit)) || frame(changed) || fit()), [L, lit, changed]);
   useEffect(() => {
     if (!s.playing) return;
     const timer = setInterval(() => latest.current.stepBy(1), stepDelay(s.speed));
