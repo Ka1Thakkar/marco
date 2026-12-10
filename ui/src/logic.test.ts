@@ -207,3 +207,19 @@ it("never pairs same-named machines from different files, and pairs fileless one
   const fileless = cmp([fetchMachine(null, ["a"]), fetchMachine(null, ["b"])], [fetchMachine(null, ["b"]), fetchMachine(null, ["a"])]);
   expect(fileless.every((m) => m.states.every((s) => !s.diff))).toBe(true);
 });
+it("keeps a machine paired when one of its writes goes away", () => {
+  const twoWrites = (files: string[]) => ({
+    ...fetchMachine(files[0]),
+    shapes: [{ location: { file: "A.ts", line: 1 }, examples: {}, schema: {} }],
+    transitions: files.map((file) => ({ kind: "update", from: ["*"], to: ["idle"], trigger: "set", write: { file, line: 1 }, guards: [], provenance: { confidence: "high" } })),
+  });
+  const other = { ...fetchMachine("z.ts"), shapes: [{ location: { file: "Z.ts", line: 1 }, examples: {}, schema: {} }] };
+  const b = normalize({ nodes: [], stateMachines: [twoWrites(["a.ts", "b.ts"]), other] } as unknown as Graph),
+    h = normalize({ nodes: [], stateMachines: [twoWrites(["b.ts"]), other] } as unknown as Graph);
+  const machines = buildModel(
+    { ...h, compare: { base: b, head: "self", baseRef: { kind: "branch", name: "main" }, headRef: { kind: "worktree", name: "Working tree" } } } as unknown as Graph,
+    "compare",
+  ).machines;
+  expect(machines).toHaveLength(2);
+  expect(machines.every((m) => m.diff !== "add" && m.diff !== "rem")).toBe(true);
+});

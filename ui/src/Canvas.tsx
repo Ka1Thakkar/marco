@@ -9,7 +9,7 @@ import {
 } from "react";
 import { useCamera } from "./camera";
 import { ViewSwitch } from "./FlowView";
-import { packClusters } from "./layout";
+import { edgeLabel, packClusters } from "./layout";
 import { useStore } from "./store";
 import type { Change, Diff, Machine, Transition } from "./types";
 import { label } from "./model";
@@ -172,7 +172,7 @@ export const Canvas = forwardRef<
                         rx="3"
                       />
                       <text x={p.x} y={p.y} textAnchor="middle">
-                        {s.mode === "compare" && e.diff ? labelParts(e, t.length).map((part, k) => (
+                        {s.mode === "compare" && e.diff ? labelParts(e).map((part, k) => (
                           <tspan key={k} className={part.diff ?? "same"}>{part.text}</tspan>
                         )) : t}
                       </text>
@@ -253,7 +253,8 @@ export const Canvas = forwardRef<
 export const DIFF_WORDS = { add: "added", rem: "removed", chg: "changed" } as const;
 
 /** An edge's label split by transition, so each name keeps its own change colour, cut at `max` characters like the plain label. */
-function labelParts(e: LayoutEdge, max: number) {
+/** The edge's label as `edgeLabel` writes it, each trigger coloured by its change. */
+function labelParts(e: LayoutEdge) {
   const parts: { text: string; diff: Diff }[] = [];
   const seen = new Set<string>();
   for (const t of e.transitions) {
@@ -262,14 +263,15 @@ function labelParts(e: LayoutEdge, max: number) {
     seen.add(text);
     parts.push({ text: (parts.length ? ", " : "") + text, diff: t.diff ?? null });
   }
-  let left = max;
-  const out: typeof parts = [];
-  for (const part of parts) {
-    if (left <= 0) break;
-    out.push(part.text.length > left ? { ...part, text: part.text.slice(0, Math.max(0, left - 1)) + "…" } : part);
-    left -= part.text.length;
-  }
-  return out;
+  const { text, full } = edgeLabel(e);
+  if (text === full) return parts;
+  // Shortened: the first trigger as the label shows it, then how many more.
+  const first = parts[0],
+    more = parts.length - 1;
+  return [
+    { ...first, text: more ? text.slice(0, text.lastIndexOf(" +")) : text },
+    ...(more ? [{ text: ` +${more}`, diff: null }] : []),
+  ];
 }
 
 /** What the change colours mean, and a switch to fade everything that did not change. */

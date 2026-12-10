@@ -157,12 +157,17 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
     const n = origin(hm),
       same = base.stateMachines.filter((b) => !paired.has(b) && origin(b) === n),
       alone = head.stateMachines.filter((x) => origin(x) === n).length === 1;
+    // Several declared in one file: the one writing in the most of the same files.
+    const files = (m: Machine) => new Set(m.transitions.map((t) => t.write.file)),
+      mine = files(hm),
+      shared = (b: Machine) => [...files(b)].filter((f) => mine.has(f)).length,
+      there = hm.where === undefined ? [] : same.filter((b) => b.where === hm.where);
     const bm =
       alone && same.length === 1
         ? same[0]
-        : hm.where !== undefined
-          ? same.find((b) => b.where === hm.where)
-          : undefined;
+        : there.length === 1
+          ? there[0]
+          : there.filter((b) => shared(b) > 0).sort((a, b) => shared(b) - shared(a))[0];
     if (bm) {
       paired.add(bm);
       B.set(hm.name, bm);
@@ -493,14 +498,17 @@ export {
  * `where` keep the engine's name and the full file for Compare to pair them.
  */
 export function normalize(g: Graph): Graph {
-  // The file that writes the state; a shape's file can be shared by several.
-  const where = (m: Machine) => m.transitions[0]?.write.file ?? m.shapes?.[0]?.location.file;
+  // Identity is the file that declares the machine, which a write coming or
+  // going does not change; labels name the file that writes it, since several
+  // machines can share a declaring file.
+  const where = (m: Machine) => m.shapes?.[0]?.location.file ?? m.transitions[0]?.write.file;
+  const shown = (m: Machine) => m.transitions[0]?.write.file ?? where(m);
   const groups = new Map<string, Machine[]>();
   for (const m of g.stateMachines) groups.set(m.name, [...(groups.get(m.name) ?? []), m]);
   const labels = new Map<Machine, string>();
   for (const [name, ms] of groups) {
     if (ms.length < 2) continue;
-    const paths = ms.map((m) => (where(m) ?? "").split("/"));
+    const paths = ms.map((m) => (shown(m) ?? "").split("/"));
     // The fewest trailing segments that tell the distinct files apart; machines
     // in the same file (or none) are numbered below.
     const files = [...new Set(paths.map((p) => p.join("/")))].map((f) => f.split("/"));
