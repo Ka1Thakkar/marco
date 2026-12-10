@@ -12,7 +12,9 @@ each one it shows the states, the code that moves between them, the guards on
 each move, and the route, button, job or event that starts it. It runs fully
 offline and never executes your code.
 
-![An order lifecycle in marco, with the pay transition selected and its code below](docs/images/explore.png)
+![marco reading its own source: the store's actions as a state machine, with the follow transition selected and its code below](docs/images/explore.png)
+
+*marco, pointed at its own source. The store's `Action.type` is a state machine; `follow`, the code that opens Compare when an agent edits your project, is selected.*
 
 Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and
 every service answers "Polo!".
@@ -49,9 +51,9 @@ code did to them.
 - **Offline and fast.** A Rust engine built on tree-sitter that indexes files in
   parallel. Nothing leaves your machine.
 
-| Flow: from a button to the write | Compare: `main` against the working tree |
+| Flow: every path into `Action.type`, through `follow` | Compare: `main` against the working tree, where `refresh` is new |
 | --- | --- |
-| ![Flow view following POST /api/orders/:id/pay to its write](docs/images/flow.png) | ![Compare view with a new refunded state marked as added](docs/images/compare.png) |
+| ![Flow view lighting the path from App through follow and reindex to Action.type](docs/images/flow.png) | ![Compare view with the new refresh action marked as added](docs/images/compare.png) |
 
 ## Install
 
