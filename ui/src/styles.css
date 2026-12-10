@@ -16,7 +16,7 @@
   --hit: var(--acc-soft); --acc-ink: var(--mark-ink); --acc-line: var(--ink);
   --add-soft: color-mix(in srgb, var(--add) 11%, transparent); --rem-soft: color-mix(in srgb, var(--rem) 10%, transparent); --chg-soft: color-mix(in srgb, var(--chg) 12%, transparent);
   --ui: "Hanken Grotesk", system-ui, -apple-system, sans-serif; --mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
-  --r: 0px; color-scheme: light;
+  --r: 6px; color-scheme: light;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--canvas); color: var(--ink); font: 13px/1.5 var(--ui); overflow: hidden; -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
@@ -342,7 +342,7 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 
 /* Graphite depth: soft corners, a dot grid with a vignette, raised machine frames, filled
    states, and a soft glow on the current state. Only for Graphite; the paper themes stay flat. */
-[data-theme-id="graphite"] { --r: 6px; --shadow: 0 1px 0 #ffffff08 inset, 0 10px 30px #00000059; --glow: color-mix(in srgb, var(--mark) 40%, transparent); }
+[data-theme-id="graphite"] { --shadow: 0 1px 0 #ffffff08 inset, 0 10px 30px #00000059; --glow: color-mix(in srgb, var(--mark) 40%, transparent); }
 [data-theme-id="graphite"][data-theme="light"] { --shadow: 0 1px 2px #1c19170f, 0 8px 24px #1c191714; --glow: color-mix(in srgb, var(--mark) 30%, transparent); }
 [data-theme-id="graphite"] .canvas { background-image: radial-gradient(ellipse at 50% 45%, transparent 55%, var(--vignette) 125%), radial-gradient(var(--grid) 1px, transparent 1.5px); background-size: 100% 100%, 18px 18px; --vignette: #00000080; }
 [data-theme-id="graphite"][data-theme="light"] .canvas { --vignette: #1c191714; }
