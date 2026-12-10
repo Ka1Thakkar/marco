@@ -24,7 +24,7 @@ pub(crate) fn eval_values(node: Node, file: &SourceFile, depth: usize) -> Option
         }
         // `state()` where `const state = () => cond ? "idle" : "off"` lives in the same file.
         "call_expression" if depth < 3 => {
-            let callee = node.child_by_field_name("function")?;
+            let callee = crate::syntax::callee(node)?;
             if callee.kind() != "identifier" {
                 return None;
             }
@@ -334,7 +334,7 @@ pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[Sour
                     walk(v, &mut |c| {
                         if get_arg.is_none()
                             && c.kind() == "call_expression"
-                            && c.child_by_field_name("function").map(|f| text(f, src).ends_with("db.get")).unwrap_or(false)
+                            && crate::syntax::callee(c).map(|f| text(f, src).ends_with("db.get")).unwrap_or(false)
                         {
                             get_arg = c.child_by_field_name("arguments").and_then(|a| a.named_child(0));
                         }
@@ -379,7 +379,7 @@ pub(crate) fn convex_args_object<'t>(node: Node<'t>, src: &str, files: &'t [Sour
     let mut cur = node.parent();
     while let Some(n) = cur {
         if n.kind() == "call_expression" {
-            let callee = n.child_by_field_name("function").map(|f| text(f, src)).unwrap_or("");
+            let callee = crate::syntax::callee(n).map(|f| text(f, src)).unwrap_or("");
             if CONVEX_FUNCTIONS.contains(&callee) {
                 let config = unwrap_expr(n.child_by_field_name("arguments")?.named_child(0)?);
                 for pair in named_children(config) {
@@ -448,7 +448,7 @@ pub(crate) fn convex_arg_type(value: Node, src: &str, files: &[SourceFile]) -> O
 /// `v.id("books")` -> "books".
 pub(crate) fn convex_id_table(v: Node, src: &str) -> Option<String> {
     let v = unwrap_expr(v);
-    if v.kind() == "call_expression" && v.child_by_field_name("function").map(|f| text(f, src)) == Some("v.id") {
+    if v.kind() == "call_expression" && crate::syntax::callee(v).map(|f| text(f, src)) == Some("v.id") {
         return string_value(v.child_by_field_name("arguments")?.named_child(0)?, src);
     }
     None
@@ -792,7 +792,7 @@ fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
             push(state.declarator, init, WriteKind::Create);
         }
         walk(state.owner_node, &mut |call| {
-            if call.kind() != "call_expression" || call.child_by_field_name("function").map(|f| text(f, src)) != Some(state.setter.as_str()) {
+            if call.kind() != "call_expression" || crate::syntax::callee(call).map(|f| text(f, src)) != Some(state.setter.as_str()) {
                 return;
             }
             let Some(arg) = call.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else { return };
@@ -901,7 +901,7 @@ fn enclosing_positions(node: Node, src: &str) -> Vec<(usize, usize)> {
                 Some("arguments") => {
                     // Hook callbacks (`useEffect(() => ...)`) run later, at a time of
                     // their own, not after the statements around the hook call.
-                    let callee = p.and_then(|a| a.parent()).and_then(|c| c.child_by_field_name("function"));
+                    let callee = p.and_then(|a| a.parent()).and_then(|c| crate::syntax::callee(c));
                     if callee.map(|c| is_hook(c, src)).unwrap_or(false) {
                         break;
                     }

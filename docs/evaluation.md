@@ -324,6 +324,25 @@ On vaultwarden, 9 entry points reach the `EmergencyAccessStatus` writes:
 
 The scored goldens are unchanged, since flow does not affect transitions.
 
+### Links through wrappers
+
+Apps rarely call `fetch`, Tauri's `invoke` or `ipcRenderer.invoke` directly. They wrap them, as in `const invoke = (command) => __TAURI__.core.invoke(command)` or ``const api = (path) => fetch(`/api${path}`)``. When the command, channel or URL comes from a parameter of the wrapper, each caller gives its own value, and the link is drawn from the caller.
+
+* **Command and channel names.** These come from the literal each caller passes. Callers are followed through at most three wrappers, as in `load("open_workspace")`, then `invoke(command)`, then `__TAURI__.core.invoke(command)`.
+* **URLs.** A URL binds the wrapper's parameter to a caller's value, but only when that value is fully known. The wrapper keeps its own reading for callers whose value is unknown.
+* **Shared resolver.** All three go through one resolver, `CallIndex::passed`, so the next bridge only needs to name the argument.
+
+tree-sitter-typescript reads `await f<T>(x)` as a call of `await f`, which hid typed, awaited calls such as `await invoke<Graph>("workspace")` or `await axios.get<T>(url)`. Callees are now read through `syntax::callee`, which looks through the `await`.
+
+| Repository | Effect |
+| --- | --- |
+| marco | All 7 Tauri commands are linked from the UI, where none were before, and the UI reaches 88 Rust functions. A Tauri command declared inside a Rust test file is no longer counted. |
+| trigger | 12 more requests. `GET {?}` and `{baseUrl}{path}` were replaced by per-caller routes such as `GET /resources/orgs/:organizationSlug/billing-usage`. |
+| actual, opencode | Small changes of the same kind. |
+| libredex | No change. |
+
+The scored goldens are unchanged.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

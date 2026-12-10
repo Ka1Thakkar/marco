@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use crate::model::Guard;
 use crate::source::SourceFile;
-use crate::syntax::{is_function, loc, named_children, one_line, text, unwrap_expr, walk};
+use crate::syntax::{args, is_function, loc, named_children, one_line, text, unwrap_expr, walk};
 use crate::writes::{constraint_from, dominating_conditions};
 
 struct Function<'a> {
@@ -35,6 +35,8 @@ pub(crate) struct CallIndex<'a> {
     /// Functions by file and name, and by file and syntax node.
     named: HashMap<(usize, String), Vec<usize>>,
     by_node: HashMap<(usize, usize), usize>,
+    /// Function → the calls that resolve to it.
+    callers: HashMap<usize, Vec<usize>>,
 }
 
 fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
@@ -50,6 +52,18 @@ fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
 
 fn contains(outer: Node, inner: Node) -> bool {
     outer.start_byte() <= inner.start_byte() && outer.end_byte() >= inner.end_byte()
+}
+
+/// The position of a plain parameter `name` in a function's parameters (`x`, `x: T`, `x = d`).
+fn parameter_index(f: Node, name: &str, src: &str) -> Option<usize> {
+    if let Some(p) = f.child_by_field_name("parameter") {
+        return (text(p, src) == name).then_some(0);
+    }
+    let params = f.child_by_field_name("parameters")?;
+    named_children(params).into_iter().filter(|p| !p.kind().ends_with("comment")).position(|p| {
+        let pattern = p.child_by_field_name("pattern").or_else(|| p.child_by_field_name("left")).unwrap_or(p);
+        pattern.kind() == "identifier" && text(pattern, src) == name
+    })
 }
 
 fn scope(mut n: Node<'_>) -> Node<'_> {
@@ -153,8 +167,16 @@ fn simple(n: Node, src: &str) -> Option<String> {
 impl<'a> CallIndex<'a> {
     pub(crate) fn new(files: &'a [SourceFile]) -> Self {
         let paths = files.iter().enumerate().map(|(i, f)| (f.rel.as_str(), i)).collect();
-        let mut index =
-            Self { files, functions: Vec::new(), calls: Vec::new(), imports: BTreeMap::new(), paths, named: HashMap::new(), by_node: HashMap::new() };
+        let mut index = Self {
+            files,
+            functions: Vec::new(),
+            calls: Vec::new(),
+            imports: BTreeMap::new(),
+            paths,
+            named: HashMap::new(),
+            by_node: HashMap::new(),
+            callers: HashMap::new(),
+        };
         for (file, source) in files.iter().enumerate() {
             let src = &source.text;
             walk(source.tree_root(), &mut |node| {
@@ -248,12 +270,15 @@ impl<'a> CallIndex<'a> {
         for (file, source) in files.iter().enumerate() {
             walk(source.tree_root(), &mut |node| {
                 if node.kind() == "call_expression"
-                    && let Some(callee) = node.child_by_field_name("function")
+                    && let Some(callee) = crate::syntax::callee(node)
                     && let Some(target) = index.resolve(file, callee)
                 {
                     index.calls.push(Call { file, node, target });
                 }
             });
+        }
+        for (i, c) in index.calls.iter().enumerate() {
+            index.callers.entry(c.target).or_default().push(i);
         }
         // One pass per file: every identifier by its text, and whether `this` is
         // used other than as `this.x`. Checking each function against these is
@@ -270,7 +295,7 @@ impl<'a> CallIndex<'a> {
             names.push(map);
         }
         let called: HashSet<(usize, usize, usize)> =
-            index.calls.iter().filter_map(|c| c.node.child_by_field_name("function").map(|f| (c.file, f.id(), c.target))).collect();
+            index.calls.iter().filter_map(|c| crate::syntax::callee(c.node).map(|f| (c.file, f.id(), c.target))).collect();
         for (id, f) in index.functions.iter_mut().enumerate() {
             let map = &names[f.file];
             if f.receiver.is_some() && bare_this[f.file] {
@@ -286,8 +311,7 @@ impl<'a> CallIndex<'a> {
                         .parent()
                         .filter(|p| p.kind() == "member_expression")
                         .and_then(|p| {
-                            p.parent()
-                                .filter(|c| c.kind() == "call_expression" && c.child_by_field_name("function").is_some_and(|x| x.id() == p.id()))
+                            p.parent().filter(|c| c.kind() == "call_expression" && crate::syntax::callee(*c).is_some_and(|x| x.id() == p.id()))
                         })
                         .is_some();
                     if !binding && !method_call {
@@ -367,6 +391,38 @@ impl<'a> CallIndex<'a> {
         // Exports remain open to external callers, even when an import resolves.
         let targets = self.imports.get(&(file, name.to_string()))?;
         (targets.len() == 1).then(|| *targets.first().unwrap())
+    }
+
+    /// What a wrapper is passed. `name` is a parameter of the function around `at`, such as
+    /// `command` in `const invoke = (command) => __TAURI__.core.invoke(command)`, or `path` in
+    /// `const api = (path) => fetch(`/api${path}`)`. Returns the argument each resolved caller
+    /// passes in its place, as (caller file, call, argument). An argument that is itself a
+    /// parameter of the caller is followed to its callers, through at most three wrappers.
+    /// Empty when `name` is not a parameter or nothing calls the wrapper, so the caller keeps
+    /// its own reading.
+    pub(crate) fn passed(&self, file: usize, at: Node<'a>, name: &str) -> Vec<(usize, Node<'a>, Node<'a>)> {
+        let mut out = Vec::new();
+        self.passed_in(file, at, name, 0, &mut out);
+        out
+    }
+
+    fn passed_in(&self, file: usize, at: Node<'a>, name: &str, depth: usize, out: &mut Vec<(usize, Node<'a>, Node<'a>)>) {
+        let Some(f) = enclosing_function(at) else { return };
+        let Some(id) = self.function_at(file, f) else { return };
+        let Some(index) = parameter_index(f, name, &self.files[file].text) else { return };
+        for &ci in self.callers.get(&id).into_iter().flatten() {
+            let c = &self.calls[ci];
+            let Some(&arg) = args(c.node).get(index) else { continue };
+            let arg = unwrap_expr(arg);
+            let src = &self.files[c.file].text;
+            let before = out.len();
+            if depth < 2 && arg.kind() == "identifier" {
+                self.passed_in(c.file, c.node, text(arg, src), depth + 1, out);
+            }
+            if out.len() == before {
+                out.push((c.file, c.node, arg));
+            }
+        }
     }
 
     /// The function a name or `obj.method` refers to, by scope or a relative
@@ -471,7 +527,7 @@ impl<'a> CallIndex<'a> {
                 let mapped = if let Some(i) = parameter {
                     simple(call.node.child_by_field_name("arguments")?.named_child(u32::try_from(i).ok()?)?, &file.text)?
                 } else if object == "this" {
-                    simple(call.node.child_by_field_name("function")?.child_by_field_name("object")?, &file.text)?
+                    simple(crate::syntax::callee(call.node)?.child_by_field_name("object")?, &file.text)?
                 } else if call.file == f.file && self.module_store(f.file, object) {
                     object.to_string()
                 } else {

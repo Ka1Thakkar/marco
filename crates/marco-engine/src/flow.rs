@@ -88,7 +88,7 @@ fn tests_in<'t>(file: &'t SourceFile) -> Vec<Test<'t>> {
         }
         "call_expression" => {
             // `["a", "b"].includes(x.status)`
-            let Some(f) = n.child_by_field_name("function").filter(|f| f.kind() == "member_expression") else { return };
+            let Some(f) = crate::syntax::callee(n).filter(|f| f.kind() == "member_expression") else { return };
             if f.child_by_field_name("property").map(|p| text(p, src)) != Some("includes") {
                 return;
             }

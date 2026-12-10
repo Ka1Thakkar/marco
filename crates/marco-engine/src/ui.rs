@@ -99,7 +99,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 } else if is_function(expr) {
                     walk(expr, &mut |c| {
                         if c.kind() == "call_expression"
-                            && let Some(callee) = c.child_by_field_name("function")
+                            && let Some(callee) = crate::syntax::callee(c)
                         {
                             targets.push(callee);
                         }
@@ -140,7 +140,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 if call.kind() != "call_expression" {
                     return;
                 }
-                let Some(callee) = call.child_by_field_name("function") else { return };
+                let Some(callee) = crate::syntax::callee(call) else { return };
                 if !is_selector_hook(text(callee, src)) {
                     return;
                 }

@@ -1,10 +1,11 @@
 //! Client-side HTTP facts. Resolution is lexical, bounded, and never executes code.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind, Provenance, Source};
 use serde_json::json;
 use tree_sitter::Node;
 
+use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
 use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
@@ -113,6 +114,11 @@ pub(crate) fn static_string(n: Node<'_>, src: &str) -> Option<String> {
 
 /// Unknown interpolation names are retained; arbitrary expressions are {?}.
 pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
+    value_in(n, src, depth, &HashMap::new())
+}
+
+/// `value`, with some names bound: a wrapper's parameters to what one caller passes.
+fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>) -> String {
     if depth > 16 {
         return "{?}".into();
     }
@@ -124,13 +130,16 @@ pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
             serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw[1..raw.len() - 1].replace("\\'", "'").replace("\\\\", "\\"))
         }
         "number" => text(n, src).to_string(),
-        "identifier" | "shorthand_property_identifier" => constant(n, src).map(|v| value(v, src, depth + 1)).unwrap_or_else(|| "{?}".into()),
+        "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
+            Some(v) => v.clone(),
+            None => constant(n, src).map(|v| value(v, src, depth + 1)).unwrap_or_else(|| "{?}".into()),
+        },
         "template_string" => {
             let mut out = String::new();
             for c in named_children(n) {
                 if c.kind() == "template_substitution" {
                     let expr = c.named_child(0);
-                    let resolved = expr.map(|e| value(e, src, depth + 1)).unwrap_or_else(|| "{?}".into());
+                    let resolved = expr.map(|e| value_in(e, src, depth + 1, bound)).unwrap_or_else(|| "{?}".into());
                     if resolved == "{?}" && expr.is_some_and(|e| matches!(e.kind(), "identifier" | "member_expression")) {
                         out.push_str(&format!("{{{}}}", text(expr.unwrap(), src)));
                     } else {
@@ -145,8 +154,8 @@ pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
         "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| text(o, src) == "+") => {
             format!(
                 "{}{}",
-                value(n.child_by_field_name("left").unwrap(), src, depth + 1),
-                value(n.child_by_field_name("right").unwrap(), src, depth + 1)
+                value_in(n.child_by_field_name("left").unwrap(), src, depth + 1, bound),
+                value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound)
             )
         }
         _ => "{?}".into(),
@@ -176,7 +185,7 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
         return Some(None);
     }
     let init = constant(n, src)?;
-    let f = init.child_by_field_name("function")?;
+    let f = crate::syntax::callee(init)?;
     if init.kind() != "call_expression" || f.kind() != "member_expression" {
         return None;
     }
@@ -186,7 +195,7 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
     Some(args(init).first().copied())
 }
 
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
+pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.
     let candidates: Vec<BTreeSet<String>> = files
@@ -203,7 +212,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
                 }
                 if n.kind() == "variable_declarator"
                     && n.child_by_field_name("value")
-                        .and_then(|v| v.child_by_field_name("function"))
+                        .and_then(|v| crate::syntax::callee(v))
                         .and_then(|f| f.child_by_field_name("property"))
                         .is_some_and(|p| text(p, &file.text) == "create")
                     && let Some(name) = n.child_by_field_name("name")
@@ -221,7 +230,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
         if call.kind() != "call_expression" {
             continue;
         }
-        let Some(f) = call.child_by_field_name("function") else { continue };
+        let Some(f) = crate::syntax::callee(call) else { continue };
         let arguments = args(call);
         let mut base = None;
         let mut default_method = None;
@@ -265,53 +274,90 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts) {
             default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
         });
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
-        let mut url = url.map(|n| value(n, src, 0)).unwrap_or_else(|| "{?}".into());
         if library == "axios" {
             base = config.and_then(|c| property(c, "baseURL", src)).or(base);
         }
-        if let Some(base) = base.filter(|_| !url.contains("://") && !url.starts_with("//")) {
-            url = format!("{}/{}", value(base, src, 0).trim_end_matches('/'), url.trim_start_matches('/'));
-        }
-        let confidence = if url == "{?}" || method == "{?}" {
-            Confidence::Low
-        } else if url.contains('{') {
-            Confidence::Medium
-        } else {
-            Confidence::High
-        };
-        let provenance = Provenance {
-            source: Source::Recognizer,
-            rule: Some(format!("http/{library}")),
-            confidence,
-            reason: Some("Static HTTP client syntax; unresolved URL parts are placeholders".into()),
-        };
-        let route = format!("{method} {url}");
-        let endpoint = format!("endpoint:http:{route}");
-        let location = loc(file, call);
-        let (from, name, definition, kind) = crate::flow::owner(call, file, &facts.entries_for(*fi));
-        for (id, name, kind, location, attrs) in [
-            (from.clone(), name, kind, definition, BTreeMap::new()),
-            (
-                endpoint.clone(),
-                route,
-                NodeKind::Endpoint,
-                location.clone(),
-                BTreeMap::from([("method".into(), json!(method)), ("url".into(), json!(url))]),
-            ),
-        ] {
-            if !graph.nodes.iter().any(|n| n.id == id) {
-                graph.nodes.push(GraphNode { id, name, kind, locations: vec![location], attrs, provenance: provenance.clone() });
+        let base = base.map(|b| value(b, src, 0));
+        // Inside a wrapper (`const api = (path) => fetch(`/api${path}`)`), each caller names
+        // its own URL: the first parameter the URL uses is bound to what each caller passes.
+        let mut sites = Vec::new();
+        if let Some(u) = url {
+            let mut names = Vec::new();
+            walk(u, &mut |n| {
+                if n.kind() == "identifier" && !names.contains(&text(n, src)) {
+                    names.push(text(n, src));
+                }
+            });
+            for name in names {
+                let passed = calls.passed(*fi, call, name);
+                if passed.is_empty() {
+                    continue;
+                }
+                // Only callers whose value is known; the wrapper keeps its own reading for the rest.
+                let mut unknown = false;
+                for (cf, c, a) in passed {
+                    let v = value(a, &files[cf].text, 0);
+                    if v.contains("{?}") {
+                        unknown = true;
+                        continue;
+                    }
+                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]))));
+                }
+                if unknown && !sites.is_empty() {
+                    sites.push((*fi, call, value(u, src, 0)));
+                }
+                break;
             }
         }
-        graph.edges.push(Edge {
-            id: format!("requests:{}:{}", file.rel, call.start_byte()),
-            kind: EdgeKind::Requests,
-            from,
-            to: endpoint,
-            locations: vec![location],
-            attrs: BTreeMap::from([("rawUrl".into(), json!(raw)), ("code".into(), json!(text(call, src)))]),
-            provenance,
-        });
+        if sites.is_empty() {
+            sites.push((*fi, call, url.map(|n| value(n, src, 0)).unwrap_or_else(|| "{?}".into())));
+        }
+        for (site, at, mut url) in sites {
+            if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
+                url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
+            }
+            let file = &files[site];
+            let confidence = if url == "{?}" || method == "{?}" {
+                Confidence::Low
+            } else if url.contains('{') {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            let provenance = Provenance {
+                source: Source::Recognizer,
+                rule: Some(format!("http/{library}")),
+                confidence,
+                reason: Some("Static HTTP client syntax; unresolved URL parts are placeholders".into()),
+            };
+            let route = format!("{method} {url}");
+            let endpoint = format!("endpoint:http:{route}");
+            let location = loc(file, at);
+            let (from, name, definition, kind) = crate::flow::owner(at, file, &facts.entries_for(site));
+            for (id, name, kind, location, attrs) in [
+                (from.clone(), name, kind, definition, BTreeMap::new()),
+                (
+                    endpoint.clone(),
+                    route,
+                    NodeKind::Endpoint,
+                    location.clone(),
+                    BTreeMap::from([("method".into(), json!(method)), ("url".into(), json!(url))]),
+                ),
+            ] {
+                if !graph.nodes.iter().any(|n| n.id == id) {
+                    graph.nodes.push(GraphNode { id, name, kind, locations: vec![location], attrs, provenance: provenance.clone() });
+                }
+            }
+            graph.edges.push(Edge {
+                id: format!("requests:{}:{}", file.rel, at.start_byte()),
+                kind: EdgeKind::Requests,
+                from,
+                to: endpoint,
+                locations: vec![location],
+                attrs: BTreeMap::from([("rawUrl".into(), json!(raw)), ("code".into(), json!(text(at, &file.text)))]),
+                provenance,
+            });
+        }
     }
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));

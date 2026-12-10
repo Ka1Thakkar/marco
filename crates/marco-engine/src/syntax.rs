@@ -104,6 +104,13 @@ pub(crate) fn state_value(node: Node, src: &str) -> Option<String> {
 }
 
 /// A call's arguments, without comments.
+/// A call's callee. tree-sitter-typescript reads `await f<T>(x)` as a call of `await f`, so the
+/// `await` is looked through.
+pub(crate) fn callee(call: Node<'_>) -> Option<Node<'_>> {
+    let f = call.child_by_field_name("function")?;
+    Some(if f.kind() == "await_expression" { f.named_child(0).unwrap_or(f) } else { f })
+}
+
 pub(crate) fn args(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
 }

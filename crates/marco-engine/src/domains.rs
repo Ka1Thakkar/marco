@@ -15,7 +15,7 @@ pub(crate) fn convex_union_values(node: Node, src: &str) -> Option<Vec<String>> 
     if node.kind() != "call_expression" {
         return None;
     }
-    let callee = text(node.child_by_field_name("function")?, src);
+    let callee = text(crate::syntax::callee(node)?, src);
     let args = node.child_by_field_name("arguments")?;
     match callee {
         "v.optional" => convex_union_values(named_children(args).into_iter().next()?, src),
@@ -23,7 +23,7 @@ pub(crate) fn convex_union_values(node: Node, src: &str) -> Option<Vec<String>> 
             let mut values = Vec::new();
             for arg in named_children(args) {
                 let arg = unwrap_expr(arg);
-                if arg.kind() != "call_expression" || text(arg.child_by_field_name("function")?, src) != "v.literal" {
+                if arg.kind() != "call_expression" || text(crate::syntax::callee(arg)?, src) != "v.literal" {
                     return None;
                 }
                 let lit = named_children(arg.child_by_field_name("arguments")?).into_iter().next()?;
@@ -164,7 +164,7 @@ pub(crate) fn enclosing_table(node: Node, src: &str) -> Option<String> {
     let mut cur = node.parent();
     while let Some(n) = cur {
         if n.kind() == "call_expression"
-            && let Some(f) = n.child_by_field_name("function")
+            && let Some(f) = crate::syntax::callee(n)
             && text(f, src) == "defineTable"
         {
             // defineTable(...) may be followed by .index(...) chains.
@@ -225,7 +225,7 @@ pub(crate) fn enclosing_type_name(node: Node, src: &str) -> String {
 /// Values of `z.enum(["a", "b"])`.
 fn zod_enum_values(node: Node, src: &str) -> Option<Vec<String>> {
     let node = unwrap_expr(node);
-    let f = node.child_by_field_name("function").filter(|_| node.kind() == "call_expression")?;
+    let f = crate::syntax::callee(node).filter(|_| node.kind() == "call_expression")?;
     let name: String = text(f, src).split_whitespace().collect();
     if !matches!(name.as_str(), "z.enum" | "zod.enum") {
         return None;
@@ -286,7 +286,7 @@ pub(crate) fn namespace_prefix(node: Node, src: &str) -> String {
 fn zod_core<'t>(mut node: Node<'t>, src: &str) -> Node<'t> {
     loop {
         node = unwrap_expr(node);
-        let Some(f) = node.child_by_field_name("function").filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression") else {
+        let Some(f) = crate::syntax::callee(node).filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression") else {
             return node;
         };
         let method = f.child_by_field_name("property").map(|p| text(p, src)).unwrap_or("");
@@ -317,7 +317,7 @@ fn zod_core<'t>(mut node: Node<'t>, src: &str) -> Node<'t> {
 fn zod_call<'t, 's>(node: Node<'t>, src: &'s str) -> Option<(&'s str, Vec<Node<'t>>)> {
     let node = zod_core(node, src);
     // `z.object(...)`, also written across lines (`z\n  .object(...)`).
-    let f = node.child_by_field_name("function").filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression")?;
+    let f = crate::syntax::callee(node).filter(|f| node.kind() == "call_expression" && f.kind() == "member_expression")?;
     f.child_by_field_name("object").filter(|o| matches!(text(*o, src), "z" | "zod"))?;
     let name = text(f.child_by_field_name("property")?, src);
     let args = named_children(node.child_by_field_name("arguments")?);
@@ -410,7 +410,7 @@ pub(crate) fn use_state<'t>(node: Node<'t>, src: &str) -> Option<UseState<'t>> {
         return None;
     }
     let call = unwrap_expr(node.child_by_field_name("value")?);
-    let f = call.child_by_field_name("function").filter(|_| call.kind() == "call_expression")?;
+    let f = crate::syntax::callee(call).filter(|_| call.kind() == "call_expression")?;
     if !matches!(text(f, src), "useState" | "React.useState") {
         return None;
     }
@@ -589,7 +589,7 @@ pub(crate) fn discover_domains(files: &[SourceFile]) -> Vec<Domain> {
                 // `status: readingStatus` or `status: v.optional(readingStatus)`
                 let ident = if value.kind() == "identifier" {
                     Some(text(value, src).to_string())
-                } else if value.kind() == "call_expression" && value.child_by_field_name("function").map(|f| text(f, src)) == Some("v.optional") {
+                } else if value.kind() == "call_expression" && crate::syntax::callee(value).map(|f| text(f, src)) == Some("v.optional") {
                     value
                         .child_by_field_name("arguments")
                         .and_then(|a| a.named_child(0))

@@ -92,8 +92,7 @@ fn build_index(files: &[SourceFile]) -> Index<'_> {
             "variable_declarator" => {
                 let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) else { return };
                 let value = unwrap_expr(value);
-                if value.kind() == "call_expression" && value.child_by_field_name("function").map(|f| text(f, src).starts_with("v.")).unwrap_or(false)
-                {
+                if value.kind() == "call_expression" && crate::syntax::callee(value).map(|f| text(f, src).starts_with("v.")).unwrap_or(false) {
                     index.validators.entry(text(name, src).to_string()).or_insert(Decl { node: value, file });
                 }
             }
@@ -113,7 +112,7 @@ fn build_index(files: &[SourceFile]) -> Index<'_> {
 fn define_table_object<'t>(value: Node<'t>, src: &str) -> Option<Node<'t>> {
     let mut found = None;
     walk(value, &mut |n| {
-        if found.is_none() && n.kind() == "call_expression" && n.child_by_field_name("function").map(|f| text(f, src)) == Some("defineTable") {
+        if found.is_none() && n.kind() == "call_expression" && crate::syntax::callee(n).map(|f| text(f, src)) == Some("defineTable") {
             found = n.child_by_field_name("arguments").and_then(|a| a.named_child(0)).map(unwrap_expr).filter(|o| o.kind() == "object");
         }
     });
@@ -143,7 +142,7 @@ fn convex_shape(node: Node, file: &SourceFile, index: &Index, depth: usize, seen
     if node.kind() != "call_expression" {
         return (Shape::Any, false);
     }
-    let callee = node.child_by_field_name("function").map(|f| text(f, src)).unwrap_or("");
+    let callee = crate::syntax::callee(node).map(|f| text(f, src)).unwrap_or("");
     let args: Vec<Node> = node.child_by_field_name("arguments").map(named_children).unwrap_or_default();
     let shape = match callee {
         "v.string" | "v.bytes" => Shape::String,

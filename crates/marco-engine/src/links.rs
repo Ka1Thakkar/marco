@@ -128,7 +128,7 @@ pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Fact
     next_routes(files, &mut links);
     remix(files, &nodes, &mut links, &mut entries);
     ipc(files, &nodes, calls, &mut links, &mut entries);
-    tauri(files, &nodes, rust, &mut links);
+    tauri(files, &nodes, rust, calls, &mut links);
     trpc(files, &nodes, calls, &mut links, &mut entries);
     for (file, range, name) in entries {
         facts.add_entry(file, range, name);
@@ -168,7 +168,7 @@ fn handler_of(file: usize, arg: Node, calls: &CallIndex) -> Option<Handler> {
 
 /// `receiver.method(...)`: the receiver's text and the method name.
 fn method_call<'t>(call: Node<'t>, src: &'t str) -> Option<(Node<'t>, &'t str)> {
-    let f = call.child_by_field_name("function").filter(|f| f.kind() == "member_expression")?;
+    let f = crate::syntax::callee(call).filter(|f| f.kind() == "member_expression")?;
     Some((f.child_by_field_name("object")?, text(f.child_by_field_name("property")?, src)))
 }
 
@@ -200,7 +200,7 @@ fn via(node: Node, src: &str) -> String {
     let mut cur = node.parent();
     while let Some(n) = cur {
         if n.kind() == "call_expression"
-            && let Some(f) = n.child_by_field_name("function")
+            && let Some(f) = crate::syntax::callee(n)
         {
             return crate::syntax::one_line(text(f, src), 40);
         }
@@ -677,7 +677,7 @@ fn remix(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut
         let mut fetchers: BTreeSet<&str> = BTreeSet::new();
         let mut submits: BTreeSet<&str> = BTreeSet::new();
         for &n in &nodes[fi].calls {
-            let Some(callee) = n.child_by_field_name("function").map(|f| text(f, src)) else { continue };
+            let Some(callee) = crate::syntax::callee(n).map(|f| text(f, src)) else { continue };
             let Some(name) = n.parent().filter(|p| p.kind() == "variable_declarator").and_then(|p| p.child_by_field_name("name")) else { continue };
             if name.kind() != "identifier" || !callee.starts_with("use") {
                 continue;
@@ -710,7 +710,7 @@ fn remix(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut
                     }
                     _ => {}
                 }
-            } else if n.child_by_field_name("function").is_some_and(|f| f.kind() == "identifier" && submits.contains(text(f, src))) {
+            } else if crate::syntax::callee(n).is_some_and(|f| f.kind() == "identifier" && submits.contains(text(f, src))) {
                 let opts = a.get(1).copied();
                 let m = opts.and_then(|o| crate::http::property(o, "method", src)).map(|m| crate::http::value(m, src, 0).to_ascii_uppercase());
                 found.push((n, opts.and_then(|o| crate::http::property(o, "action", src)), m.unwrap_or_else(|| "GET".into()), "submit"));
@@ -780,8 +780,9 @@ fn ipc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Lin
                 continue;
             }
             let a = args(n);
-            let Some(channel) = a.first().and_then(|c| static_string(*c, src)) else { continue };
+            let Some(&first) = a.first() else { continue };
             if (main && matches!(method, "handle" | "handleOnce" | "on" | "once")) || (renderer && matches!(method, "on" | "once")) {
+                let Some(channel) = static_string(first, src) else { continue };
                 let handler = a.get(1).and_then(|h| handler_of(fi, *h, calls));
                 if let Some(Handler::Code { file: hf, at }) = &handler
                     && *hf == fi
@@ -796,7 +797,9 @@ fn ipc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Lin
             } else if (renderer && matches!(method, "invoke" | "send" | "sendSync")) || receiver.ends_with("webContents") && method == "send" {
                 // The renderer sends to the main process; `webContents.send` to a renderer.
                 let to = if renderer { "main" } else { "renderer" };
-                pending.push((fi, (n.start_byte(), n.end_byte()), format!("{to}:{channel}"), format!("{receiver}.{method}")));
+                for (file, call, channel) in named(files, calls, fi, n, first) {
+                    pending.push((file, (call.start_byte(), call.end_byte()), format!("{to}:{channel}"), format!("{receiver}.{method}")));
+                }
             }
         }
     }
@@ -808,10 +811,26 @@ fn ipc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Lin
     }
 }
 
+/// The names a channel or command argument takes: a literal or constant at the call, or, when
+/// the call sits in a wrapper that takes the name as a parameter, the name each caller of the
+/// wrapper passes. Each is (file, call that names it, name).
+fn named<'a>(files: &'a [SourceFile], calls: &CallIndex<'a>, fi: usize, call: Node<'a>, arg: Node<'a>) -> Vec<(usize, Node<'a>, String)> {
+    let src = files[fi].text.as_str();
+    if let Some(s) = static_string(arg, src) {
+        return vec![(fi, call, s)];
+    }
+    let arg = unwrap_expr(arg);
+    if arg.kind() != "identifier" {
+        return Vec::new();
+    }
+    calls.passed(fi, call, text(arg, src)).into_iter().filter_map(|(f, c, a)| static_string(a, &files[f].text).map(|s| (f, c, s))).collect()
+}
+
 /// `#[tauri::command] fn name(...)` in Rust, called by `invoke("name")` from
 /// `@tauri-apps/api`. Rust is read line by line: an attribute, then the next `fn`.
-fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], links: &mut Links) {
-    for f in rust {
+fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], calls: &CallIndex, links: &mut Links) {
+    let tests = crate::lang::by_id("rust");
+    for f in rust.iter().filter(|f| !tests.is_some_and(|l| l.skips(&f.rel))) {
         let mut pending = false;
         for (i, line) in f.text.lines().enumerate() {
             let t = line.trim();
@@ -856,21 +875,23 @@ fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], links: &mut L
             if n.kind() != "call_expression" {
                 continue;
             }
-            let Some(callee) = n.child_by_field_name("function") else { continue };
+            let Some(callee) = crate::syntax::callee(n) else { continue };
             let named_invoke = callee.kind() == "identifier" && text(callee, src) == "invoke" || callee.kind() == "member_expression";
             if !named_invoke || !tauri_invoke(callee) {
                 continue;
             }
-            let Some(command) = args(n).first().and_then(|c| static_string(*c, src)) else { continue };
-            let id = format!("endpoint:tauri:{command}");
-            if links.endpoints.contains_key(&id) {
-                links.requests.push(Request {
-                    file: fi,
-                    at: (n.start_byte(), n.end_byte()),
-                    endpoint: id,
-                    via: text(callee, src).into(),
-                    confidence: Confidence::High,
-                });
+            let Some(&first) = args(n).first() else { continue };
+            for (file, call, command) in named(files, calls, fi, n, first) {
+                let id = format!("endpoint:tauri:{command}");
+                if links.endpoints.contains_key(&id) {
+                    links.requests.push(Request {
+                        file,
+                        at: (call.start_byte(), call.end_byte()),
+                        endpoint: id,
+                        via: text(callee, src).into(),
+                        confidence: Confidence::High,
+                    });
+                }
             }
         }
     }
@@ -896,7 +917,7 @@ fn trpc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Li
             if n.kind() != "call_expression" {
                 continue;
             }
-            let Some(f) = n.child_by_field_name("function") else { continue };
+            let Some(f) = crate::syntax::callee(n) else { continue };
             let callee = text(f, src);
             let last = callee.rsplit('.').next().unwrap_or(callee);
             if !(last == "router" || last.ends_with("Router")) || last == "Router" {

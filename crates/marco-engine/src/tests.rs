@@ -3002,3 +3002,46 @@ impl Job {
     assert_eq!(t("qualified"), vec![(v(&["*"]), v(&["C"]))], "a path names its enum among two of one name");
     assert_eq!(t("chain"), vec![(v(&["*"]), v(&["A"]))], "a long chain of reassignments stays bounded");
 }
+
+#[test]
+fn wrappers_pass_names_and_urls_through_to_their_callers() {
+    let api = r#"
+export const invoke = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
+  window.__TAURI__.core.invoke(command, args);
+export const send = (channel: string) => window.ipcRenderer.invoke(channel);
+export function get(path: string) { return fetch(`/api${path}`); }
+export function post(path: string) { return fetch("/v1" + path, { method: "POST" }); }
+"#;
+    let app = r#"
+import { invoke, send, get, post } from "./api";
+export function App() {
+  async function load(command: string) {
+    const g = await invoke<Graph>(command);
+  }
+  async function open() { await load("open_workspace"); }
+  async function refresh() { const r = await invoke<Refs>("refs"); }
+  async function ping() { await send("ping"); }
+  async function books() { await get("/books"); await post("/orders"); }
+}
+"#;
+    let main = r#"
+ipcMain.handle("ping", () => pong());
+function pong() {}
+"#;
+    let commands = r#"
+#[tauri::command]
+fn open_workspace() {}
+#[tauri::command]
+fn refs() {}
+"#;
+    let g = index_sources(&[("ui/api.ts", api), ("ui/App.tsx", app), ("electron/main.ts", main), ("src/main.rs", commands)], &[]).unwrap();
+    let requests: Vec<(String, String)> =
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| (e.from.clone(), e.to.clone())).collect();
+    let has = |from: &str, to: &str| requests.iter().any(|(f, t)| f.ends_with(from) && t == to);
+    assert!(has("App > open", "endpoint:tauri:open_workspace"), "a name through two wrappers: {requests:#?}");
+    assert!(has("App > refresh", "endpoint:tauri:refs"), "`await f<T>(x)` is a call of f");
+    assert!(has("App > ping", "endpoint:ipc:main:ping"), "an IPC channel through a wrapper");
+    assert!(has("App > books", "endpoint:http:GET /api/books"), "a template URL through a wrapper");
+    assert!(has("App > books", "endpoint:http:POST /v1/orders"), "a concatenated URL through a wrapper");
+    assert!(!requests.iter().any(|(_, t)| t.contains("{?}") || t.contains("{path}")), "no placeholder routes once callers are known");
+}
