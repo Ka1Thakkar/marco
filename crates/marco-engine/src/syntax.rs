@@ -114,9 +114,20 @@ pub(crate) fn callee(call: Node<'_>) -> Option<Node<'_>> {
 /// The type a function at `n` belongs to: the nearest enclosing class (TypeScript, Python,
 /// Java) or `impl`/`trait` (Rust). Methods' graph ids name it (see `lang::fn_id`).
 pub(crate) fn owner_type(n: Node, src: &str) -> Option<String> {
-    let mut cur = n.parent();
+    let mut cur = Some(n);
     while let Some(p) = cur {
+        let receiver = p.child_by_field_name("receiver").filter(|_| p.kind() == "method_declaration");
+        if p.id() == n.id() && receiver.is_none() {
+            cur = p.parent();
+            continue;
+        }
         match p.kind() {
+            // Go: `func (j *Job) Start()`, the receiver's type without `*` or type parameters.
+            "method_declaration" if let Some(receiver) = receiver => {
+                let param = named_children(receiver).into_iter().find(|c| c.kind() == "parameter_declaration")?;
+                let t = text(param.child_by_field_name("type")?, src).trim_start_matches('*');
+                return Some(t.split('[').next().unwrap_or(t).trim().to_string());
+            }
             "class_declaration"
             | "abstract_class_declaration"
             | "class"

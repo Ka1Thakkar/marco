@@ -3569,3 +3569,193 @@ export function build(schema: string, bridge: boolean) {
     assert_eq!(to, vec!["completed", "created"], "`j.state` from `j`'s fields, and COALESCE's fallback; not a push onto another `jobs`");
     assert!(initial(m).contains(&"completed"), "fields of records the caller builds are where new rows start");
 }
+
+#[test]
+fn go_typed_constants_and_struct_fields_make_a_machine() {
+    let models = r#"
+package models
+
+type StatusValue string
+
+const (
+	StatusPending StatusValue = "pending"
+	StatusRunning StatusValue = "running"
+	StatusSuccess StatusValue = "success"
+	StatusFailure StatusValue = "failure"
+	StatusKilled  StatusValue = "killed"
+)
+
+type Kind int
+
+const (
+	KindA Kind = iota
+	KindB
+)
+
+type Step struct {
+	ID    int64
+	State StatusValue
+}
+"#;
+    let pipeline = r#"
+package pipeline
+
+import "example.com/app/models"
+
+func New() *models.Step {
+	return &models.Step{State: models.StatusPending}
+}
+
+func (r *Runner) Start(step *models.Step) {
+	if step.State != models.StatusPending {
+		return
+	}
+	step.State = models.StatusRunning
+}
+
+func Finish(step *models.Step, err error) {
+	switch step.State {
+	case models.StatusRunning:
+		state := models.StatusSuccess
+		if err != nil {
+			state = models.StatusFailure
+		}
+		step.State = state
+	}
+}
+
+func Kill(step *models.Step) {
+	if step.State == models.StatusPending || step.State == models.StatusRunning {
+		step.State = models.StatusValue("killed")
+	}
+}
+
+func Reset(step *models.Step, v models.StatusValue) {
+	step.State = v
+}
+"#;
+    let g = index_sources(&[("models/step.go", models), ("pipeline/run.go", pipeline), ("pipeline/run_test.go", pipeline)], &[]).unwrap();
+    let m = machine(&g, "StatusValue");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let states: Vec<String> = m.states.iter().map(|s| s.value.clone()).collect();
+    assert_eq!(states, v(&["pending", "running", "success", "failure", "killed"]), "string constants give their stored values");
+    let pair = |trigger: &str| {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == trigger).collect();
+        assert_eq!(ts.len(), 1, "{trigger}: one write, tests skipped");
+        (ts[0].from.clone(), ts[0].to.clone())
+    };
+    assert_eq!(pair("New"), (v(&[]), v(&["pending"])), "a composite literal creates");
+    assert_eq!(pair("Start"), (v(&["pending"]), v(&["running"])), "an early return leaves only the other states");
+    assert_eq!(pair("Finish"), (v(&["running"]), v(&["success", "failure"])), "a switch case, and a local's last binding");
+    assert_eq!(pair("Kill"), (v(&["pending", "running"]), v(&["killed"])), "`||` of checks, and a conversion");
+    assert_eq!(pair("Reset"), (v(&["*"]), v(&["*"])), "a parameter cannot be followed");
+    assert!(g.state_machines.iter().all(|m| m.name != "Kind"), "a type no field holds is not a machine");
+}
+
+#[test]
+fn go_follows_packages_callers_and_values_built_in_place() {
+    let model = r#"
+package model
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+	Blocked Status = "blocked"
+	Killed  Status = "killed"
+	Done    Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+"#;
+    let report = r#"
+package report
+
+type Job struct {
+	Status string
+}
+
+func Summary(s string) *Job {
+	return &Job{Status: s}
+}
+"#;
+    let jobs = r#"
+package jobs
+
+import "example.com/app/model"
+
+func Build(blocked bool) *model.Job {
+	job := &model.Job{Status: model.Pending}
+	if blocked {
+		job.Status = model.Blocked
+	}
+	return job
+}
+
+func Saved(store Store) {
+	job := &model.Job{Status: model.Pending}
+	store.Save(job)
+	job.Status = model.Running
+}
+
+func markRunning(job model.Job) {
+	job.Status = model.Running
+}
+
+func kill(job *model.Job, state model.Status) {
+	job.Status = state
+}
+
+func Start(job *model.Job) {
+	if job.Status == model.Pending {
+		markRunning(*job)
+	}
+}
+
+func Cancel(job *model.Job, quiet bool) {
+	if job.Status != model.Pending && job.Status != model.Running {
+		return
+	}
+	state := model.Killed
+	if quiet {
+		state = model.Done
+	}
+	kill(job, state)
+}
+
+func Step(job *model.Job) {
+	switch job.Status {
+	case model.Pending:
+		job.Status = model.Running
+		if job.Status == model.Running {
+			job.Status = model.Done
+		}
+	case model.Running:
+	default:
+		return
+	}
+	job.Status = model.Killed
+}
+
+func Copy(dst *Other, src *model.Job) {
+	dst.Status = src.Status
+}
+"#;
+    let g = index_sources(&[("model/job.go", model), ("report/report.go", report), ("jobs/jobs.go", jobs)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let pairs = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    assert!(pairs("Summary").is_empty(), "report.Job is not model.Job");
+    assert!(pairs("Copy").is_empty(), "a struct of unknown type with a value that is not a state");
+    assert_eq!(pairs("Build"), vec![(v(&[]), v(&["pending"])), (v(&[]), v(&["blocked"]))], "set while the value is still being built");
+    assert_eq!(pairs("Saved")[1], (v(&["*"]), v(&["running"])), "once handed to a call, it is an update");
+    assert_eq!(pairs("markRunning"), vec![(v(&["pending"]), v(&["running"]))], "the check at the call site, on the argument's field");
+    assert_eq!(pairs("kill"), vec![(v(&["pending", "running"]), v(&["killed", "done"]))], "the values the caller passes");
+    let step = pairs("Step");
+    assert_eq!(step[0], (v(&["pending"]), v(&["running"])));
+    assert_eq!(step[1], (v(&["pending"]), v(&["done"])), "a check after a write here says nothing of the stored state");
+    assert_eq!(step[2], (v(&["pending", "running"]), v(&["killed"])), "the cases that leave a switch whose default returns");
+}

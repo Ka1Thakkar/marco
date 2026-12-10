@@ -420,6 +420,40 @@ Each creation evaluates to `*`, and most batch writes are not found.
 
 Every write in the scope is now found, with the right target state. The misses are the priors: marco reads `*` where the batch's tasks came from the `Enqueued` bitmap in another function. The other goldens are unchanged.
 
+### Go: typed constants, fields and writes
+
+Go is the fourth adapter (`crates/marco-engine/src/go/`). A domain is a named type over a basic type (`type StatusValue string`, `type State int`) with two or more typed constants, `iota` runs included. String constants give their stored values; other constants give their names. A struct field declared with the type holds it. Writes are assignments to such a field and composite literals that set it (`Step{State: StatusPending}`, a creation). Tests, `vendor/` and `testdata/` are skipped.
+
+* **Values.** A value can be a constant (bare or package-qualified), a conversion (`StatusValue("done")`), or a string literal of the type. It can also be a local: its last binding in a block around the write, plus every conditional binding after that. A parameter takes what each of its callers passes, up to 8 call sites.
+* **Owners.** The struct is found from a method receiver, a parameter's type or a local's composite literal. A package qualifier must name the holder's package (`metadata.Pipeline` is not `model.Pipeline`). An unqualified name must be in the holder's directory. A struct of unknown type counts only when its field name is unique to one type and the value is one of that type's states.
+* **Creations.** A field set on a value built in the same function, before anything is passed it, is part of building that value.
+* **Priors.** A prior comes from the enclosing `if` (`==`, `!=`, `&&`, `||`, `!`), from an early-exit `if` before the write, or from `switch x.F { case A, B: }`. A switch whose `default` returns leaves the states of its cases that fall out. A check counts only when no write to the field comes before it in the function, so a prior is the state the value came in with. When the function has no check, it takes the checks around every call site, on the argument's field (`UpdateToStatusRunning(store, *pipeline)` under `if pipeline.Status == StatusPending`).
+
+### woodpecker: a Go golden from source review
+
+woodpecker (`0ef63294`, Apache-2.0) is the first Go golden. It covers `model.StatusValue`, the one type behind `Pipeline.Status`, `Workflow.State` and `Step.State`. It was written from source review before marco was run on it. A prior state is the stored state of the row when the write runs, or none while the row is being built; the golden's notes list the callers each prior comes from.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| woodpecker, first run | 100.00% / 100.00% | 100.00% / 33.33% | 23.53% / 16.67% | 12.90% / 13.33% |
+| woodpecker | 100.00% / 100.00% | 100.00% / 66.67% | 50.00% / 54.17% | 48.28% / 46.67% |
+
+The first run exposed three faults:
+
+* `metadata.Pipeline{Status: ...}` was matched to `model.Pipeline`.
+* `m.Curr.Status = s` in the CLI was matched by field name alone.
+* `CalcStepStatus` lost its `switch` prior once a case wrote the field.
+
+The fixes are the package, value and check-order rules above. The second run adds creations built in place, caller checks, caller values, and switches that return by default. The other goldens are unchanged.
+
+The misses left need more:
+
+* **Helper checks.** Workflows are checked by a helper (`checkWorkflowState`) that returns an error.
+* **Merged status.** The status merged from children by `MergeStatusValues`.
+* **Earlier steps.** Priors that come from earlier steps of `Create` and `Approve`.
+
+`PipelineFilter.Status`, a query filter of the same type, is the one extra outside the three holders.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
