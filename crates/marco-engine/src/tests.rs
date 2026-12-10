@@ -80,7 +80,10 @@ fn shorthand_properties_write_the_const_they_name() {
 #[test]
 fn narrower_arg_validators_give_the_values_written() {
     let schema = r#"
-        export const tables = { notes: defineTable({ origin: v.union(v.literal("reader"), v.literal("import"), v.literal("ai")) }) };
+        export const tables = {
+            notes: defineTable({ origin: v.union(v.literal("reader"), v.literal("import"), v.literal("ai")) }),
+            books: defineTable({ origin: v.union(v.literal("import"), v.literal("ai")) }),
+        };
     "#;
     let contracts = r#"
         export const baseArgs = { text: v.string() };
@@ -94,12 +97,49 @@ fn narrower_arg_validators_give_the_values_written() {
         async function retag(ctx: MutationCtx, current: DocumentByName<DataModel, "notes"> | null, origin: string) {
             if (current) await ctx.db.patch(current._id, { origin: "ai" });
         }
+        async function other(ctx: MutationCtx, current: Doc<"notes">) {
+            await ctx.db.patch(current.bookId, { origin: "import" });
+        }
+        async function nested(ctx: MutationCtx, x: { _id: Id<"books">; note: Doc<"notes"> }, y: MyDoc<"notes">) {
+            await ctx.db.patch(x._id, { origin: "import" });
+            await ctx.db.patch(y._id, { origin: "import" });
+        }
+        export const either = internalMutation({ args: internalArgs, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.noteOrigin || "reader" });
+        } });
     "#;
     let g = index_sources(&[("schema.ts", schema), ("contracts.ts", contracts), ("notes.ts", code)], &["convex"]).unwrap();
     let m = machine(&g, "notes.origin");
     let create = m.transitions.iter().find(|t| t.trigger == "internalMutation:create > handler").expect("create");
     assert_eq!(create.to, vec!["reader".to_string(), "import".to_string()], "the argument's own values and the fallback");
     assert!(m.transitions.iter().any(|t| t.trigger == "retag" && t.to == vec!["ai".to_string()]), "a parameter typed as a notes document");
+    for f in ["other", "nested"] {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == f).collect();
+        assert!(
+            !ts.is_empty() && ts.iter().all(|t| t.provenance.reason.as_deref().is_some_and(|r| r.starts_with("could belong"))),
+            "{f}: another field's id, a nested Doc, or another generic names no table"
+        );
+    }
+    let either = m.transitions.iter().find(|t| t.trigger == "internalMutation:either > handler").expect("either");
+    assert_eq!(either.to, vec!["reader".to_string(), "import".to_string()], "`||` drops nothing here, nor adds the empty string");
+}
+
+#[test]
+fn or_fallback_replaces_a_falsy_argument() {
+    let code = r#"
+        export const tables = { notes: defineTable({ origin: v.union(v.literal(""), v.literal("reader"), v.literal("import")) }) };
+        export const create = mutation({ args: { origin: v.union(v.literal(""), v.literal("import")) }, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.origin || "reader" });
+        } });
+        export const keep = mutation({ args: { origin: v.union(v.literal(""), v.literal("import")) }, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.origin ?? "reader" });
+        } });
+    "#;
+    let g = index_sources(&[("notes.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "notes.origin");
+    let to = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).expect(trigger).to.clone();
+    assert_eq!(to("mutation:create > handler"), vec!["reader".to_string(), "import".to_string()]);
+    assert_eq!(to("mutation:keep > handler"), vec!["".to_string(), "reader".to_string(), "import".to_string()]);
 }
 
 #[test]

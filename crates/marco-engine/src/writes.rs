@@ -322,11 +322,14 @@ pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[Sour
     let mut scope = first.parent();
     while let Some(n) = scope {
         if is_function(n) {
-            // `current: Doc<"notes">` or `DocumentByName<DataModel, "notes">`, as a parameter.
-            if let Some(params) = n.child_by_field_name("parameters") {
+            // `patch(current._id, ..)` with `current: Doc<"notes">` or
+            // `DocumentByName<DataModel, "notes">` as a parameter. Only `_id` is the document's own;
+            // another field may hold an id of any table.
+            let own_id = first.kind() == "member_expression" && first.child_by_field_name("property").is_some_and(|p| text(p, src) == "_id");
+            if let Some(params) = n.child_by_field_name("parameters").filter(|_| own_id) {
                 for p in named_children(params) {
                     if p.child_by_field_name("pattern").is_some_and(|x| text(x, src) == var)
-                        && let Some(t) = p.child_by_field_name("type").and_then(|t| document_table(text(t, src)))
+                        && let Some(t) = p.child_by_field_name("type").and_then(|t| document_table(t, src))
                     {
                         return Some(t);
                     }
@@ -376,13 +379,35 @@ pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[Sour
     None
 }
 
-/// The table a Convex document type names: `Doc<"notes">`, `DocumentByName<DataModel, "notes">`.
-fn document_table(t: &str) -> Option<String> {
-    let start = t.find("Doc<").or_else(|| t.find("DocumentByName<"))?;
-    let rest = &t[start..];
-    let rest = &rest[rest.find(['"', '\''])?..];
-    let q = rest.chars().next()?;
-    rest[1..].split(q).next().filter(|x| !x.is_empty()).map(str::to_string)
+/// The table a Convex document type names: `Doc<"notes">`, `DocumentByName<DataModel, "notes">`,
+/// or either of them with `| null` or `| undefined`. Nothing else: not a type that merely contains one.
+fn document_table(t: Node, src: &str) -> Option<String> {
+    match t.kind() {
+        "type_annotation" | "parenthesized_type" => document_table(t.named_child(0)?, src),
+        "union_type" => {
+            let mut table = None;
+            for c in named_children(t) {
+                let empty = matches!(text(c, src), "null" | "undefined");
+                match document_table(c, src) {
+                    Some(x) if table.is_none() => table = Some(x),
+                    None if empty => {}
+                    _ => return None,
+                }
+            }
+            table
+        }
+        "generic_type" => {
+            let name = text(t.child_by_field_name("name")?, src);
+            if !matches!(name, "Doc" | "DocumentByName") {
+                return None;
+            }
+            let arg = named_children(t.child_by_field_name("type_arguments")?).pop()?;
+            let quoted = text(arg, src);
+            let q = quoted.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            quoted.strip_prefix(q)?.strip_suffix(q).filter(|x| !x.is_empty()).map(str::to_string)
+        }
+        _ => None,
+    }
 }
 
 /// For a dynamic value `args.<f>`, the validator of `<f>` in the enclosing
@@ -472,8 +497,13 @@ fn fallback_arg_type(value: Node, file: &SourceFile, files: &[SourceFile]) -> Op
         return None;
     }
     let fallback = eval_values(v.child_by_field_name("right")?, file, 0)?;
+    let or = v.child_by_field_name("operator").is_some_and(|o| text(o, src) == "||");
     match convex_arg_type(v.child_by_field_name("left")?, src, files)? {
         ArgType::Values(mut values) => {
+            // `||` replaces a falsy value; `??` keeps it.
+            if or {
+                values.remove("");
+            }
             values.extend(fallback);
             Some(ArgType::Values(values))
         }
