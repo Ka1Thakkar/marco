@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use ignore::gitignore::Gitignore;
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// How long the folder must stay quiet before the page hears of a change.
 /// Edits come in bursts (an agent writing several files, a save that writes
@@ -19,17 +19,41 @@ const QUIET: Duration = Duration::from_millis(250);
 
 /// The folder being watched. Dropping the watcher stops it and its thread.
 #[derive(Default)]
-pub struct Watching(Option<(PathBuf, RecommendedWatcher)>);
+pub struct Watching {
+    subscriptions: HashMap<String, PathBuf>,
+    watchers: HashMap<PathBuf, RecommendedWatcher>,
+}
 
 impl Watching {
-    /// Watch `root` instead of the folder watched before; nothing happens when
-    /// it is already watched.
-    pub fn set(&mut self, app: AppHandle, root: &Path) -> notify::Result<()> {
-        if self.0.as_ref().is_some_and(|(r, _)| r == root) {
-            return Ok(());
+    pub fn contains(&self, root: &Path) -> bool {
+        self.watchers.contains_key(root)
+    }
+    pub fn remove(&mut self, label: &str) -> Option<PathBuf> {
+        let old = self.subscriptions.remove(label);
+        self.watchers.retain(|root, _| self.subscriptions.values().any(|r| r == root));
+        old.filter(|r| !self.watchers.contains_key(r))
+    }
+    fn subscribe(
+        &mut self,
+        label: &str,
+        root: &Path,
+        create: impl FnOnce() -> notify::Result<RecommendedWatcher>,
+    ) -> notify::Result<Option<PathBuf>> {
+        if self.subscriptions.get(label).is_some_and(|r| r == root) {
+            return Ok(None);
         }
-        self.0 = None;
-        self.0 = Some((root.to_path_buf(), watch(app, root)?));
+        // Construct first: a failed new subscription keeps the old one intact.
+        if !self.watchers.contains_key(root) {
+            self.watchers.insert(root.to_path_buf(), create()?);
+        }
+        let old = self.subscriptions.insert(label.into(), root.to_path_buf());
+        self.watchers.retain(|r, _| self.subscriptions.values().any(|s| s == r));
+        Ok(old.filter(|r| !self.watchers.contains_key(r)))
+    }
+    pub fn set(&mut self, app: AppHandle, label: &str, root: &Path) -> notify::Result<()> {
+        if let Some(old) = self.subscribe(label, root, || watch(app.clone(), root))? {
+            app.state::<crate::windows::Projects>().get(&old).invalidate();
+        }
         Ok(())
     }
 }
@@ -68,6 +92,7 @@ fn watch(app: AppHandle, root: &Path) -> notify::Result<RecommendedWatcher> {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
+            app.state::<crate::windows::Projects>().get(&PathBuf::from(&root)).invalidate();
             let _ = app.emit("workspace-changed", &root);
         }
     });
@@ -129,6 +154,41 @@ impl Ignores {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_subscribers_and_another_project_close_in_arbitrary_order() {
+        let mut w = Watching::default();
+        let create = || notify::recommended_watcher(|_: notify::Result<notify::Event>| {});
+        for label in ["original", "middle", "last"] {
+            w.subscribe(label, Path::new("/same"), create).unwrap();
+        }
+        w.subscribe("other", Path::new("/other"), create).unwrap();
+        assert_eq!(w.watchers.len(), 2);
+        assert!(w.remove("middle").is_none());
+        assert!(w.remove("original").is_none());
+        assert_eq!(w.watchers.len(), 2);
+        assert_eq!(w.remove("last"), Some("/same".into()));
+        assert_eq!(w.watchers.len(), 1);
+        assert_eq!(w.subscriptions["other"], PathBuf::from("/other"));
+        assert_eq!(w.remove("other"), Some("/other".into()));
+        assert!(w.watchers.is_empty());
+    }
+
+    #[test]
+    fn subscriptions_share_watchers_preserve_refresh_and_release_last_owner() {
+        let mut w = Watching::default();
+        let create = || notify::recommended_watcher(|_: notify::Result<notify::Event>| {});
+        w.subscribe("a", Path::new("/a"), create).unwrap();
+        w.subscribe("b", Path::new("/a"), || panic!("duplicate watcher")).unwrap();
+        w.subscribe("a", Path::new("/a"), || panic!("refresh replaces watcher")).unwrap();
+        assert_eq!(w.watchers.len(), 1);
+        assert!(w.remove("a").is_none());
+        assert_eq!(w.watchers.len(), 1);
+        assert!(w.subscribe("b", Path::new("/failed"), || Err(notify::Error::generic("failed"))).is_err());
+        assert_eq!(w.subscriptions["b"], PathBuf::from("/a"));
+        assert_eq!(w.remove("b"), Some(PathBuf::from("/a")));
+        assert!(w.watchers.is_empty());
+    }
 
     #[test]
     fn only_files_the_engine_reads_are_relevant() {

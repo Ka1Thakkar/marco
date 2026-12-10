@@ -184,6 +184,29 @@ fn write(path: &Path, file: Map<String, Value>) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Session roots retain duplicates and empty picker windows.
+pub fn load_session(path: &Path) -> (bool, Vec<Option<PathBuf>>) {
+    let f = read(path);
+    let enabled = f.get("restoreWindows").and_then(Value::as_bool).unwrap_or(false);
+    let roots = f
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| if v.is_null() { Some(None) } else { v.as_str().filter(|s| path_ok(s)).map(|s| Some(PathBuf::from(s))) })
+        .collect();
+    (enabled, roots)
+}
+pub fn save_session(path: &Path, enabled: Option<bool>, roots: &[Option<PathBuf>]) -> Result<(), String> {
+    let _held = lock();
+    let mut f = read(path);
+    if let Some(enabled) = enabled {
+        f.insert("restoreWindows".into(), json!(enabled));
+    }
+    f.insert("windows".into(), json!(roots));
+    write(path, f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +215,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marco-config-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("config.json")
+    }
+
+    #[test]
+    fn concurrent_recents_and_session_updates_keep_all_sections() {
+        let p = temp("concurrent");
+        std::thread::scope(|scope| {
+            for i in 0..12 {
+                let p = &p;
+                scope.spawn(move || opened_project(p, &format!("/p/{i}")).unwrap());
+            }
+            let p = &p;
+            scope.spawn(move || save_session(p, Some(true), &[Some("/a".into()), None, Some("/a".into()), Some("/b".into())]).unwrap());
+        });
+        assert_eq!(load_projects(&p).recent.len(), 12);
+        assert_eq!(load_session(&p), (true, vec![Some("/a".into()), None, Some("/a".into()), Some("/b".into())]));
+        save_shortcuts(&p, &json!({"walk.play":"K"})).unwrap();
+        assert!(load_session(&p).0);
     }
 
     #[test]

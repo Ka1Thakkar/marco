@@ -1,3 +1,5 @@
+import { invoke } from "./api";
+import { machineMarkdown } from "./mermaid";
 import { Icon } from "./Icon";
 import { keyHint } from "./shortcuts";
 import { useMemo, useState } from "react";
@@ -35,6 +37,7 @@ const KINDS: [Kind, string][] = [
 ];
 export function Inspector({ machine }: { machine: Machine }) {
   const { s, dispatch } = useStore();
+  const [copied, setCopied] = useState("");
   const L=useMemo(()=>layout(machine),[machine]);
   const edge = L.edges.find((e) => e.key === s.edge);
   const ts =
@@ -57,6 +60,13 @@ export function Inspector({ machine }: { machine: Machine }) {
         <span className="sp" /><button className="x" data-toggle="right" aria-label="Hide right panel" title={"Hide right panel" + keyHint("panes.right", s.kover)} onClick={() => dispatch({ type: "pane", pane: "right" })}><Icon name="close" /></button>
       </div>
       <div className="pbody ins">
+        <button onClick={async () => {
+          try {
+            const source = await invoke<{repository?:string;headCommit?:string;baseCommit?:string}>("source_links", {base:s.dataset?.compare?.baseRef.commit ?? "WORKTREE", head:s.dataset?.compare?.headRef.commit ?? "WORKTREE"});
+            await navigator.clipboard.writeText(machineMarkdown(machine, s.dataset?.workspace.root ?? "", source.repository, source.headCommit, source.baseCommit));
+            setCopied("Copied");
+          } catch(e) { setCopied(`Copy failed: ${String(e)}`); }
+        }}>Copy Mermaid with sources</button><span role="status">{copied}</span>
         <div className="head">
           {(edge || s.state) && <div className="kicker">{machine.name}</div>}
           <h2>

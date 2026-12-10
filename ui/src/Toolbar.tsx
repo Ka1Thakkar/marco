@@ -1,3 +1,4 @@
+import { invoke } from "./api";
 import { PaneIcon, Icon, Mark } from "./Icon";
 import { useState } from "react";
 import { keyHint } from "./shortcuts";
@@ -132,6 +133,8 @@ export function ProjectMenu({
   const { open, recent } = filterProjects(list, q),
     rows = [...open, ...recent].filter((p) => p.exists !== false),
     active = rows[Math.min(hi, rows.length - 1)];
+  const [actionError, setActionError] = useState<string | null>(null);
+  const newWindow = async (path?: string) => { try { await invoke("new_window", {path}); setActionError(null); } catch(e) { setActionError(String(e)); } };
   const row = (p: Project) => {
     const cur = p.path === list.current,
       missing = p.exists === false;
@@ -162,6 +165,7 @@ export function ProjectMenu({
             ×
           </button>
         )}
+        <button disabled={missing} title="Open in New Window" aria-label={`Open ${p.name} in new window`} onClick={() => void newWindow(p.path)}>↗</button>
       </div>
     );
   };
@@ -204,6 +208,9 @@ export function ProjectMenu({
           </div>
         )}
       </div>
+      {actionError && <p role="alert">{actionError}</p>}
+      <button onClick={() => void newWindow()}>New window</button>
+      <button onClick={async () => { const path = await window.__TAURI__?.dialog.open({directory:true,multiple:false,title:"Open in New Window"}); if(path) await newWindow(path); }}>Open folder in new window…</button>
       {!inline && (
         <div className="pfoot">
           <button onClick={browse}>

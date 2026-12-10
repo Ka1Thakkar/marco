@@ -526,3 +526,6 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .flowkey .boxes span { display: inline-flex; align-items: center; gap: 8px; }
 .flowkey .boxes .sample { width: 24px; height: 16px; }
 .flowkey .fn.endpoint rect { stroke-dasharray: 3 2; }
+
+.window-controls { display:flex; gap:12px; align-items:center; padding:6px 14px; font-size:12px; flex-wrap:wrap; }
+.studio:has(.window-controls) { grid-template-rows: auto auto minmax(0,1fr); }

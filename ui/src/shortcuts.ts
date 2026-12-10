@@ -124,6 +124,8 @@ const RESERVED = new Set([
   "Mod+Z",
   "Mod+Shift+Z",
   "Mod+Y",
+  "Mod+N",
+  "Mod+Shift+N",
   "Mod+Q",
   "Mod+W",
   "Mod+H",

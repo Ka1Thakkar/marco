@@ -101,6 +101,7 @@ export interface Machine {
   shapeDiff?: (SchemaRow & { state: string })[];
 }
 export interface Graph {
+  indexedAt?: number;
   schemaVersion: string;
   workspace: {
     root: string;
@@ -136,6 +137,7 @@ export interface Comparison {
   headRef: GraphRef;
 }
 export interface GraphRef {
+  commit?: string;
   id?: string;
   name: string;
   kind: string;

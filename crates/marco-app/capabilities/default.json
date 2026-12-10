@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "The main window: core APIs, dragging the window by its toolbar, a folder picker, and opening files in an editor.",
   "windows": [
-    "main"
+    "main", "project-*"
   ],
   "permissions": [
     "core:default",
