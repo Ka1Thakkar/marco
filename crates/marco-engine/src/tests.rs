@@ -4235,3 +4235,51 @@ const Parser = struct {
     assert_eq!(states("start"), ["start", "word"], "`_` is not a tag");
     assert_eq!(states("head"), ["head", "body"], "each field takes the enum declared beside it");
 }
+
+#[test]
+fn zig_writes_reset_priors_and_locals_take_every_binding() {
+    let src = r#"
+const State = enum { idle, busy, done };
+
+const Job = struct {
+    state: State = .idle,
+
+    fn run(self: *Job) void {
+        if (self.state == .idle) {
+            self.state = .busy;
+            self.state = .done;
+        }
+    }
+
+    fn pick(self: *Job, flag: bool) void {
+        var next: State = .idle;
+        if (flag) next = .busy;
+        self.state = next;
+    }
+};
+
+const A = struct {
+    state: Phase = .one,
+    const Phase = enum { one, two };
+    fn go(self: *A) void { self.state = .two; }
+};
+
+const B = struct {
+    state: Phase = .x,
+    const Phase = enum { x, y };
+    fn go(self: *B) void { self.state = .y; }
+};
+"#;
+    let g = index_sources(&[("main.zig", src)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut run: Vec<_> = m.transitions.iter().filter(|t| t.trigger == "run").map(|t| (t.from.clone(), t.to.clone())).collect();
+    run.sort();
+    assert_eq!(run, [(v(&["busy"]), v(&["done"])), (v(&["idle"]), v(&["busy"]))], "a write earlier in the block is the prior state");
+    let pick: Vec<_> = m.transitions.iter().filter(|t| t.trigger == "pick").map(|t| t.to.clone()).collect();
+    assert_eq!(pick, [v(&["idle", "busy"])], "a reassigned local may hold either value");
+    let mut ids: Vec<&str> = g.state_machines.iter().filter(|m| m.name == "Phase").map(|m| m.id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "same-name enums in one file get distinct ids: {ids:?}");
+}

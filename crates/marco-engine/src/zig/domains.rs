@@ -30,6 +30,8 @@ struct Enum {
     start: usize,
     /// The bytes of the struct, block or file it is declared in.
     scope: (usize, usize),
+    /// The struct it is declared in, if any, to tell same-name enums apart.
+    parent: Option<String>,
     tags: Vec<String>,
 }
 
@@ -67,7 +69,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 .collect();
             if tags.len() >= 2 {
                 let scope = n.parent().map_or((0, src.len()), |p| (p.start_byte(), p.end_byte()));
-                enums.push(Enum { name: text(*name, src).to_string(), fi, start: n.start_byte(), scope, tags });
+                enums.push(Enum { name: text(*name, src).to_string(), fi, start: n.start_byte(), scope, parent: owner(n, src), tags });
             }
         });
     }
@@ -195,7 +197,8 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         .filter(|(d, _)| keep(d))
         .map(|(mut d, e)| {
             if count[&d.name] > 1 {
-                d.id = format!("zig:{}.{}", files[e.fi].rel.trim_end_matches(".zig").replace('/', "."), d.name);
+                let parent = e.parent.as_ref().map(|p| format!("{p}.")).unwrap_or_default();
+                d.id = format!("zig:{}.{parent}{}", files[e.fi].rel.trim_end_matches(".zig").replace('/', "."), d.name);
             }
             d
         })
@@ -333,16 +336,33 @@ fn values(n: Node, e: &Enum, src: &str, depth: usize) -> Option<States> {
         "identifier" => {
             let name = text(n, src);
             let f = function(n)?;
-            let mut last = None;
+            // Every binding before the use: the declaration and any reassignment, since a
+            // branch may have taken either.
+            let mut bound = Vec::new();
             walk(f, &mut |d| {
-                if d.kind() == "variable_declaration" && d.end_byte() <= n.start_byte() {
-                    let kids = named_children(d);
-                    if kids.first().is_some_and(|k| k.kind() == "identifier" && text(*k, src) == name) {
-                        last = kids.last().copied().filter(|v| v.id() != kids[0].id());
+                if d.end_byte() > n.start_byte() {
+                    return;
+                }
+                let pair = match d.kind() {
+                    "variable_declaration" => {
+                        let kids = named_children(d);
+                        kids.first().copied().zip(kids.last().copied().filter(|v| v.id() != kids[0].id()))
                     }
+                    "assignment_expression" => d.child_by_field_name("left").zip(d.child_by_field_name("right")),
+                    _ => None,
+                };
+                if let Some((k, v)) = pair
+                    && k.kind() == "identifier"
+                    && text(k, src) == name
+                {
+                    bound.push(v);
                 }
             });
-            values(last?, e, src, depth + 1)
+            let mut out = States::new();
+            for v in bound {
+                out.extend(values(v, e, src, depth + 1)?);
+            }
+            (!out.is_empty()).then_some(out)
         }
         _ => None,
     }
@@ -467,9 +487,11 @@ fn prior(w: Node, target: &str, e: &Enum, all: &States, file: &SourceFile, guard
             "block" => {
                 // Early exits before the write, since the field was last written.
                 let mut exits: Vec<(States, Node)> = Vec::new();
+                let mut written = None;
                 for s in named_children(p).into_iter().take_while(|s| s.end_byte() <= child.start_byte()) {
-                    if assignment(s).is_some_and(|(l, _)| text(l, src) == target) {
+                    if let Some((_, v)) = assignment(s).filter(|(l, _)| text(*l, src) == target) {
                         exits.clear();
+                        written = Some((s, v));
                     } else if s.kind() == "if_statement"
                         && !named_children(s).iter().any(|c| c.kind() == "else_clause")
                         && let Some(cond) = s.child_by_field_name("condition")
@@ -480,6 +502,13 @@ fn prior(w: Node, target: &str, e: &Enum, all: &States, file: &SourceFile, guard
                 }
                 for (set, cond) in exits {
                     narrow(set, cond, false, guards);
+                }
+                // A write earlier in this block sets the prior state; checks around the block came before it.
+                if let Some((s, v)) = written {
+                    if let Some(set) = values(v, e, src, 0) {
+                        narrow(set, s, true, guards);
+                    }
+                    break;
                 }
             }
             "function_declaration" | "test_declaration" => break,
