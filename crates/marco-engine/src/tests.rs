@@ -2601,6 +2601,8 @@ def fail(names) -> str:
 #[test]
 fn tables_declared_in_code_give_defaults_and_keep_placeholders_apart() {
     let schema = r#"
+from app.schema.model import Table, column
+
 def queue_table(settings):
     return Table(name=TableName(settings.queue_table), columns=(column("id", "bigint"), column("status", settings.status_type, not_null=True)))
 
@@ -2621,12 +2623,14 @@ def pick(s) -> str:
 def reset(s) -> str:
     return f"UPDATE {s.schedules_table} SET status = 'queued' WHERE status = 'picked'"
 "#;
-    let g = index_sources(&[("app/schema.py", schema), ("app/queries.py", queries)], &[]).unwrap();
+    // A table that is not a schema: a terminal UI's, with a column default.
+    let ui = "from rich.table import Table\n\ndef show():\n    return Table(\"queue_table\", columns=(column(\"status\", default=\"hidden\"),))\n";
+    let g = index_sources(&[("app/schema.py", schema), ("app/queries.py", queries), ("app/ui.py", ui)], &[]).unwrap();
     let schedules = machine(&g, "schedules_table.status");
     assert_eq!(initial(schedules), vec!["queued"], "the f-string default's quoted word");
     assert!(schedules.transitions.iter().all(|t| ["pick", "reset"].contains(&t.trigger.as_str())), "{:?}", schedules.transitions);
     let queue = machine(&g, "queue_table.status");
-    assert!(initial(queue).is_empty(), "a column without a default gives no initial state");
+    assert!(initial(queue).is_empty(), "a column without a default gives no initial state, and a UI table is not a schema");
     assert!(queue.transitions.iter().any(|t| t.trigger == "fail"), "both tables declare status, so neither takes the other's writes");
 }
 
@@ -2979,6 +2983,66 @@ mod tests {
 }
 
 #[test]
+fn rust_offsets_move_an_integer_state_across_its_discriminants() {
+    let src = r#"
+pub enum MemberStatus {
+    Revoked = -1,
+    Invited = 0,
+    Accepted = 1,
+    Confirmed = 2,
+}
+
+const DIFF: i32 = 128;
+
+pub struct Member {
+    pub status: i32,
+}
+
+impl Member {
+    pub fn new() -> Self {
+        Self { status: MemberStatus::Invited as i32 }
+    }
+
+    pub fn accept(&mut self) {
+        if self.status == MemberStatus::Invited as i32 {
+            self.status = MemberStatus::Accepted as i32;
+        }
+    }
+
+    pub fn revoke(&mut self) -> bool {
+        if self.status > MemberStatus::Revoked as i32 {
+            self.status -= DIFF;
+            return true;
+        }
+        false
+    }
+
+    pub fn restore(&mut self) -> bool {
+        if MemberStatus::Invited as i32 > self.status {
+            self.status += DIFF;
+            return true;
+        }
+        false
+    }
+
+    pub fn bump(&mut self) {
+        self.status += 1;
+    }
+}
+"#;
+    let g = index_sources(&[("src/member.rs", src)], &[]).unwrap();
+    let m = machine(&g, "MemberStatus");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(pair("revoke"), (v(&["Invited", "Accepted", "Confirmed"]), v(&["Revoked"])), "`>` by discriminant, then down past all of them");
+    assert_eq!(pair("restore"), (v(&["Revoked"]), v(&["Invited", "Accepted", "Confirmed"])), "the variant on the left");
+    assert_eq!(pair("bump"), (v(&["*"]), v(&["*"])), "an offset from an unknown state lands anywhere");
+}
+
+#[test]
 fn rust_priors_respect_scope_order_and_alternatives() {
     let src = r#"
 pub enum State { A, B, C }
@@ -3155,7 +3219,7 @@ fn recordset_columns_take_the_fields_the_caller_serializes() {
 export function insertJobs(schema: string) {
   return `INSERT INTO job (name, state)
     SELECT j.name, COALESCE(j.state, 'created')
-    FROM json_to_recordset($1::json) AS j (name text, state text)`
+    FROM json_to_recordset($2::json) AS k (state text), json_to_recordset($1::json) AS j (name text, state text)`
 }
 export function start() { return "UPDATE job SET state = 'active' WHERE state = 'created'" }
 export function finish() { return "UPDATE job SET state = 'completed' WHERE state = 'active'" }
@@ -3166,6 +3230,7 @@ export function build(schema: string, bridge: boolean) {
   const jobs: unknown[] = []
   jobs.push({ name: 'a' })
   if (bridge) jobs.push({ name: 'b', state: 'completed' })
+  const other = () => { const jobs: unknown[] = []; jobs.push({ name: 'c', state: 'active' }); return jobs }
   return { text: plans.insertJobs(schema), values: [JSON.stringify(jobs)] }
 }
 "#;
@@ -3179,6 +3244,6 @@ export function build(schema: string, bridge: boolean) {
     let insert = m.transitions.iter().find(|t| t.trigger == "insertJobs").expect("the insert");
     let mut to = insert.to.clone();
     to.sort();
-    assert_eq!(to, vec!["completed", "created"], "the caller's `state` fields, and COALESCE's fallback");
+    assert_eq!(to, vec!["completed", "created"], "`j.state` from `j`'s fields, and COALESCE's fallback; not a push onto another `jobs`");
     assert!(initial(m).contains(&"completed"), "fields of records the caller builds are where new rows start");
 }

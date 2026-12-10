@@ -395,14 +395,45 @@ fn dsl_columns(file: &SourceFile) -> Vec<(String, String, Option<String>, usize)
         let t = t.trim_start_matches(['f', 'r', 'b', 'F', 'R', 'B']);
         let q = t.chars().next()?;
         let inner = t.strip_prefix(q)?.strip_suffix(q)?;
+        // Only the literal part: `{..}` interpolations (the cast's type) are not the value.
+        let mut literal = String::new();
+        let mut depth = 0usize;
+        for c in inner.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => literal.push(c),
+                _ => {}
+            }
+        }
+        let inner = literal.as_str();
         let word = match inner.split_once('\'') {
             Some((_, rest)) => rest.split('\'').next().unwrap_or(""),
             None => inner,
         };
         (!word.is_empty() && word.len() <= 64 && word.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')).then(|| word.to_string())
     };
+    // Schema imports: `from sqlalchemy import Table`, `import sqlalchemy as sa`, `from app.schema.model import Table`.
+    let mut imports: Vec<&str> = Vec::new();
     walk(file.tree_root(), &mut |n| {
-        if !matches!(n.kind(), "call" | "call_expression") || !matches!(callee_name(n, src), Some("Table" | "table")) {
+        if matches!(n.kind(), "import_from_statement" | "import_statement") {
+            let t = text(n, src);
+            if t.contains("sqlalchemy") || t.contains("schema") {
+                imports.push(t);
+            }
+        }
+    });
+    if imports.is_empty() {
+        return out;
+    }
+    // The name the call starts from (`Table`, or `sa` in `sa.Table`) comes from one of them.
+    let imported = |call: Node| {
+        let Some(f) = call.child_by_field_name("function") else { return false };
+        let root = text(f, src).split('.').next().unwrap_or("").trim();
+        imports.iter().any(|i| i.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == root))
+    };
+    walk(file.tree_root(), &mut |n| {
+        if !matches!(n.kind(), "call" | "call_expression") || !matches!(callee_name(n, src), Some("Table" | "table")) || !imported(n) {
             return;
         }
         let Some(name) = kwarg(n, "name", src).or_else(|| first(n)) else { return };
@@ -454,9 +485,31 @@ fn fields<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>) -> 
     if is_list(n.kind()) {
         elements(n, &mut objects);
     } else if n.kind() == "identifier" {
+        // The array's literal and pushes before it is serialized, in this function or a callback
+        // in it that does not declare its own `name`.
         let name = text(n, src);
         let Some(f) = enclosing_function(n) else { return out };
+        let at = n.start_byte();
+        let shadowed = |x: Node| {
+            let mut g = enclosing_function(x);
+            while let Some(h) = g.filter(|h| *h != f) {
+                let mut declares = h.child_by_field_name("parameters").is_some_and(|p| {
+                    let mut hit = false;
+                    crate::syntax::walk(p, &mut |i| hit |= i.kind() == "identifier" && text(i, src) == name);
+                    hit
+                });
+                crate::syntax::walk(h, &mut |d| {
+                    declares |= d.kind() == "variable_declarator" && d.child_by_field_name("name").is_some_and(|v| text(v, src) == name);
+                });
+                if declares {
+                    return true;
+                }
+                g = enclosing_function(h);
+            }
+            false
+        };
         crate::syntax::walk(f, &mut |x| match x.kind() {
+            _ if x.start_byte() >= at || shadowed(x) => {}
             "variable_declarator" | "assignment"
                 if x.child_by_field_name("name").or_else(|| x.child_by_field_name("left")).is_some_and(|v| text(v, src) == name) =>
             {

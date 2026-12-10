@@ -36,6 +36,9 @@ struct Enum<'t> {
     fi: usize,
     node: Node<'t>,
     variants: Vec<String>,
+    /// Each variant's discriminant (`Revoked = -1`, else one more than the last); `None` when one
+    /// is not an integer literal.
+    discriminants: Option<Vec<i64>>,
 }
 
 /// The variants an expression may evaluate to: of which enum, and whether some
@@ -82,14 +85,24 @@ impl<'t> Index<'t> {
             walk(f.tree_root(), &mut |n| match n.kind() {
                 "enum_item" if !in_test(n, src) => {
                     let (Some(name), Some(body)) = (n.child_by_field_name("name"), n.child_by_field_name("body")) else { return };
-                    let variants: Vec<String> = named_children(body)
-                        .into_iter()
-                        .filter(|v| v.kind() == "enum_variant")
-                        .filter_map(|v| v.child_by_field_name("name").map(|x| text(x, src).to_string()))
-                        .collect();
+                    let nodes: Vec<Node> = named_children(body).into_iter().filter(|v| v.kind() == "enum_variant").collect();
+                    let variants: Vec<String> =
+                        nodes.iter().filter_map(|v| v.child_by_field_name("name").map(|x| text(x, src).to_string())).collect();
+                    let mut next = 0i64;
+                    let discriminants = nodes
+                        .iter()
+                        .map(|v| {
+                            let d = match v.child_by_field_name("value") {
+                                Some(x) => text(x, src).replace([' ', '_'], "").parse::<i64>().ok()?,
+                                None => next,
+                            };
+                            next = d.checked_add(1)?;
+                            Some(d)
+                        })
+                        .collect::<Option<Vec<i64>>>();
                     if variants.len() >= 2 {
                         ix.by_name.entry(text(name, src).to_string()).or_default().push(ix.enums.len());
-                        ix.enums.push(Enum { name: text(name, src).to_string(), fi, node: n, variants });
+                        ix.enums.push(Enum { name: text(name, src).to_string(), fi, node: n, variants, discriminants });
                     }
                 }
                 "call_expression" => {
@@ -317,6 +330,8 @@ struct Found<'t> {
     /// The field's own expression (`self.status`), for matching guards; `None` for a creation.
     target: Option<String>,
     vals: Vals,
+    /// An integer-encoded state moved by an offset (`self.status -= DIFF`): `-1` down, `1` up.
+    step: i8,
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
@@ -359,7 +374,30 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 let vals = ix.eval(fi, right, 0);
                 let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
                 if en.is_some() || owner.is_some() {
-                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals });
+                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals, step: 0 });
+                }
+            }
+            // `self.status -= ACTIVATE_REVOKE_DIFF`: an integer state moved by a positive offset.
+            "compound_assignment_expr" => {
+                let (Some(left), Some(op), Some(right)) =
+                    (n.child_by_field_name("left"), n.child_by_field_name("operator"), n.child_by_field_name("right"))
+                else {
+                    return;
+                };
+                let step = match text(op, src) {
+                    "+=" => 1,
+                    "-=" => -1,
+                    _ => return,
+                };
+                if left.kind() != "field_expression" || in_test(n, src) || text(right, src).trim_start().starts_with('-') {
+                    return;
+                }
+                let (Some(recv), Some(field)) = (left.child_by_field_name("value"), left.child_by_field_name("field")) else { return };
+                let field = text(field, src).to_string();
+                let owner = ix.receiver_type(fi, recv);
+                let en = owner.as_deref().and_then(|o| typed(o, &field));
+                if en.is_some() || owner.is_some() {
+                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals: Vals::dynamic(), step });
                 }
             }
             "struct_expression" => {
@@ -382,7 +420,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                     let vals = ix.eval(fi, value, 0);
                     let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
                     if en.is_some() || owner.is_some() {
-                        found.push(Found { en, owner: owner.clone(), field, fi, node: init, target: None, vals });
+                        found.push(Found { en, owner: owner.clone(), field, fi, node: init, target: None, vals, step: 0 });
                     }
                 }
             }
@@ -456,10 +494,6 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
     let file = &ix.files[w.fi];
     let src = file.text.as_str();
     let creates = w.target.is_none();
-    let mut to: Vec<String> = d.values.iter().filter(|v| w.vals.variants.contains(*v)).cloned().collect();
-    if w.vals.dynamic || to.is_empty() {
-        to.push("*".into());
-    }
     let mut guards = Vec::new();
     let (from, from_source) = if creates {
         (vec![], FromSource::None)
@@ -469,6 +503,11 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
             _ => (vec!["*".to_string()], FromSource::Unknown),
         }
     };
+    let mut to: Vec<String> =
+        if w.step != 0 { offset(&ix.enums[en], &from, w.step) } else { d.values.iter().filter(|v| w.vals.variants.contains(*v)).cloned().collect() };
+    if (w.step == 0 && w.vals.dynamic) || to.is_empty() {
+        to.push("*".into());
+    }
     let reason = match from_source {
         FromSource::Guard => format!("the write is guarded by a check of `{}`", w.field),
         FromSource::None => "set when the value is built".to_string(),
@@ -491,6 +530,17 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
         reason: Some(reason),
         rule: Some("rust".into()),
     }
+}
+
+/// Where an offset moves an integer-encoded state: past every prior state in its direction, to
+/// the variants there (`status -= DIFF` from `Invited`/`Accepted`/`Confirmed` to `Revoked`). The
+/// encoding keeps the old value recoverable, so the move lands on that side, not one exact value.
+fn offset(e: &Enum, from: &[String], step: i8) -> Vec<String> {
+    let Some(ds) = &e.discriminants else { return Vec::new() };
+    let of = |v: &str| e.variants.iter().position(|x| x == v).map(|i| ds[i]);
+    let Some(prior) = from.iter().map(|v| of(v)).collect::<Option<Vec<i64>>>() else { return Vec::new() };
+    let (Some(lo), Some(hi)) = (prior.iter().min(), prior.iter().max()) else { return Vec::new() };
+    e.variants.iter().zip(ds).filter(|(_, d)| if step < 0 { *d < lo } else { *d > hi }).map(|(v, _)| v.clone()).collect()
 }
 
 /// The states the field may be in before the write, from the checks around it.
@@ -648,6 +698,31 @@ fn truth(ix: &Index, fi: usize, cond: Node, target: &str, en: usize, state: &str
                     };
                     if op == "==" { is } else { is.not() }
                 }
+                // `self.status > Status::Revoked as i32`, by discriminant.
+                op @ ("<" | "<=" | ">" | ">=") => {
+                    let (other, flip) = if same(text(l, src), target) {
+                        (r, false)
+                    } else if same(text(r, src), target) {
+                        (l, true)
+                    } else {
+                        return Truth::Unknown;
+                    };
+                    let v = ix.eval(fi, other, 0);
+                    let e = &ix.enums[en];
+                    let (Some(ds), true, false, 1) = (&e.discriminants, v.en == Some(en), v.dynamic, v.variants.len()) else {
+                        return Truth::Unknown;
+                    };
+                    let of = |name: &str| e.variants.iter().position(|x| x == name).map(|i| ds[i]);
+                    let (Some(a), Some(b)) = (of(state), v.variants.iter().next().and_then(|n| of(n))) else { return Truth::Unknown };
+                    let (a, b) = if flip { (b, a) } else { (a, b) };
+                    let holds = match op {
+                        "<" => a < b,
+                        "<=" => a <= b,
+                        ">" => a > b,
+                        _ => a >= b,
+                    };
+                    if holds { Truth::True } else { Truth::False }
+                }
                 _ => Truth::Unknown,
             }
         }
@@ -696,7 +771,7 @@ fn changed(f: Node, from: usize, to: usize, target: &str, src: &str) -> bool {
             return;
         }
         found = match n.kind() {
-            "assignment_expression" => n.child_by_field_name("left").is_some_and(|l| same(text(l, src), target)),
+            "assignment_expression" | "compound_assignment_expr" => n.child_by_field_name("left").is_some_and(|l| same(text(l, src), target)),
             "let_declaration" => root != "self" && n.child_by_field_name("pattern").and_then(|p| pattern_name(p, src)) == Some(root),
             _ => false,
         };

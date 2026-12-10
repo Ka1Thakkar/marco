@@ -679,7 +679,8 @@ impl Reader<'_> {
         // `x.state` or `state`, a column of `json_to_recordset($2) AS x (state text, ...)`: the
         // `state` of each element the code serializes into `$2`.
         let column = (b == a + 1 || (b == a + 3 && t[a + 1].kind == K::Dot)) && t[a].kind == K::Word && t[b - 1].kind == K::Word;
-        if column && let Some(p) = self.recordset(&t[b - 1].text) {
+        let qualifier = (b == a + 3).then(|| t[a].text.as_str());
+        if column && let Some(p) = self.recordset(qualifier, &t[b - 1].text) {
             return Value { params: BTreeSet::from([format!("{p}.{}", t[b - 1].text)]), ..Value::default() };
         }
         let Some(head) = t.get(a) else { return Value { dynamic: true, ..Value::default() } };
@@ -722,27 +723,47 @@ impl Reader<'_> {
     }
 
     /// The parameter whose JSON elements define `column`:
-    /// `json_to_recordset($2::json) AS x (name text, state text)` gives `2` for `state`.
-    fn recordset(&self, column: &str) -> Option<String> {
+    /// `json_to_recordset($2::json) AS x (name text, state text)` gives `2` for `x.state`, for
+    /// `j.state` when `(SELECT * FROM json_to_recordset(..) AS x (..)) j` wraps it, and for
+    /// `state` when no other recordset declares it.
+    fn recordset(&self, qualifier: Option<&str>, column: &str) -> Option<String> {
         let t = self.t;
-        (0..t.len()).find_map(|i| {
-            if !(t[i].is("json_to_recordset") || t[i].is("jsonb_to_recordset")) || !t.get(i + 1).is_some_and(|x| x.kind == K::Open) {
-                return None;
-            }
-            let close = close_of(t, i + 1);
-            let p = t.get(i + 2).filter(|x| x.kind == K::Param)?.text.clone();
-            // `AS alias (` or `alias (`, then the column definitions.
-            let mut j = close + 1;
-            if t.get(j).is_some_and(|x| x.is("as")) {
-                j += 1;
-            }
-            let open = j + 1;
-            if !t.get(open).is_some_and(|x| x.kind == K::Open) {
-                return None;
-            }
-            let end = close_of(t, open);
-            split(t, open + 1, end, |x| x.kind == K::Comma).into_iter().any(|(s, _)| t.get(s).is_some_and(|x| x.text == column)).then_some(p)
-        })
+        // Is the recordset at `i` named `q`, by its own alias or a subquery's around it?
+        let named = |i: usize, alias: &str, q: &str| {
+            alias.eq_ignore_ascii_case(q)
+                || (0..i).any(|o| {
+                    t[o].kind == K::Open && close_of(t, o) > i && alias_at(t, close_of(t, o) + 1).0.is_some_and(|a| a.eq_ignore_ascii_case(q))
+                })
+        };
+        let found: Vec<(usize, &str, String)> = (0..t.len())
+            .filter_map(|i| {
+                if !(t[i].is("json_to_recordset") || t[i].is("jsonb_to_recordset")) || !t.get(i + 1).is_some_and(|x| x.kind == K::Open) {
+                    return None;
+                }
+                let close = close_of(t, i + 1);
+                let p = t.get(i + 2).filter(|x| x.kind == K::Param)?.text.clone();
+                // `AS alias (` or `alias (`, then the column definitions.
+                let mut j = close + 1;
+                if t.get(j).is_some_and(|x| x.is("as")) {
+                    j += 1;
+                }
+                let alias = t.get(j).filter(|x| x.kind == K::Word)?.text.as_str();
+                let open = j + 1;
+                if !t.get(open).is_some_and(|x| x.kind == K::Open) {
+                    return None;
+                }
+                let end = close_of(t, open);
+                split(t, open + 1, end, |x| x.kind == K::Comma)
+                    .into_iter()
+                    .any(|(s, _)| t.get(s).is_some_and(|x| x.text == column))
+                    .then_some((i, alias, p))
+            })
+            .collect();
+        match qualifier {
+            Some(q) => found.into_iter().find(|(i, alias, _)| named(*i, alias, q)).map(|(_, _, p)| p),
+            None if found.len() == 1 => found.into_iter().next().map(|(_, _, p)| p),
+            None => None,
+        }
     }
 
     /// The prior-state tests of the rows a query region selects from `table`:
