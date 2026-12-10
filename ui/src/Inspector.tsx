@@ -185,17 +185,21 @@ export function Inspector({ machine }: { machine: Machine }) {
             className={
               "it tr " +
               (t.diff ?? "") +
-              (s.file === t.write.file && s.line === t.write.line ? " on" : "")
+              (s.file === t.write.file &&
+              s.line === t.write.line &&
+              s.side === (t.side ?? "head")
+                ? " on"
+                : "")
             }
           >
             <div className="tr-top">
               <span className="trig" title={label(t)}>
                 {label(t)}
               </span>
-              <i
-                className={"cdot " + t.provenance.confidence}
-                title={t.provenance.confidence + " confidence"}
-              />
+              <span className="tconf">
+                <i className={"cdot " + t.provenance.confidence} />
+                {t.provenance.confidence}
+              </span>
             </div>
             <div className="tr-move">
               {t.initial ? (

@@ -203,7 +203,9 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .sp-state.any { color: var(--muted); border-style: dashed; background: none; }
 .it.tr { display: grid; gap: 4px; padding: 9px 14px; }
 .it.tr:hover { background: var(--hover); }
-.it.tr.on { background: var(--acc-soft); box-shadow: inset 2px 0 var(--acc); }
+.it.tr.on { background: var(--acc-soft); }
+.it.tr.on:not(.add, .rem, .chg) { box-shadow: inset 2px 0 var(--acc); }
+.tr-top .tconf { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: 11px; color: var(--faint); }
 .tr-top { display: flex; align-items: center; gap: 8px; justify-content: space-between; min-width: 0; }
 .tr-top .trig { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .tr-move { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
