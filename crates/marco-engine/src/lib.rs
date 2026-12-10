@@ -65,7 +65,6 @@ pub fn index_with_options(root: &Path, options: &IndexOptions) -> Result<Graph> 
 pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     let text = |(rel, text): &&(&str, &str)| source::TextFile { rel: rel.to_string(), text: text.to_string() };
     let schemas = sources.iter().filter(|(rel, _)| rel.ends_with(".prisma")).map(|s| text(&s)).collect();
-    let rust = sources.iter().filter(|(rel, _)| rel.ends_with(".rs")).map(|s| text(&s)).collect();
     let sql = sources.iter().filter(|(rel, _)| rel.ends_with(".sql")).map(|s| text(&s)).collect();
     let mut langs = lang::files();
     let mut claimed = BTreeSet::new();
@@ -84,7 +83,6 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         npm_dependencies: npm.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
         has_package_json: !npm.is_empty(),
         schemas,
-        rust,
         sql,
         langs,
     };
@@ -115,7 +113,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("domains");
     let calls = callers::CallIndex::new(&ws.files);
     lap("calls");
-    let links = links::discover(&ws.files, &ws.rust, &mut facts, &calls);
+    let links = links::discover(&ws.files, &mut facts, &calls);
     lap("links");
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     defaults::apply(&ws.files, &facts, &mut domains);
@@ -135,7 +133,8 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     http::append(&mut graph, &ws.files, &facts, &calls);
     let flows: Vec<lang::Flow> = langs.iter().map(|(l, files)| l.flow(files, &graph)).collect();
     let routes: Vec<&lang::HttpRoute> = flows.iter().flat_map(|f| &f.routes).collect();
-    links::append(&mut graph, &ws.files, &facts, links, &routes);
+    let declared: BTreeSet<&str> = flows.iter().flat_map(|f| f.nodes.keys()).filter(|id| id.starts_with("endpoint:")).map(String::as_str).collect();
+    links::append(&mut graph, &ws.files, &facts, links, &routes, &declared);
     lang::merge(&mut graph, flows);
     links::mirrors(&mut graph, &domains);
     lap("graph");

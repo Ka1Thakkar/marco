@@ -68,6 +68,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     cx.axum_routes(&mut flow);
     cx.actix_routes(&mut flow);
     cx.jobs(&mut flow);
+    cx.commands(&mut flow);
     cx.calls(&mut flow);
     flow.prune(graph);
     flow
@@ -427,6 +428,27 @@ impl<'t> Cx<'_, 't> {
                 let prefix = scope_prefix(n, src).unwrap_or_default();
                 flow.http_route(&verb.to_uppercase(), &join(&prefix, &path), loc(&self.files[fi], n), &id, "actix", None);
             });
+        }
+    }
+
+    /// Tauri commands: `#[tauri::command]` (or `#[command]`) on a function the frontend calls
+    /// with `invoke("name")`. The TypeScript side links those calls to these endpoints.
+    fn commands(&self, flow: &mut Flow) {
+        for (d, def) in self.defs.iter().enumerate() {
+            let src = self.src(def.fi);
+            let mut prev = def.node.prev_named_sibling();
+            while let Some(a) = prev.filter(|a| matches!(a.kind(), "attribute_item" | "line_comment" | "block_comment")) {
+                prev = a.prev_named_sibling();
+                let Some(attr) = named_children(a).into_iter().find(|c| c.kind() == "attribute") else { continue };
+                let path = named_children(attr).into_iter().next().map_or("", |n| text(n, src));
+                if !matches!(path, "command" | "tauri::command") {
+                    continue;
+                }
+                let id = self.function(flow, d);
+                let attrs = BTreeMap::from([("command".into(), json!(def.name))]);
+                flow.endpoint("tauri", def.name, def.name.to_string(), loc(&self.files[def.fi], a), attrs, &id);
+                break;
+            }
         }
     }
 

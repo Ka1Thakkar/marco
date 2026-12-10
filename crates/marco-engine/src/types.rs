@@ -243,7 +243,6 @@ mod tests {
             npm_dependencies: Default::default(),
             has_package_json: true,
             schemas: Vec::new(),
-            rust: Vec::new(),
             sql: Vec::new(),
             langs: Vec::new(),
         };
@@ -275,7 +274,6 @@ mod tests {
             npm_dependencies: Default::default(),
             has_package_json: true,
             schemas: Vec::new(),
-            rust: Vec::new(),
             sql: Vec::new(),
             langs: Vec::new(),
         };

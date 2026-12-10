@@ -53,8 +53,6 @@ pub(crate) struct Workspace {
     pub has_package_json: bool,
     /// Schema files in other languages (`*.prisma`).
     pub schemas: Vec<TextFile>,
-    /// Rust files that may declare Tauri commands.
-    pub rust: Vec<TextFile>,
     /// SQL scripts: migrations, functions.
     pub sql: Vec<TextFile>,
     /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
@@ -68,7 +66,6 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut npm_dependencies = BTreeSet::new();
     let mut has_package_json = false;
     let mut schemas = Vec::new();
-    let mut rust = Vec::new();
     let mut sql = Vec::new();
     let mut langs = crate::lang::files();
     for entry in ignore::WalkBuilder::new(root).build() {
@@ -88,16 +85,6 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
                 schemas.push(TextFile { rel, text });
             }
             continue;
-        }
-        // Tauri commands are read as text; the Rust adapter also parses the file below.
-        if ext == "rs"
-            && !is_excluded(&rel)
-            && !rel.starts_with("target/")
-            && !rel.contains("/target/")
-            && let Ok(text) = std::fs::read_to_string(path)
-            && text.contains("command")
-        {
-            rust.push(TextFile { rel: rel.clone(), text });
         }
         // A Java adapter may also keep migrations as resources, so this does not claim the file.
         if ext == "sql"
@@ -121,13 +108,12 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     }
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
-    rust.sort_by(|a, b| a.rel.cmp(&b.rel));
     sql.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut langs {
         files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
         files.resources.sort_by(|a, b| a.rel.cmp(&b.rel));
     }
-    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, sql, langs })
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, sql, langs })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

@@ -303,6 +303,7 @@ The third slice (`rust/flow.rs`) links what starts a write to the function that 
   * Rocket mounts: `.mount(prefix, ..)` gathers the handlers in `routes![..]`, following helper functions such as `api::routes()` and `routes.append(&mut x::routes())`, and `use .. as` re-exports. A prefix built as `[base, "/api"].concat()` keeps only its literal parts.
   * Axum `.route("/x", post(a).get(b))` under `.nest(..)`. This includes a nest around the function that builds the router.
   * Actix `web::scope`, `web::resource(..).route(web::post().to(h))` and `.route("/x", web::get().to(h))`.
+* **Tauri commands.** `#[tauri::command]` functions are endpoints, read from the syntax tree, so commands in test code don't count. The TypeScript side links its `invoke` calls to whichever endpoints the adapters declare. Rust files are no longer scanned as text for this.
 * **Jobs.** `Job::new(schedule, || ..)` (job_scheduler, tokio-cron-scheduler) is a schedule endpoint for each function its closure calls.
 * **Calls.** Calls are resolved in this order:
   * a name in the same file

@@ -24,7 +24,7 @@ use crate::flow::owner;
 use crate::http::static_string;
 use crate::model::Domain;
 use crate::recognize::Facts;
-use crate::source::{SourceFile, TextFile};
+use crate::source::SourceFile;
 use crate::syntax::{args, is_function, loc, named_children, property_name, string_value, text, unwrap_expr, walk};
 
 type Range = (usize, usize);
@@ -57,7 +57,6 @@ const TRPC_CLIENT: [&str; 17] = [
 #[derive(Clone)]
 enum Handler {
     Code { file: usize, at: Range },
-    Rust { id: String, name: String, location: Location },
 }
 
 struct Endpoint {
@@ -118,7 +117,7 @@ impl<'t> Nodes<'t> {
 
 /// Find endpoints and the code that requests them, and name anonymous handlers
 /// as entries in `facts`.
-pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Facts, calls: &CallIndex) -> Links {
+pub(crate) fn discover(files: &[SourceFile], facts: &mut Facts, calls: &CallIndex) -> Links {
     let mut links = Links::default();
     let mut entries: Vec<(usize, Range, String)> = Vec::new();
     let nodes: Vec<Nodes> = files.iter().map(Nodes::new).collect();
@@ -128,7 +127,7 @@ pub(crate) fn discover(files: &[SourceFile], rust: &[TextFile], facts: &mut Fact
     next_routes(files, &mut links);
     remix(files, &nodes, &mut links, &mut entries);
     ipc(files, &nodes, calls, &mut links, &mut entries);
-    tauri(files, &nodes, rust, calls, &mut links);
+    tauri(files, &nodes, calls, &mut links);
     trpc(files, &nodes, calls, &mut links, &mut entries);
     for (file, range, name) in entries {
         facts.add_entry(file, range, name);
@@ -826,37 +825,9 @@ fn named<'a>(files: &'a [SourceFile], calls: &CallIndex<'a>, fi: usize, call: No
     calls.passed(fi, arg).into_iter().filter_map(|(f, c, a)| static_string(a, &files[f].text).map(|s| (f, c, s))).collect()
 }
 
-/// `#[tauri::command] fn name(...)` in Rust, called by `invoke("name")` from
-/// `@tauri-apps/api`. Rust is read line by line: an attribute, then the next `fn`.
-fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], calls: &CallIndex, links: &mut Links) {
-    let tests = crate::lang::by_id("rust");
-    for f in rust.iter().filter(|f| !tests.is_some_and(|l| l.skips(&f.rel))) {
-        let mut pending = false;
-        for (i, line) in f.text.lines().enumerate() {
-            let t = line.trim();
-            if t.starts_with("#[tauri::command") || t.starts_with("#[command") {
-                pending = true;
-                continue;
-            }
-            if !pending {
-                continue;
-            }
-            let Some((_, after)) = t.split_once("fn ") else {
-                // Other attributes and doc comments may sit between.
-                pending = t.starts_with("#[") || t.starts_with("//");
-                continue;
-            };
-            pending = false;
-            let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-            if name.is_empty() {
-                continue;
-            }
-            let column = line.len() - line.trim_start().len() + 1;
-            let location = Location { file: f.rel.clone(), line: i + 1, column };
-            let handler = Handler::Rust { id: format!("fn:{}:{name}", f.rel), name: name.clone(), location: location.clone() };
-            endpoint(links, "tauri", &name, name.clone(), location, BTreeMap::from([("command".into(), json!(name))]), Some(handler));
-        }
-    }
+/// Calls to Tauri's `invoke("name")` (from `@tauri-apps/api` or `window.__TAURI__`). The Rust
+/// adapter declares the `#[tauri::command]` endpoints they name.
+fn tauri(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Links) {
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
         let imports = &nodes[fi].imports;
@@ -881,17 +852,16 @@ fn tauri(files: &[SourceFile], nodes: &[Nodes], rust: &[TextFile], calls: &CallI
                 continue;
             }
             let Some(&first) = args(n).first() else { continue };
+            // The commands are declared in Rust, so these are checked against the Rust
+            // adapter's endpoints when the links are appended.
             for (file, call, command) in named(files, calls, fi, n, first) {
-                let id = format!("endpoint:tauri:{command}");
-                if links.endpoints.contains_key(&id) {
-                    links.requests.push(Request {
-                        file,
-                        at: (call.start_byte(), call.end_byte()),
-                        endpoint: id,
-                        via: text(callee, src).into(),
-                        confidence: Confidence::High,
-                    });
-                }
+                links.requests.push(Request {
+                    file,
+                    at: (call.start_byte(), call.end_byte()),
+                    endpoint: format!("endpoint:tauri:{command}"),
+                    via: text(callee, src).into(),
+                    confidence: Confidence::High,
+                });
             }
         }
     }
@@ -1057,7 +1027,16 @@ fn add_node(graph: &mut Graph, ids: &mut BTreeSet<String>, node: GraphNode) {
 
 /// Add endpoints, `requests` and `serves` edges; link the HTTP calls found by
 /// the client recognizer to the routes that serve them.
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, mut links: Links, other: &[&crate::lang::HttpRoute]) {
+/// `declared` holds the endpoints other languages' adapters declare (Rust's Tauri commands), which
+/// requests from TypeScript may name.
+pub(crate) fn append(
+    graph: &mut Graph,
+    files: &[SourceFile],
+    facts: &Facts,
+    mut links: Links,
+    other: &[&crate::lang::HttpRoute],
+    declared: &BTreeSet<&str>,
+) {
     // Routes other languages declare take clients too.
     for r in other {
         links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone() });
@@ -1091,7 +1070,6 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, mut
         );
         let target = match &e.handler {
             Some(Handler::Code { file, at }) => owner_at(*file, *at),
-            Some(Handler::Rust { id, name, location }) => Some((id.clone(), name.clone(), location.clone(), NodeKind::Function)),
             None => None,
         };
         let Some((id, name, location, kind)) = target else { continue };
@@ -1119,7 +1097,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, mut
     }
 
     let mut seen = BTreeSet::new();
-    for r in &links.requests {
+    for r in links.requests.iter().filter(|r| links.endpoints.contains_key(&r.endpoint) || declared.contains(r.endpoint.as_str())) {
         let Some((from, name, location, kind)) = owner_at(r.file, r.at) else { continue };
         let file = &files[r.file];
         let Some(at) = file.tree_root().descendant_for_byte_range(r.at.0, r.at.1) else { continue };
