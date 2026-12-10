@@ -96,7 +96,8 @@ async fn workspace(window: tauri::Window, ws: State<'_, Shared>, projects: State
 #[tauri::command]
 fn watch(path: String, window: tauri::Window, ws: State<'_, Shared>, watching: State<'_, Mutex<watch::Watching>>) -> Result<(), String> {
     let root = PathBuf::from(path).canonicalize().map_err(err)?;
-    if root_of(&ws, window.label())? != root {
+    let state = ws.lock().map_err(err)?;
+    if state.windows.get(window.label()).and_then(|w| w.root.as_ref()) != Some(&root) {
         return Err(SUPERSEDED.into());
     }
     watching.lock().map_err(err)?.set(window.app_handle().clone(), window.label(), &root).map_err(err)
@@ -120,7 +121,7 @@ async fn open_root(
     ws: State<'_, Shared>,
     projects: State<'_, windows::Projects>,
 ) -> Result<Value, String> {
-    let root = root.canonicalize().map_err(err)?;
+    let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     if !root.is_dir() {
         return Err("Choose a project folder".into());
     }
@@ -128,15 +129,22 @@ async fn open_root(
     let project = projects.get(&root);
     let r = root.clone();
     let d = tauri::async_runtime::spawn_blocking(move || project.index(force, || dataset(&r, &folder_name(&r)))).await.map_err(err)??;
-    if !ws.lock().map_err(err)?.commit(window.label(), request, root.clone()) {
-        if !window.state::<Mutex<watch::Watching>>().lock().map_err(err)?.contains(&root) {
-            projects.get(&root).invalidate();
+    // All navigation/subscription changes use Shared -> Watching. Closing uses
+    // the same order, so a completed index cannot resubscribe a dead window.
+    let active = {
+        let mut state = ws.lock().map_err(err)?;
+        let watching = window.state::<Mutex<watch::Watching>>();
+        let mut watching = watching.lock().map_err(err)?;
+        if !state.commit(window.label(), request, root.clone()) {
+            if !watching.contains(&root) {
+                projects.get(&root).invalidate();
+            }
+            return Err(SUPERSEDED.into());
         }
-        return Err(SUPERSEDED.into());
-    }
+        let _ = watching.set(window.app_handle().clone(), window.label(), &root);
+        state.windows.values().filter_map(|w| w.root.clone()).collect::<Vec<_>>()
+    };
     window.set_title(&format!("{} — marco — {}", folder_name(&root), root.display())).map_err(err)?;
-    let _ = window.state::<Mutex<watch::Watching>>().lock().map_err(err)?.set(window.app_handle().clone(), window.label(), &root);
-    let active = ws.lock().map_err(err)?.windows.values().filter_map(|w| w.root.clone()).collect::<Vec<_>>();
     projects.prune(&active);
     remember(&root);
     let _ = window.app_handle().emit("projects-changed", ());
@@ -263,14 +271,13 @@ fn create_window(app: &tauri::AppHandle, root: Option<PathBuf>) -> Result<(), St
         s.windows.insert(label.clone(), windows::Window { root, ..Default::default() });
         label
     };
-    let mut builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+    let builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
         .title("marco — Open project")
         .inner_size(1280.0, 820.0)
         .min_inner_size(720.0, 480.0);
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
-    }
+    let builder =
+        builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
     if let Err(e) = builder.build() {
         state.lock().map_err(err)?.windows.remove(&label);
         return Err(err(e));
@@ -279,17 +286,19 @@ fn create_window(app: &tauri::AppHandle, root: Option<PathBuf>) -> Result<(), St
     Ok(())
 }
 #[tauri::command]
-fn new_window(path: Option<String>, app: tauri::AppHandle) -> Result<(), String> {
+async fn new_window(path: Option<String>, app: tauri::AppHandle) -> Result<(), String> {
     let root = path.map(|p| PathBuf::from(p).canonicalize().map_err(err)).transpose()?;
     if root.as_ref().is_some_and(|r| !r.is_dir()) {
         return Err("Choose a project folder".into());
     }
-    create_window(&app, root)
+    tauri::async_runtime::spawn_blocking(move || create_window(&app, root)).await.map_err(err)?
 }
 #[tauri::command]
-fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
+async fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
     let root = app.state::<Shared>().lock().map_err(err)?.closed.pop().ok_or("No closed window to reopen")?;
-    if let Err(e) = create_window(&app, root.clone()) {
+    let saved = root.clone();
+    let handle = app.clone();
+    if let Err(e) = tauri::async_runtime::spawn_blocking(move || create_window(&handle, saved)).await.map_err(err)? {
         app.state::<Shared>().lock().map_err(err)?.closed.push(root);
         return Err(e);
     }
@@ -338,16 +347,24 @@ async fn source_links(base: Option<String>, head: Option<String>, window: tauri:
     .await
     .map_err(err)
 }
-fn main() {
-    let session = config::path().map(|p| config::load_session(&p)).unwrap_or_default();
-    let explicit = std::env::args_os().nth(1).map(PathBuf::from);
-    let roots = if let Some(root) = explicit {
+fn startup_roots(explicit: Option<PathBuf>, session: (bool, Vec<Option<PathBuf>>), last: Option<PathBuf>) -> Vec<Option<PathBuf>> {
+    if let Some(root) = explicit {
         vec![Some(root)]
     } else if session.0 && !session.1.is_empty() {
         session.1
     } else {
-        vec![None]
-    };
+        vec![last.filter(|p| p.is_dir())]
+    }
+}
+fn prepare_exit(app: &tauri::AppHandle) {
+    app.state::<Shared>().lock().unwrap().exiting = true;
+    persist_session(app);
+}
+fn main() {
+    let session = config::path().map(|p| config::load_session(&p)).unwrap_or_default();
+    let explicit = std::env::args_os().nth(1).map(PathBuf::from);
+    let last = config::path().and_then(|p| config::load_projects(&p).last).map(PathBuf::from);
+    let roots = startup_roots(explicit, session, last);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -357,9 +374,15 @@ fn main() {
         .setup(move |app| {
             // Register the configured main window before its page requests data.
             app.state::<Shared>().lock().unwrap().windows.insert("main".into(), windows::Window { root: roots[0].clone(), ..Default::default() });
-            for root in roots.iter().skip(1) {
-                create_window(app.handle(), root.clone()).map_err(std::io::Error::other)?;
-            }
+            let handle = app.handle().clone();
+            let restored = roots.iter().skip(1).cloned().collect::<Vec<_>>();
+            tauri::async_runtime::spawn_blocking(move || {
+                for root in restored {
+                    if let Err(e) = create_window(&handle, root) {
+                        eprintln!("Could not restore window: {e}");
+                    }
+                }
+            });
             use tauri::menu::SubmenuBuilder;
             let new_item = tauri::menu::MenuItem::with_id(app, "new-window", "New Window", true, Some("CmdOrCtrl+N"))?;
             let reopen_item = tauri::menu::MenuItem::with_id(app, "reopen-window", "Reopen Closed Window", true, Some("CmdOrCtrl+Shift+N"))?;
@@ -374,18 +397,38 @@ fn main() {
             } else {
                 menu.append(&SubmenuBuilder::new(app, "File").items(&[&new_item, &reopen_item]).build()?)?;
             }
+            // Freeze the session before native Cmd/Ctrl+Q can tear down windows.
+            for submenu in menu.items()?.into_iter().filter_map(|i| i.as_submenu().cloned()) {
+                for item in submenu.items()? {
+                    if let Some(predefined) = item.as_predefined_menuitem()
+                        && predefined.text()?.starts_with("Quit")
+                    {
+                        submenu.remove(&item)?;
+                        submenu.append(&tauri::menu::MenuItem::with_id(app, "quit-app", "Quit marco", true, Some("CmdOrCtrl+Q"))?)?;
+                    }
+                }
+            }
             app.set_menu(menu)?;
             Ok(())
         })
         .on_menu_event(|app, event| {
-            let result = match event.id().as_ref() {
-                "new-window" => create_window(app, None),
-                "reopen-window" => reopen_window(app.clone()),
-                _ => Ok(()),
-            };
-            if let Err(e) = result {
-                eprintln!("Window action failed: {e}");
+            if event.id().as_ref() == "quit-app" {
+                prepare_exit(app);
+                app.exit(0);
+                return;
             }
+            let id = event.id().as_ref().to_owned();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let result = match id.as_str() {
+                    "new-window" => new_window(None, app).await,
+                    "reopen-window" => reopen_window(app).await,
+                    _ => Ok(()),
+                };
+                if let Err(e) = result {
+                    eprintln!("Window action failed: {e}");
+                }
+            });
         })
         .invoke_handler(tauri::generate_handler![
             workspace,
@@ -409,15 +452,14 @@ fn main() {
             }
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
-                if let Some(root) = app.state::<Mutex<watch::Watching>>().lock().unwrap().remove(window.label()) {
-                    app.state::<windows::Projects>().get(&root).invalidate();
-                }
-                app.state::<Shared>().lock().unwrap().close(window.label());
-                // Preserve the last nonempty session when the final window closes.
                 let save = {
-                    let state = app.state::<Shared>();
-                    let s = state.lock().unwrap();
-                    !s.windows.is_empty() && !s.exiting
+                    let shared = app.state::<Shared>();
+                    let mut state = shared.lock().unwrap();
+                    state.close(window.label());
+                    if let Some(root) = app.state::<Mutex<watch::Watching>>().lock().unwrap().remove(window.label()) {
+                        app.state::<windows::Projects>().get(&root).invalidate();
+                    }
+                    !state.windows.is_empty() && !state.exiting
                 };
                 if save {
                     persist_session(app);
@@ -428,8 +470,7 @@ fn main() {
         .expect("marco failed to start")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
-                app.state::<Shared>().lock().unwrap().exiting = true;
-                persist_session(app);
+                prepare_exit(app);
             }
         });
 }
@@ -437,6 +478,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_preserves_last_project_without_affecting_explicit_picker_windows() {
+        let valid = std::env::temp_dir();
+        assert_eq!(startup_roots(None, (false, vec![Some("/ignored".into())]), Some(valid.clone())), vec![Some(valid.clone())]);
+        assert_eq!(startup_roots(None, (true, vec![]), Some(valid.clone())), vec![Some(valid)]);
+        let session = vec![Some("/a".into()), None, Some("/a".into()), Some("/b".into())];
+        assert_eq!(startup_roots(None, (true, session.clone()), None), session);
+        assert_eq!(startup_roots(Some("/explicit".into()), (true, session), None), vec![Some("/explicit".into())]);
+        assert_eq!(startup_roots(None, (false, vec![]), Some("/missing-marco-folder".into())), vec![None]);
+    }
 
     #[test]
     fn dataset_carries_sources_and_app_names() {

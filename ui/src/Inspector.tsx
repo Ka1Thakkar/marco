@@ -1,5 +1,5 @@
 import { invoke } from "./api";
-import { machineMarkdown } from "./mermaid";
+import { machineMarkdown, exportRefs } from "./mermaid";
 import { Icon } from "./Icon";
 import { keyHint } from "./shortcuts";
 import { useMemo, useState } from "react";
@@ -62,7 +62,7 @@ export function Inspector({ machine }: { machine: Machine }) {
       <div className="pbody ins">
         <button onClick={async () => {
           try {
-            const source = await invoke<{repository?:string;headCommit?:string;baseCommit?:string}>("source_links", {base:s.dataset?.compare?.baseRef.commit ?? "WORKTREE", head:s.dataset?.compare?.headRef.commit ?? "WORKTREE"});
+            const source = await invoke<{repository?:string;headCommit?:string;baseCommit?:string}>("source_links", exportRefs(s.mode,s.dataset?.compare));
             await navigator.clipboard.writeText(machineMarkdown(machine, s.dataset?.workspace.root ?? "", source.repository, source.headCommit, source.baseCommit));
             setCopied("Copied");
           } catch(e) { setCopied(`Copy failed: ${String(e)}`); }

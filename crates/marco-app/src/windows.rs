@@ -46,6 +46,7 @@ struct Entry {
     running: bool,
     generation: u64,
     result: Option<Result<Value, String>>,
+    completion: u64,
 }
 #[derive(Default)]
 pub struct Project {
@@ -58,19 +59,28 @@ impl Project {
         s.generation += 1;
         s.result = None;
     }
+    pub fn ready(&self) -> bool {
+        self.state.lock().unwrap().result.as_ref().is_some_and(Result::is_ok)
+    }
     pub fn index(&self, force: bool, build: impl Fn() -> Result<Value, String>) -> Result<Value, String> {
         let mut force = force;
         loop {
             let mut s = self.state.lock().unwrap();
             if s.running {
-                while s.running {
+                let completion = s.completion;
+                while s.running && s.completion == completion {
                     s = self.ready.wait(s).unwrap();
+                }
+                if s.completion != completion
+                    && let Some(result) = &s.result
+                {
+                    return result.clone();
                 }
                 // A joined run already satisfies a manual refresh too.
                 force = false;
             }
-            if !force && let Some(result) = &s.result {
-                return result.clone();
+            if !force && let Some(Ok(result)) = &s.result {
+                return Ok(result.clone());
             }
             let generation = s.generation;
             s.running = true;
@@ -81,6 +91,7 @@ impl Project {
             let changed = s.generation != generation;
             if !changed {
                 s.result = Some(result.clone());
+                s.completion += 1;
             }
             self.ready.notify_all();
             if !changed {
@@ -95,7 +106,7 @@ impl Project {
 pub struct Projects(pub Mutex<BTreeMap<PathBuf, Arc<Project>>>);
 impl Projects {
     pub fn roots(&self) -> Vec<PathBuf> {
-        self.0.lock().unwrap().keys().cloned().collect()
+        self.0.lock().unwrap().iter().filter(|(_, p)| p.ready()).map(|(r, _)| r.clone()).collect()
     }
     pub fn prune(&self, active: &[PathBuf]) {
         let mut projects = self.0.lock().unwrap();
@@ -116,6 +127,27 @@ impl Projects {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_opens_retry_without_force_and_are_not_listed_as_ready() {
+        let project = Project::default();
+        assert!(project.index(false, || Err("temporary".into())).is_err());
+        assert!(!project.ready());
+        assert_eq!(project.index(false, || Ok(serde_json::json!("recovered"))).unwrap(), serde_json::json!("recovered"));
+        let projects = Projects::default();
+        let failed = projects.get(Path::new("/failed"));
+        assert!(failed.index(false, || Err("temporary".into())).is_err());
+        assert!(projects.roots().is_empty());
+    }
+    #[test]
+    fn closed_window_cannot_commit_a_late_switch() {
+        let state = Arc::new(Mutex::new(Windows::default()));
+        state.lock().unwrap().windows.insert("closing".into(), Window::default());
+        let request = state.lock().unwrap().begin("closing", "/new".into()).unwrap();
+        state.lock().unwrap().close("closing");
+        let s = state.clone();
+        assert!(!std::thread::spawn(move || s.lock().unwrap().commit("closing", request, "/new".into())).join().unwrap());
+    }
+
     #[test]
     fn edits_during_index_rebuild_before_returning_to_subscribers() {
         let project = Project::default();

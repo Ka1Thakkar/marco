@@ -1,4 +1,4 @@
-import type { Machine } from "./types";
+import type { Comparison, Machine } from "./types";
 /** Markdown portable to issues, with a source reference for each transition. */
 export function machineMarkdown(machine: Machine, root: string, repository?: string, headCommit?: string, baseCommit?: string): string {
   const escape = (s: string) => s.replace(/[\r\n]/g, " ").replace(/"/g, "&quot;").replace(/`/g, "&#96;");
@@ -17,4 +17,8 @@ export function machineMarkdown(machine: Machine, root: string, repository?: str
   });
   if (!repository || !headCommit) lines.push("", "Source links open the local checkout in VS Code.");
   return lines.join("\n");
+}
+
+export function exportRefs(mode: "explore" | "compare", comparison?: Comparison) {
+  return {base: mode === "compare" ? comparison?.baseRef.commit ?? "WORKTREE" : "WORKTREE", head: mode === "compare" ? comparison?.headRef.commit ?? "WORKTREE" : "WORKTREE"};
 }
