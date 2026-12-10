@@ -79,7 +79,10 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .menu button { color: var(--ink); display: flex; justify-content: space-between; gap: 8px; width: 100%; border: 0; background: none; padding: 5px 12px; text-align: left; font-family: var(--mono); font-size: 12px; }
 .menu button:hover { background: var(--hover); } .menu button[disabled] { color: var(--faint); cursor: default; } .menu button[disabled]:hover { background: none; }
 .menu small { color: var(--muted); font-family: var(--ui); } .menu .cur { color: var(--acc); font-weight: 600; }
-.ds { position: relative; }
+.ds { position: relative; display: flex; align-items: center; gap: 2px; }
+.ds-re { width: 26px; height: 26px; border: 0; background: none; border-radius: var(--r); color: var(--faint); display: grid; place-items: center; }
+.ds-re:hover { background: var(--hover); color: var(--ink); } .ds-re[disabled] { color: var(--line); cursor: default; background: none; }
+.ds-re svg.i { width: 14px; height: 14px; }
 .projmenu { left: 0; width: 420px; }
 .projmenu .prow { display: flex; align-items: stretch; }
 .projmenu .prow.hi { background: var(--hover); }

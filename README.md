@@ -25,7 +25,8 @@ cargo run -p marco -- export FOLDER --format mermaid
 
 Without `FOLDER` the app reopens the folder it showed last. The project name in
 the toolbar opens a switcher (`Mod+Alt+O`): folders indexed this session switch
-instantly, and recent ones are listed below them. Both the recent list and
+instantly, and recent ones are listed below them. The button beside it
+(`Mod+Alt+R`) indexes the project again to pick up edits. Both the recent list and
 shortcut changes live in `~/.config/marco/config.json` (or
 `$MARCO_CONFIG_FILE`).
 

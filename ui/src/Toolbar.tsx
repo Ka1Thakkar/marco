@@ -265,6 +265,7 @@ export function Toolbar({
   open: () => void;
   projects: {
     show: () => void;
+    reindex: () => void;
     pick: (path: string) => void;
     forget: (path: string) => void;
   };
@@ -292,6 +293,16 @@ export function Toolbar({
         >
           {s.dataset?.workspace.name ?? "marco"}
           <span className="caret">▾</span>
+        </button>
+        <button
+          className="ds-re"
+          data-reindex
+          aria-label="Index again"
+          title={"Index again to pick up edits" + keyHint("workspace.reindex", s.kover)}
+          disabled={!!s.busy || !s.projects?.current}
+          onClick={projects.reindex}
+        >
+          <Icon name="refresh" />
         </button>
         {s.menu === "projects" && s.projects && (
           <ProjectMenu

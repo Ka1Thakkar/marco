@@ -50,18 +50,24 @@ export function App() {
     model?.machines.find((m) => m.name === s.machine) ??
     model?.machines.find((m) => m.lifecycle) ??
     model?.machines[0];
-  async function load(command: string, args?: Record<string, unknown>) {
+  /** Show a folder's dataset; true when it is now shown. */
+  async function load(
+    command: string,
+    args?: Record<string, unknown>,
+  ): Promise<boolean> {
     const n = ++loads.current;
     patch({ busy: "Indexing…", error: null });
     try {
       const graph = await invoke<Graph>(command, args);
-      if (n !== loads.current) return;
+      if (n !== loads.current) return false;
       dispatch({ type: "workspace", graph: normalize(graph) });
       const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
       if (n === loads.current) patch({ refs });
       void refreshProjects();
+      return n === loads.current;
     } catch (e) {
       if (n === loads.current) patch({ error: String(e), busy: null });
+      return false;
     }
   }
   async function open() {
@@ -90,6 +96,16 @@ export function App() {
     } catch (e) {
       patch({ error: String(e) });
     }
+  }
+  /** Index the shown folder again, keeping the picked machine and Compare's sides. */
+  async function reindex() {
+    const path = s.projects?.current,
+      c = s.mode === "compare" ? s.dataset?.compare : undefined,
+      picked = s.machine;
+    if (!path || s.busy) return;
+    if (!(await load("open_workspace", { path, reindex: true }))) return;
+    if (picked) patch({ machine: picked });
+    if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
   }
   async function switchTo(path: string) {
     patch({ menu: null });
@@ -215,6 +231,7 @@ export function App() {
     if (id.startsWith("panes."))
       dispatch({ type: "pane", pane: id.slice(6) as PaneName | "focus" });
     else if (id === "workspace.open") void open();
+    else if (id === "workspace.reindex") void reindex();
     else if (id === "workspace.switch") {
       if (s.menu === "projects") patch({ menu: null });
       else void showProjects();
@@ -343,6 +360,7 @@ export function App() {
         open={() => void open()}
         projects={{
           show: () => void showProjects(),
+          reindex: () => void reindex(),
           pick: (path) => void switchTo(path),
           forget: (path) => void forget(path),
         }}

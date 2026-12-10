@@ -61,6 +61,13 @@ const SHORTCUTS: Shortcut[] = [
     whileTyping: true,
   },
   {
+    id: "workspace.reindex",
+    label: "Index the project again",
+    group: "Navigate",
+    keys: "Mod+Alt+R",
+    whileTyping: true,
+  },
+  {
     id: "workspace.switch",
     label: "Switch project",
     group: "Navigate",

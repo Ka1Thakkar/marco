@@ -214,6 +214,8 @@ try {
     const canvas = document.querySelector(".canvas")?.getBoundingClientRect();
     return frame && canvas && frame.left >= canvas.left && frame.right <= canvas.right && frame.top >= canvas.top && frame.bottom <= canvas.bottom;
   });
+  await page.locator("[data-reindex]").click();
+  await page.locator(".cl").first().waitFor();
   await page.locator("[data-projects]").click();
   await page.locator(".projmenu").waitFor();
   assert.equal(await page.locator(".projmenu .prow").count(), 2, "open and recent projects");
@@ -319,7 +321,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    "Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, project switcher, compare, ref filtering, shortcut conflict/reset, theme import/export and appearance persistence; zero console errors.",
+    "Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, project switcher, reindex, compare, ref filtering, shortcut conflict/reset, theme import/export and appearance persistence; zero console errors.",
   );
 } catch (error) {
   console.error(await page.locator("body").innerText());
