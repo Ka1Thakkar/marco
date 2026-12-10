@@ -56,8 +56,8 @@ code did to them.
 Desktop installers for macOS, Windows and Linux, and CLI archives, are on
 [GitHub Releases](https://github.com/Ka1Thakkar/marco/releases). See the
 [installation guide](docs/install.md) for beta and stable channels and checksum
-verification. Builds are not yet code-signed, so your OS may ask you to confirm
-the first launch.
+verification. The macOS app is ad-hoc signed but not notarized, and the Windows
+installer is unsigned, so your OS may ask you to confirm the first launch.
 
 From source (Rust stable, Node 24 and npm):
 
@@ -175,7 +175,9 @@ to pick up edits.
 
 `Mod` is Cmd on macOS and Ctrl elsewhere. Every shortcut can be rebound in
 Settings (`Mod+,`). The recent list and shortcut changes live in
-`~/.config/marco/config.json` (or `$MARCO_CONFIG_FILE`).
+`config.json`: `$MARCO_CONFIG_FILE` if set, else
+`$XDG_CONFIG_HOME/marco/config.json` or `~/.config/marco/config.json`, and
+`%APPDATA%\marco\config.json` on Windows.
 
 ## Accuracy
 
