@@ -141,7 +141,9 @@ fn metric<T: Ord>(expected: &BTreeSet<T>, predicted: &BTreeSet<T>) -> Metric {
 fn compare(golden: &Golden, graph: &Graph) -> Result<Vec<MachineReport>> {
     let mut reports = Vec::new();
     for m in &golden.machines {
-        let candidates: Vec<_> = graph.state_machines.iter().filter(|p| p.name == m.name).collect();
+        // A name, or an id (`zig:src.vsr.replica.Status`) for sets that share a name.
+        let candidates: Vec<_> =
+            graph.state_machines.iter().filter(|p| p.name == m.name || p.id.strip_prefix("machine:") == Some(m.name.as_str())).collect();
         ensure!(candidates.len() <= 1, "ambiguous machine name: {} ({} candidates)", m.name, candidates.len());
         let predicted = candidates.first();
         let actual: Vec<_> = predicted

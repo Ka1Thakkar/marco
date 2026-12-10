@@ -62,8 +62,9 @@ Quote a numeric-only commit SHA to keep it a string. All fields other than `note
 are required. Unknown fields, duplicate machine names, empty state domains,
 unknown state references, and invalid source lines are rejected.
 
-* Machine names match exactly. A missing machine has no predicted facts and lowers
-  recall. Multiple inferred machines with the same golden name are an error;
+* Machine names match exactly. Where sets share a name, a golden can name the
+  machine by its id without the `machine:` prefix (`zig:src.vsr.replica.Status`).
+  A missing machine has no predicted facts and lowers recall. Multiple inferred machines with the same golden name are an error;
   silently choosing one could inflate accuracy.
 * States score as sets of literal values. Initial states score separately, with
   their own precision/recall; they are diagnostic and have no default gate.
@@ -481,6 +482,28 @@ The misses left need more:
 * **Earlier steps.** Priors that come from earlier steps of `Create` and `Approve`.
 
 `PipelineFilter.Status`, a query filter of the same type, is the one extra outside the three holders.
+
+### Zig: enums, fields, writes, routes and calls
+
+Zig is the fifth adapter (`crates/marco-engine/src/zig/`). A domain is an enum with two or more tags (`enum(u8)` and enums nested in structs included; the non-exhaustive `_` is not a tag). A struct field typed with it holds it, and so does a field at the top of a file, since a Zig file is a struct named after the file. A struct a generic returns (`return struct { const Replica = @This(); .. }`) takes its `@This()` alias as its name. Same-name enums resolve to the one declared in the nearest scope. Tests (`test` blocks, `test/`, `tests/`, `*_test.zig`, `*_tests.zig`) and build output are skipped.
+
+* **Writes.** Field assignments, and struct initializers (`Job{ .. }`, or `.{ .. }` typed by its declaration or return type), which are creations.
+* **Values.** A tag (`.done`, `State.done`), either arm of an `if`, the reachable arms of a `switch`, or a local: every binding of it before the write.
+* **Owners.** From a parameter's or local's type, including `*Self` and `*@This()`. Otherwise by a field name unique to one enum, when the value is one of its tags.
+* **Priors.** The enclosing `if`/`else` (`==`, `!=`, `and`, `or`, `!`), `switch` arms with `else`, early exits (`return`, `unreachable`, `break`, `continue`), and `assert(cond)` before the write. A write earlier in the same block is the prior instead. `f = switch (f) { .a => .b, else => unreachable }` takes the arms that run.
+* **Flow.** Routes of http.zig (`router.post("/path", handler, .{})`), tokamak and zap (`handle_func_unbound`), and calls between functions, resolved across files through `@import`.
+
+### tigerbeetle: a Zig golden from source review
+
+tigerbeetle (`3f5893b2`, Apache-2.0) covers the VSR replica's `Status` in `src/vsr/replica.zig`. It was written from source review before marco was run on it. Five `Status` enums share the name, so the golden names the machine by its id, `zig:src.vsr.replica.Status`; `marco eval` now matches a golden name against a machine's id as well.
+
+The first run found only `LogPrefix.status`, a copy of the status into a log line. `Replica` is the anonymous struct `ReplicaType` returns, and every write's prior is an `assert(self.status == ...)`. Both are now read:
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| tigerbeetle | 100.00% / 100.00% | 100.00% / 100.00% | 83.33% / 100.00% | 83.33% / 100.00% |
+
+The one extra is the `LogPrefix` copy, a creation of any state. The other goldens are unchanged.
 
 ## Baseline, 2026-12-08
 

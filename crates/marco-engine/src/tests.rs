@@ -4283,3 +4283,130 @@ const B = struct {
     ids.dedup();
     assert_eq!(ids.len(), 2, "same-name enums in one file get distinct ids: {ids:?}");
 }
+
+#[test]
+fn zig_routes_reach_the_writes_through_calls_and_imports() {
+    // A file that is a struct: fields at the top, `Self` for its methods.
+    let job = r#"
+const Self = @This();
+pub const State = enum { queued, running, done };
+
+state: State = .queued,
+id: u64,
+
+pub fn start(self: *Self) void {
+    if (self.state != .queued) return;
+    self.state = .running;
+}
+"#;
+    let service = r#"
+const Job = @import("../model/Job.zig");
+
+pub const Service = struct {
+    jobs: []Job,
+
+    pub fn begin(self: *Service, id: usize) void {
+        self.jobs[id].start();
+        self.log(id);
+    }
+
+    fn log(self: *Service, id: usize) void {
+        _ = self;
+        _ = id;
+    }
+};
+"#;
+    let server = r#"
+const httpz = @import("httpz");
+const svc = @import("service/jobs.zig");
+
+pub fn main() !void {
+    var router = try server.router(.{});
+    router.post("/api/jobs/:id/start", startJob, .{});
+    router.get("/health", health, .{});
+}
+
+fn startJob(app: *svc.Service, req: *httpz.Request, res: *httpz.Response) !void {
+    app.begin(0);
+}
+
+fn health(req: *httpz.Request, res: *httpz.Response) !void {}
+"#;
+    let g = index_sources(&[("src/model/Job.zig", job), ("src/service/jobs.zig", service), ("src/server.zig", server)], &[]).unwrap();
+    let m = machine(&g, "State");
+    assert_eq!(m.transitions.iter().filter(|t| t.trigger == "start").count(), 1, "a file struct's field, written through `Self`");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:POST /api/jobs/:id/start"), "{ids:?}");
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("POST /api/jobs/:id/start", "src/server.zig:startJob"));
+    assert!(edge("src/server.zig:startJob", "src/service/jobs.zig:Service.begin"), "a parameter typed through an imported file");
+    assert!(edge("src/service/jobs.zig:Service.begin", "src/model/Job.zig:Job.start"), "the only method of that name");
+    assert!(g.edges.iter().any(|e| e.from.ends_with("src/model/Job.zig:Job.start") && format!("{:?}", e.kind) == "Writes"));
+    assert!(!ids.iter().any(|i| i.ends_with("Service.log")), "a call that reaches no state is pruned");
+}
+
+#[test]
+fn zig_generic_structs_and_asserts_guard_the_write() {
+    let src = r#"
+const std = @import("std");
+const assert = std.debug.assert;
+
+pub const Status = enum { normal, view_change, recovering };
+
+pub fn ReplicaType(comptime T: type) type {
+    return struct {
+        const Replica = @This();
+
+        status: Status = .recovering,
+
+        fn to_normal(self: *Replica) void {
+            assert(self.status == .view_change);
+            self.status = .normal;
+        }
+
+        fn to_view_change(self: *Replica) void {
+            std.debug.assert(self.status == .normal or self.status == .recovering);
+            self.status = .view_change;
+        }
+    };
+}
+"#;
+    let g = index_sources(&[("src/replica.zig", src), ("src/tests/replica_tests.zig", src)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(m.holders, ["holder:Replica.status"], "named by its @This() alias; tests skipped");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).expect(trigger);
+        (t.from.clone(), t.to.clone())
+    };
+    assert_eq!(pair("to_normal"), (v(&["view_change"]), v(&["normal"])));
+    assert_eq!(pair("to_view_change"), (v(&["normal", "recovering"]), v(&["view_change"])), "std.debug.assert with `or`");
+}
+
+#[test]
+fn zig_a_switch_on_the_field_as_the_value_takes_its_arms() {
+    let src = r#"
+const Status = enum { initialized, shutdown, exiting_success, exiting_failure };
+
+status: Status = .initialized,
+
+fn shutdown(server: *@This()) void {
+    server.status = .shutdown;
+}
+
+fn exit(server: *@This()) void {
+    server.status = switch (server.status) {
+        .initialized => .exiting_failure,
+        .shutdown => .exiting_success,
+        else => unreachable,
+    };
+}
+"#;
+    let g = index_sources(&[("src/Server.zig", src)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let t = m.transitions.iter().find(|t| t.trigger == "exit").expect("exit");
+    assert_eq!(
+        (t.from.clone(), t.to.clone()),
+        (vec!["initialized".to_string(), "shutdown".into()], vec!["exiting_success".to_string(), "exiting_failure".into()])
+    );
+}

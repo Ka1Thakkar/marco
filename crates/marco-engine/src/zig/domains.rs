@@ -69,7 +69,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 .collect();
             if tags.len() >= 2 {
                 let scope = n.parent().map_or((0, src.len()), |p| (p.start_byte(), p.end_byte()));
-                enums.push(Enum { name: text(*name, src).to_string(), fi, start: n.start_byte(), scope, parent: owner(n, src), tags });
+                enums.push(Enum { name: text(*name, src).to_string(), fi, start: n.start_byte(), scope, parent: owner(n, f), tags });
             }
         });
     }
@@ -90,12 +90,12 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
     for (fi, f) in files.iter().enumerate() {
         let src = f.text.as_str();
         walk(f.tree_root(), &mut |n| {
-            if n.kind() != "container_field" || n.parent().is_none_or(|p| p.kind() != "struct_declaration") {
+            if n.kind() != "container_field" || n.parent().is_none_or(|p| !matches!(p.kind(), "struct_declaration" | "source_file")) {
                 return;
             }
             let (Some(name), Some(ty)) = (n.child_by_field_name("name"), n.child_by_field_name("type")) else { return };
             let Some(e) = resolve(text(ty, src), fi, n.start_byte()) else { return };
-            let Some(owner) = n.parent().and_then(|s| struct_name(s, src)) else { return };
+            let Some(owner) = owner(n, f) else { return };
             let default = named_children(n).into_iter().find(|c| c.id() != name.id() && c.id() != ty.id()).and_then(|v| tag(v, &enums[e], src));
             holders.push((e, owner, text(name, src).to_string(), fi, n, default));
         });
@@ -126,7 +126,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
             if let Some((left, right)) = assignment(n) {
                 let (Some(object), Some(member)) = (left.child_by_field_name("object"), left.child_by_field_name("member")) else { return };
                 let field = text(member, src).to_string();
-                let owner = value_type(object, src);
+                let owner = value_type(object, src).map(|t| this_struct(t, object, f));
                 if let Some(ty) = attribute(owner.as_deref(), &field, right, fi) {
                     found.push(Found { ty, field, fi, node: n, target: Some(text(left, src).to_string()), value: right });
                 }
@@ -136,7 +136,8 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 "struct_initializer" => named_children(n).into_iter().next().map(|t| type_name(text(t, src)).to_string()),
                 "anonymous_struct_initializer" => anonymous_type(n, src),
                 _ => return,
-            };
+            }
+            .map(|t| this_struct(t, n, f));
             let Some(list) = named_children(n).into_iter().find(|c| c.kind() == "initializer_list") else { return };
             for el in named_children(list).into_iter().filter(|e| e.kind() == "assignment_expression") {
                 let (Some(left), Some(right)) = (el.child_by_field_name("left"), el.child_by_field_name("right")) else { continue };
@@ -206,15 +207,27 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
 }
 
 /// `?model.State` → `State`.
-fn type_name(t: &str) -> &str {
+pub(super) fn type_name(t: &str) -> &str {
     let t = t.trim().trim_start_matches(['?', '*']).trim_start_matches("const ").trim();
     t.rsplit('.').next().unwrap_or(t)
 }
 
 /// The name a struct is declared with: `const Job = struct { .. }`.
-fn struct_name(s: Node, src: &str) -> Option<String> {
-    let decl = s.parent().filter(|p| p.kind() == "variable_declaration")?;
-    named_children(decl).into_iter().find(|k| k.kind() == "identifier").map(|k| text(k, src).to_string())
+pub(super) fn struct_name(s: Node, src: &str) -> Option<String> {
+    let ident = |d: Node| named_children(d).into_iter().find(|k| k.kind() == "identifier").map(|k| text(k, src).to_string());
+    if let Some(decl) = s.parent().filter(|p| p.kind() == "variable_declaration") {
+        return ident(decl);
+    }
+    // A struct a generic returns (`return struct { const Replica = (); .. }`): its own name
+    // for itself, else the function.
+    let this = named_children(s)
+        .into_iter()
+        .filter(|d| d.kind() == "variable_declaration")
+        .find(|d| named_children(*d).last().is_some_and(|v| v.kind() == "builtin_function" && text(*v, src).starts_with("@This")));
+    match this {
+        Some(d) => ident(d),
+        None => function(s)?.child_by_field_name("name").map(|n| text(n, src).to_string()),
+    }
 }
 
 /// `a.b = v`: the field and the value. Zig's grammar reads a statement assignment as a
@@ -236,7 +249,7 @@ fn assignment<'t>(n: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
 
 /// The struct type of `j` at its use: a parameter (`j: *Job`) or a local declared with a type or
 /// built from one (`var j = Job{ .. }`).
-fn value_type(object: Node, src: &str) -> Option<String> {
+pub(super) fn value_type(object: Node, src: &str) -> Option<String> {
     if object.kind() != "identifier" {
         return None;
     }
@@ -279,7 +292,7 @@ fn anonymous_type(n: Node, src: &str) -> Option<String> {
     }
 }
 
-fn function(n: Node) -> Option<Node> {
+pub(super) fn function(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if p.kind() == "function_declaration" {
@@ -333,6 +346,15 @@ fn values(n: Node, e: &Enum, src: &str, depth: usize) -> Option<States> {
             out.extend(values(arms[1], e, src, depth + 1)?);
             Some(out)
         }
+        "switch_expression" => {
+            let mut out = States::new();
+            for arm in named_children(n).into_iter().filter(|c| c.kind() == "switch_case") {
+                if let Some(body) = arm_body(arm, src) {
+                    out.extend(values(body, e, src, depth + 1)?);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
         "identifier" => {
             let name = text(n, src);
             let f = function(n)?;
@@ -384,7 +406,21 @@ fn transition(files: &[SourceFile], e: &Enum, w: &Found) -> Transition {
     let (from, from_source) = match &w.target {
         None => (vec![], FromSource::None),
         Some(target) => {
-            let allowed = prior(w.node, target, e, &all, file, &mut guards);
+            let mut allowed = prior(w.node, target, e, &all, file, &mut guards);
+            // `f = switch (f) { .a => .b, else => unreachable }`: only the arms that run.
+            if w.value.kind() == "switch_expression"
+                && let Some(subject) = named_children(w.value).first().filter(|s| text(**s, src) == target)
+            {
+                let arms: States = named_children(w.value)
+                    .into_iter()
+                    .filter(|c| c.kind() == "switch_case" && arm_body(*c, src).is_some())
+                    .flat_map(|c| arm_states(w.value, c, e, &all, src))
+                    .collect();
+                if arms != all {
+                    allowed = &allowed & &arms;
+                    guards.push(Guard { caller: None, text: one_line(text(*subject, src), 90), about_state: true, location: loc(file, *subject) });
+                }
+            }
             if allowed != all && !allowed.is_empty() {
                 (e.tags.iter().filter(|v| allowed.contains(*v)).cloned().collect(), FromSource::Guard)
             } else {
@@ -403,7 +439,7 @@ fn transition(files: &[SourceFile], e: &Enum, w: &Found) -> Transition {
         to,
         initial: creates,
         trigger: f.and_then(|f| f.child_by_field_name("name")).map(|x| text(x, src).to_string()).unwrap_or_else(|| file.rel.clone()),
-        owner: owner(w.node, src),
+        owner: owner(w.node, file),
         kind: if creates { WriteKind::Create } else { WriteKind::Update },
         from_source,
         guards,
@@ -417,16 +453,60 @@ fn transition(files: &[SourceFile], e: &Enum, w: &Found) -> Transition {
     }
 }
 
-/// The struct a function is declared in.
-fn owner(n: Node, src: &str) -> Option<String> {
+/// The struct a node is declared in: the nearest `struct { .. }`, else the file itself when it
+/// has fields (a `Job.zig` with `state: State,` at the top is the struct `Job`).
+pub(super) fn owner(n: Node, file: &SourceFile) -> Option<String> {
     let mut cur = n.parent();
     while let Some(p) = cur {
-        if p.kind() == "struct_declaration" {
-            return struct_name(p, src);
+        match p.kind() {
+            "struct_declaration" => return struct_name(p, &file.text),
+            "source_file" => return file_struct(file),
+            _ => {}
         }
         cur = p.parent();
     }
     None
+}
+
+/// The struct a file is, when it declares fields at the top: named after the file.
+pub(super) fn file_struct(file: &SourceFile) -> Option<String> {
+    named_children(file.tree_root())
+        .iter()
+        .any(|c| c.kind() == "container_field")
+        .then(|| file.rel.rsplit('/').next().unwrap_or(&file.rel).trim_end_matches(".zig").to_string())
+}
+
+/// The declaration `name` refers to at `at`: the nearest one in an enclosing block, struct or
+/// file. Gives the declaration and its value.
+pub(super) fn scoped<'t>(name: &str, at: Node<'t>, src: &str) -> Option<(Node<'t>, Node<'t>)> {
+    let mut cur = at.parent();
+    while let Some(p) = cur {
+        if matches!(p.kind(), "block" | "struct_declaration" | "source_file") {
+            for d in named_children(p).into_iter().filter(|d| d.kind() == "variable_declaration") {
+                let kids = named_children(d);
+                if let [k, .., v] = kids.as_slice()
+                    && k.kind() == "identifier"
+                    && text(*k, src) == name
+                    && d.child_by_field_name("type").is_none_or(|t| t.id() != v.id())
+                {
+                    return Some((d, *v));
+                }
+            }
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// `@This()`, and `Self` when `const Self = @This();` is in scope: the struct around it.
+fn this_struct(ty: String, at: Node, file: &SourceFile) -> String {
+    if ty.starts_with("@This") {
+        return owner(at, file).unwrap_or(ty);
+    }
+    match scoped(&ty, at, &file.text) {
+        Some((d, v)) if text(v, &file.text).starts_with("@This") => owner(d, file).unwrap_or(ty),
+        _ => ty,
+    }
 }
 
 /// The states `target` may hold at `w`, from the `if`s and `switch`es around it and the early
@@ -466,27 +546,14 @@ fn prior(w: Node, target: &str, e: &Enum, all: &States, file: &SourceFile, guard
             }
             "switch_case" => {
                 if let Some(sw) = p.parent().filter(|s| s.kind() == "switch_expression")
-                    && named_children(sw).first().is_some_and(|s| text(*s, src) == target)
+                    && let Some(subject) = named_children(sw).first().copied().filter(|s| text(*s, src) == target)
                 {
-                    let set = if text(p, src).trim_start().starts_with("else") {
-                        let mut rest = all.clone();
-                        for c in named_children(sw).into_iter().filter(|c| c.kind() == "switch_case" && c.id() != p.id()) {
-                            for t in case_tags(c, e, src) {
-                                rest.remove(&t);
-                            }
-                        }
-                        rest
-                    } else {
-                        case_tags(p, e, src)
-                    };
-                    if let Some(subject) = named_children(sw).first().copied() {
-                        narrow(set, subject, true, guards);
-                    }
+                    narrow(arm_states(sw, p, e, all, src), subject, true, guards);
                 }
             }
             "block" => {
-                // Early exits before the write, since the field was last written.
-                let mut exits: Vec<(States, Node)> = Vec::new();
+                // Early exits and asserts before the write, since the field was last written.
+                let mut exits: Vec<(States, Node, bool)> = Vec::new();
                 let mut written = None;
                 for s in named_children(p).into_iter().take_while(|s| s.end_byte() <= child.start_byte()) {
                     if let Some((_, v)) = assignment(s).filter(|(l, _)| text(*l, src) == target) {
@@ -497,11 +564,13 @@ fn prior(w: Node, target: &str, e: &Enum, all: &States, file: &SourceFile, guard
                         && let Some(cond) = s.child_by_field_name("condition")
                         && leaves(s, src)
                     {
-                        exits.push((sets(cond, target, e, all, src).1, cond));
+                        exits.push((sets(cond, target, e, all, src).1, cond, false));
+                    } else if let Some(cond) = asserted(s, src) {
+                        exits.push((sets(cond, target, e, all, src).0, cond, true));
                     }
                 }
-                for (set, cond) in exits {
-                    narrow(set, cond, false, guards);
+                for (set, cond, positive) in exits {
+                    narrow(set, cond, positive, guards);
                 }
                 // A write earlier in this block sets the prior state; checks around the block came before it.
                 if let Some((s, v)) = written {
@@ -520,9 +589,46 @@ fn prior(w: Node, target: &str, e: &Enum, all: &States, file: &SourceFile, guard
     allowed
 }
 
+/// The condition of `assert(cond);` (`std.debug.assert`), which holds after it.
+fn asserted<'t>(s: Node<'t>, src: &str) -> Option<Node<'t>> {
+    let call = if s.kind() == "expression_statement" { s.named_child(0)? } else { s };
+    let f = call.child_by_field_name("function").filter(|_| call.kind() == "call_expression")?;
+    let name = text(f, src);
+    if name != "assert" && !name.ends_with(".assert") {
+        return None;
+    }
+    named_children(call).into_iter().find(|a| a.id() != f.id())
+}
+
 /// The tags a switch arm lists.
 fn case_tags(c: Node, e: &Enum, src: &str) -> States {
-    named_children(c).into_iter().filter_map(|x| tag(x, e, src)).collect()
+    let arrow = arrow(c, src);
+    named_children(c).into_iter().filter(|x| x.start_byte() < arrow).filter_map(|x| tag(x, e, src)).collect()
+}
+
+/// Where a switch arm's `=>` is: its cases come before, its body after.
+fn arrow(c: Node, src: &str) -> usize {
+    c.start_byte() + text(c, src).find("=>").unwrap_or(0)
+}
+
+/// A switch arm's body, unless it is `unreachable`.
+fn arm_body<'t>(c: Node<'t>, src: &str) -> Option<Node<'t>> {
+    let arrow = arrow(c, src);
+    named_children(c).into_iter().find(|x| x.start_byte() > arrow).filter(|b| text(*b, src) != "unreachable")
+}
+
+/// The states a switch arm on the field takes: its cases, or for `else` the ones no other arm lists.
+fn arm_states(sw: Node, arm: Node, e: &Enum, all: &States, src: &str) -> States {
+    if !text(arm, src).trim_start().starts_with("else") {
+        return case_tags(arm, e, src);
+    }
+    let mut rest = all.clone();
+    for c in named_children(sw).into_iter().filter(|c| c.kind() == "switch_case" && c.id() != arm.id()) {
+        for t in case_tags(c, e, src) {
+            rest.remove(&t);
+        }
+    }
+    rest
 }
 
 /// Does an `if` with no `else` always leave when its condition holds?
