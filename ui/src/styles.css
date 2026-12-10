@@ -297,7 +297,10 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .schema .r.chg { background: var(--chg-soft); } .schema .r.chg .sg, .schema .r.chg .p { color: var(--chg); }
 .schema .r .was { color: var(--chg); display: block; } .schema ins { text-decoration: none; color: var(--add); background: var(--add-soft); } .schema del { color: var(--rem); }
 .schema .same { color: var(--faint); font-family: var(--ui); padding: 2px 14px 6px 40px; font-size: 12px; }
-.ins .schema { padding: 0 0 4px; } .ins .schema .r { grid-template-columns: 18px minmax(90px, max-content) 1fr; column-gap: 10px; padding: 0 14px 0 0; }
+/* In the narrow inspector the shape scrolls sideways in its own box rather than wrapping. */
+.ins .schema { margin: 4px 14px 0; padding: 4px 0; background: var(--canvas); border: 1px solid var(--line2); border-radius: var(--r); overflow-x: auto; overscroll-behavior-x: contain; }
+.ins .schema .r { grid-template-columns: 14px max-content max-content; column-gap: 12px; padding: 0 10px 0 2px; width: max-content; min-width: 100%; box-sizing: border-box; }
+.ins .schema .r .t { white-space: nowrap; word-break: normal; }
 
 /* appearance settings */
 .gear { position: relative; }
