@@ -64,6 +64,8 @@ fn shorthand_properties_write_the_const_they_name() {
         } });
         export const promote = mutation({ args: { id: v.id("members") }, handler: async (ctx, args) => {
             const role = "owner";
+            { const role = "viewer"; }
+            const later = () => { const role = "editor"; return role; };
             await ctx.db.patch(args.id, { role });
         } });
     "#;
@@ -73,6 +75,27 @@ fn shorthand_properties_write_the_const_they_name() {
     assert!(join.to.contains(&"viewer".to_string()), "the const's fallback: {:?}", join.to);
     let promote = m.transitions.iter().find(|t| t.trigger == "mutation:promote > handler").expect("the shorthand patch");
     assert_eq!(promote.to, vec!["owner".to_string()]);
+}
+
+#[test]
+fn narrower_arg_validators_give_the_values_written() {
+    let schema = r#"
+        export const tables = { notes: defineTable({ origin: v.union(v.literal("reader"), v.literal("import"), v.literal("ai")) }) };
+    "#;
+    let contracts = r#"
+        export const baseArgs = { text: v.string() };
+        export const internalArgs = { ...baseArgs, noteOrigin: v.optional(v.union(v.literal("reader"), v.literal("import"))) };
+    "#;
+    let code = r#"
+        import { internalArgs } from "./contracts";
+        export const create = internalMutation({ args: internalArgs, handler: async (ctx, args) => {
+            await ctx.db.insert("notes", { origin: args.noteOrigin ?? "reader" });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("contracts.ts", contracts), ("notes.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "notes.origin");
+    let create = m.transitions.iter().find(|t| t.trigger == "internalMutation:create > handler").expect("create");
+    assert_eq!(create.to, vec!["reader".to_string(), "import".to_string()], "the argument's own values and the fallback");
 }
 
 #[test]
@@ -3177,6 +3200,11 @@ fn rust_grouped_uses_pick_between_enums_of_one_name() {
     let run = r#"
 use my_types::tasks::{Status, Task};
 use my_types::network::{self, Status as NetStatus};
+use my_types::tasks::Status as TaskStatus;
+
+pub fn cancel(task: &mut Task) {
+    task.status = TaskStatus::Failed;
+}
 
 pub fn register() -> Task {
     Task { status: Status::Enqueued }
@@ -3197,6 +3225,7 @@ pub fn fail(task: &mut Task) {
     let register = m.transitions.iter().find(|t| t.trigger == "register").expect("register");
     assert_eq!(register.to, vec!["Enqueued".to_string()], "`Status` from a `{{..}}` group in another crate's directory");
     assert!(m.transitions.iter().any(|t| t.trigger == "finish" && t.to == vec!["Succeeded".to_string()]));
+    assert!(m.transitions.iter().any(|t| t.trigger == "cancel" && t.to == vec!["Failed".to_string()]), "an aliased import");
 }
 
 #[test]

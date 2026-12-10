@@ -218,8 +218,8 @@ impl<'t> Index<'t> {
                 if let [one] = same.as_slice() {
                     return Some(*one);
                 }
-                // The enum whose module a `use` in this file names.
-                let used = uses(self.files[fi].tree_root(), src, &name)?;
+                // The enum whose module a `use` in this file names, by the name it binds here.
+                let used = uses(self.files[fi].tree_root(), src, last_segment(path))?;
                 many.iter().copied().find(|e| module_matches(&self.files[self.enums[*e].fi].rel, &used))
             }
         }

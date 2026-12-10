@@ -445,6 +445,23 @@ pub(crate) fn convex_arg_type(value: Node, src: &str, files: &[SourceFile]) -> O
     convex_union_values(v, vsrc).map(|vals| ArgType::Values(vals.into_iter().collect()))
 }
 
+/// `args.origin ?? "reader"`: the argument's validator values with the literal fallback.
+fn fallback_arg_type(value: Node, file: &SourceFile, files: &[SourceFile]) -> Option<ArgType> {
+    let src = file.text.as_str();
+    let v = unwrap_expr(value);
+    if v.kind() != "binary_expression" || !matches!(v.child_by_field_name("operator").map(|o| text(o, src)), Some("??" | "||")) {
+        return None;
+    }
+    let fallback = eval_values(v.child_by_field_name("right")?, file, 0)?;
+    match convex_arg_type(v.child_by_field_name("left")?, src, files)? {
+        ArgType::Values(mut values) => {
+            values.extend(fallback);
+            Some(ArgType::Values(values))
+        }
+        named => Some(named),
+    }
+}
+
 /// `v.id("books")` -> "books".
 pub(crate) fn convex_id_table(v: Node, src: &str) -> Option<String> {
     let v = unwrap_expr(v);
@@ -751,23 +768,27 @@ fn is_property(n: Node) -> bool {
     matches!(n.kind(), "pair" | "shorthand_property_identifier")
 }
 
-/// The initializer of `const name = ..` declared earlier in the function around `at`.
+/// The initializer of the `const name = ..` that `at` sees: declared earlier in a block around
+/// it, the innermost first, within its function.
 fn const_init<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
-    let mut f = at.parent();
-    while let Some(n) = f.filter(|n| !is_function_kind(n.kind())) {
-        f = n.parent();
-    }
-    let mut found = None;
-    walk(f?, &mut |d| {
-        if d.kind() == "variable_declarator"
-            && d.end_byte() <= at.start_byte()
-            && d.parent().is_some_and(|p| p.kind() == "lexical_declaration" && text(p, src).starts_with("const"))
-            && d.child_by_field_name("name").is_some_and(|x| x.kind() == "identifier" && text(x, src) == name)
-        {
-            found = d.child_by_field_name("value");
+    let mut cur = at.parent();
+    while let Some(n) = cur {
+        if matches!(n.kind(), "statement_block" | "program") {
+            let declared = children(n)
+                .into_iter()
+                .filter(|c| c.kind() == "lexical_declaration" && c.end_byte() <= at.start_byte())
+                .flat_map(|c| named_children(c).into_iter().filter(|d| d.kind() == "variable_declarator").map(move |d| (c, d)))
+                .rfind(|(_, d)| d.child_by_field_name("name").is_some_and(|x| x.kind() == "identifier" && text(x, src) == name));
+            if let Some((decl, d)) = declared {
+                return text(decl, src).starts_with("const").then(|| d.child_by_field_name("value")).flatten();
+            }
         }
-    });
-    found
+        if is_function_kind(n.kind()) {
+            return None;
+        }
+        cur = n.parent();
+    }
+    None
 }
 
 fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
@@ -963,7 +984,8 @@ pub(crate) fn collect_writes(
             let ctx = context_for(raw.node, file_idx, facts);
             let database = ctx.map(|c| c.store == Store::Database).unwrap_or(false);
             let table = ctx.filter(|c| c.store == Store::Database).and_then(|c| context_table(c, file, files));
-            let arg_type = if values.is_none() { convex_arg_type(raw.value, src, files) } else { None };
+            let arg_type =
+                if values.is_none() { convex_arg_type(raw.value, src, files).or_else(|| fallback_arg_type(raw.value, file, files)) } else { None };
             // Which domains this write could belong to, and the values it writes.
             let mut candidates: Vec<(usize, Vec<String>)> = Vec::new();
             for (di, d) in domains.iter().enumerate() {
@@ -1004,10 +1026,15 @@ pub(crate) fn collect_writes(
                             Some(ArgType::Values(v)) => *v == domain_set,
                             None => false,
                         };
-                        if !(by_arg || table.is_some()) {
-                            continue;
+                        match &arg_type {
+                            // A validator narrower than the column (`v.union(v.literal("reader"),
+                            // v.literal("import"))`) gives the values the write can take.
+                            Some(ArgType::Values(v)) if !v.is_empty() && v.is_subset(&domain_set) && *v != domain_set && table.is_some() => {
+                                d.values.iter().filter(|x| v.contains(*x)).cloned().collect()
+                            }
+                            _ if by_arg || table.is_some() => vec!["*".into()],
+                            _ => continue,
                         }
-                        vec!["*".into()]
                     }
                     // A state variable's type fixes its values even when the expression is dynamic.
                     None if raw.holder.is_some() => vec!["*".into()],
