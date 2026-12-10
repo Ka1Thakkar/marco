@@ -3970,6 +3970,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-chi/chi/v5"
 	d "example.com/demo"
+	_ "example.com/demo/worker"
 )
 
 func finish(c *gin.Context) {
@@ -3989,6 +3990,10 @@ func Register(r *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
 		_ = api
 	}
 	api.GET("/items", finish)
+	later := func() {
+		api.POST("/later", finish)
+	}
+	later()
 	root.Route("/v1", func(sub chi.Router) {
 		side.Get("/health", other)
 		sub.Get("/ping", other)
@@ -4022,10 +4027,49 @@ func Register(e *echo.Echo) {
     let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
     assert_eq!(set.to, vec!["ready".to_string(), "done".to_string()], "a caller importing a root package");
     let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
-    for id in ["endpoint:http:GET /public/items", "endpoint:http:GET /health", "endpoint:http:GET /v1/ping"] {
+    for id in ["endpoint:http:GET /public/items", "endpoint:http:POST /public/later", "endpoint:http:GET /health", "endpoint:http:GET /v1/ping"] {
         assert!(ids.contains(&id), "{id}: {ids:?}");
     }
     assert!(!ids.iter().any(|i| i.ends_with("/shadow")), "a local function value is not the declaration of its name");
     let serves = |from: &str, to: &str| g.edges.iter().any(|e| e.from == from && e.to.ends_with(to));
     assert!(serves("endpoint:http:GET /items", "web/routes.go:handler"), "echo's handler comes before its middleware");
+}
+
+#[test]
+fn go_an_external_package_of_the_same_name_leaves_callers_unknown() {
+    let root = r#"
+package status
+
+type Value string
+
+const (
+	Ready Value = "ready"
+	Done  Value = "done"
+)
+
+type Job struct {
+	State Value
+}
+
+func Set(j *Job, v Value) {
+	j.State = v
+}
+
+func Local(j *Job) {
+	Set(j, Ready)
+}
+"#;
+    let api = r#"
+package api
+
+import external "example.org/dependency/status"
+
+func Run(j *external.Job) {
+	external.Set(j, external.Other)
+}
+"#;
+    let g = index_sources(&[("status.go", root), ("api/run.go", api)], &[]).unwrap();
+    let m = machine(&g, "Value");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["*".to_string()], "the import may or may not be this package");
 }

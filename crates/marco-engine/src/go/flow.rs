@@ -11,7 +11,7 @@ use crate::lang::{Flow, join};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
-use super::domains::{Packages, TypeRef, bindings, declaring_function, dir, package_name, receiver_type};
+use super::domains::{Packages, TypeRef, bindings, declaring_function, dir, function, package_name, receiver_type};
 
 /// Route registrations: gin and echo (`GET`), chi (`Get`), and net/http (`HandleFunc`, `Handle`).
 const VERBS: &[&str] = &[
@@ -205,11 +205,20 @@ impl<'t> Cx<'t> {
             }
             "identifier" => {
                 let name = text(recv, src);
-                // A router bound from a group, `api := e.Group("/api")`, in scope here.
-                match bindings(recv, name, src) {
-                    Some(b) if b.len() == 1 => return self.prefix(fi, b[0], depth + 1),
-                    Some(b) if b.is_empty() => {}
-                    _ => return out,
+                // A router bound from a group, `api := e.Group("/api")`, in scope here or captured
+                // from a function around the closure.
+                let mut at = recv;
+                loop {
+                    match bindings(at, name, src) {
+                        Some(b) if b.len() == 1 => return self.prefix(fi, b[0], depth + 1),
+                        Some(b) if b.is_empty() => {}
+                        _ => return out,
+                    }
+                    let Some(f) = function(at) else { break };
+                    if f.kind() != "func_literal" || declaring_function(at, name, src).is_some_and(|d| d.id() == f.id()) {
+                        break;
+                    }
+                    at = f;
                 }
                 // chi: the router parameter of a `.Route("/api", func(r chi.Router) {..})` closure.
                 if let Some(p) = declaring_function(recv, name, src).filter(|p| p.kind() == "func_literal")

@@ -58,6 +58,17 @@ impl<'t> Index<'t> {
             return None;
         }
         let name = text(f.child_by_field_name("name")?, self.src(fi));
+        let calls = self.calls.get(name)?;
+        // A call through an import that may be this package: the callers are not all known.
+        let unsure = calls.iter().any(|(cf, call)| {
+            call.child_by_field_name("function")
+                .filter(|f| f.kind() == "selector_expression")
+                .and_then(|f| f.child_by_field_name("operand"))
+                .is_some_and(|o| self.packages.maybe(*cf, text(o, self.src(*cf)), fi))
+        });
+        if unsure {
+            return None;
+        }
         let out: Vec<(usize, Node<'t>)> = self
             .calls
             .get(name)?
@@ -273,7 +284,7 @@ pub(super) fn declaring_function<'t>(n: Node<'t>, name: &str, src: &str) -> Opti
     None
 }
 
-fn function(n: Node) -> Option<Node> {
+pub(super) fn function(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if matches!(p.kind(), "function_declaration" | "method_declaration" | "func_literal") {
@@ -929,27 +940,39 @@ pub(super) struct Packages {
     pub(super) imports: Vec<HashMap<String, String>>,
     dirs: Vec<String>,
     names: Vec<Option<String>>,
-    all: BTreeSet<String>,
+    /// Module paths, from imports that end in a whole repository directory:
+    /// `example.com/app/server/model` for `server/model` gives `example.com/app`.
+    modules: BTreeSet<String>,
 }
 
 impl Packages {
     pub(super) fn new(files: &[SourceFile]) -> Packages {
         let dirs: Vec<String> = files.iter().map(|f| dir(&f.rel).to_string()).collect();
-        Packages {
-            imports: files.iter().map(imports).collect(),
-            all: dirs.iter().cloned().collect(),
-            dirs,
-            names: files.iter().map(package).collect(),
+        let imports: Vec<HashMap<String, String>> = files.iter().map(imports).collect();
+        let all: BTreeSet<&str> = dirs.iter().map(String::as_str).filter(|d| !d.is_empty()).collect();
+        let mut modules = BTreeSet::new();
+        for path in imports.iter().flat_map(|i| i.values()) {
+            for d in &all {
+                if let Some(prefix) = path.strip_suffix(*d).and_then(|p| p.strip_suffix('/')) {
+                    modules.insert(prefix.to_string());
+                }
+            }
         }
+        Packages { imports, dirs, names: files.iter().map(package).collect(), modules }
     }
 
     /// Does `q`, as file `fi` imports it, name the directory of file `target`? A path ending in
-    /// that directory does. So does a path whose package name is the target's when no directory
-    /// matches it, as for a module rooted at the repository or in a folder of another name.
+    /// that directory does, and a module path names the repository root.
     pub(super) fn reaches(&self, fi: usize, q: &str, target: usize) -> bool {
         let Some(path) = self.imports[fi].get(q) else { return false };
-        import_reaches(path, &self.dirs[target])
-            || self.names[target].as_deref() == Some(package_name(path)) && !self.all.iter().any(|d| import_reaches(path, d))
+        import_reaches(path, &self.dirs[target]) || self.dirs[target].is_empty() && self.modules.contains(path)
+    }
+
+    /// Could `q` name the package of file `target` without [`Packages::reaches`] showing it: an
+    /// import of that package name that matches no module path seen. A caller through it is
+    /// neither counted nor ruled out.
+    pub(super) fn maybe(&self, fi: usize, q: &str, target: usize) -> bool {
+        self.imports[fi].get(q).is_some_and(|path| self.names[target].as_deref() == Some(package_name(path)) && !self.reaches(fi, q, target))
     }
 }
 
