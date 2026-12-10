@@ -50,9 +50,12 @@ impl Workspace {
         Some(d)
     }
 
-    /// Keep a dataset indexed for a request that was overtaken, behind the shown one.
+    /// Keep a dataset indexed for a request that was overtaken, behind the shown
+    /// one; a folder already kept has a dataset at least as new, so it stays.
     fn keep(&mut self, root: PathBuf, d: Value) {
-        self.open.retain(|(r, _)| *r != root);
+        if self.open.iter().any(|(r, _)| *r == root) {
+            return;
+        }
         self.open.insert(self.open.len().min(1), (root, d));
         self.open.truncate(MAX_OPEN);
     }
@@ -342,5 +345,7 @@ mod tests {
         assert_eq!(w.raise(Path::new("/p/none")), None);
         w.keep(PathBuf::from("/p/late"), json!("late"));
         assert_eq!((w.open[1].0.clone(), w.root.clone()), (PathBuf::from("/p/late"), Some(PathBuf::from("/p/7"))));
+        w.keep(PathBuf::from("/p/7"), json!("stale"));
+        assert_eq!((&w.open[0].0, &w.open[0].1), (&PathBuf::from("/p/7"), &json!(7)), "a newer dataset stays first");
     }
 }
