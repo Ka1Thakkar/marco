@@ -191,3 +191,17 @@ it("pairs same-named machines across Compare by the file that declares them", ()
   expect(byName.get("Fetch.state · B.ts")?.diff).toBe("add");
   expect(model.machines).toHaveLength(2);
 });
+it("never pairs same-named machines from different files, and pairs fileless ones by their states", () => {
+  const cmp = (base: unknown[], head: unknown[]) => {
+    const b = normalize({ nodes: [], stateMachines: base } as unknown as Graph),
+      h = normalize({ nodes: [], stateMachines: head } as unknown as Graph);
+    return buildModel(
+      { ...h, compare: { base: b, head: "self", baseRef: { kind: "branch", name: "main" }, headRef: { kind: "worktree", name: "Working tree" } } } as unknown as Graph,
+      "compare",
+    ).machines;
+  };
+  const moved = cmp([fetchMachine("A.ts"), fetchMachine("B.ts")], [fetchMachine("A.ts"), fetchMachine("C.ts")]);
+  expect(moved.map((m) => m.diff).sort()).toEqual(["add", "rem", null].sort());
+  const fileless = cmp([fetchMachine(null, ["a"]), fetchMachine(null, ["b"])], [fetchMachine(null, ["b"]), fetchMachine(null, ["a"])]);
+  expect(fileless.every((m) => m.states.every((s) => !s.diff))).toBe(true);
+});

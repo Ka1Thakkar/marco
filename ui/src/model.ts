@@ -157,7 +157,12 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
     const n = origin(hm),
       same = base.stateMachines.filter((b) => !paired.has(b) && origin(b) === n),
       alone = head.stateMachines.filter((x) => origin(x) === n).length === 1;
-    const bm = alone && same.length === 1 ? same[0] : same.find((b) => b.where === hm.where);
+    const bm =
+      alone && same.length === 1
+        ? same[0]
+        : hm.where !== undefined
+          ? same.find((b) => b.where === hm.where)
+          : undefined;
     if (bm) {
       paired.add(bm);
       B.set(hm.name, bm);
@@ -192,6 +197,8 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
         if (
           !H.has(bn) &&
           sig(bm) === sig(hm) &&
+          // Same-named machines in different files are different machines.
+          !(origin(bm) === origin(hm) && bm.where && hm.where && bm.where !== hm.where) &&
           ![...renamed.values()].includes(bn)
         ) {
           renamed.set(hn, bn);
