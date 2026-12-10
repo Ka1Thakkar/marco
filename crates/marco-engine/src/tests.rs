@@ -2824,3 +2824,66 @@ mod tests {
     assert_eq!(t(pay, "reopen"), vec![(v(&["*"]), v(&["Pending", "Paid"]))], "a `let mut` assigned again in a branch");
     assert!(t(pay, "reset").is_empty(), "test modules are skipped");
 }
+
+#[test]
+fn rust_priors_respect_scope_order_and_alternatives() {
+    let src = r#"
+pub enum State { A, B, C }
+pub struct Job { pub id: u64, pub state: State, pub code: i32 }
+pub mod other { pub enum State { A, B, C } }
+
+impl Job {
+    pub fn shadowed(&mut self) {
+        let next = State::A;
+        {
+            let next = State::B;
+        }
+        self.state = next;
+    }
+    pub fn either(&mut self, flag: bool) {
+        let next = if flag { State::A } else { State::B };
+        if self.state != next {
+            self.state = State::C;
+        }
+    }
+    pub fn twice(&mut self) {
+        if self.state != State::A {
+            return;
+        }
+        self.state = State::B;
+        self.state = State::C;
+    }
+    pub fn rebound(&mut self, obj: &mut Job) {
+        if obj.state == State::A {
+            let mut obj = Job { id: 1, state: State::B, code: 0 };
+            obj.state = State::C;
+        }
+    }
+    pub fn unrelated(&mut self, conn: &Conn) {
+        self.state = State::B;
+        let rows = jobs::table.filter(jobs::state.eq(State::A)).load(conn);
+    }
+    pub fn qualified(&mut self) {
+        self.state = crate::State::C;
+    }
+    pub fn chain(&mut self) {
+        let mut s = State::A;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s; s = s;
+        self.state = s;
+    }
+}
+"#;
+    let g = index_sources(&[("src/lib.rs", src)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let t = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    assert_eq!(t("shadowed"), vec![(v(&["*"]), v(&["A"]))], "a `let` in a closed block does not bind: {:#?}", m.transitions);
+    assert_eq!(t("either"), vec![(v(&["*"]), v(&["C"]))], "`!=` one of two values excludes neither");
+    assert_eq!(t("twice"), vec![(v(&["A"]), v(&["B"])), (v(&["*"]), v(&["C"]))], "a guard ends at the next write");
+    assert_eq!(t("rebound"), vec![(v(&[]), v(&["B"])), (v(&["*"]), v(&["C"]))], "a guard on a receiver bound anew says nothing");
+    assert_eq!(t("unrelated"), vec![(v(&["*"]), v(&["B"]))], "a later select filter is not a prior");
+    assert_eq!(t("qualified"), vec![(v(&["*"]), v(&["C"]))], "a path names its enum among two of one name");
+    assert_eq!(t("chain"), vec![(v(&["*"]), v(&["A"]))], "a long chain of reassignments stays bounded");
+}

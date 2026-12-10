@@ -105,6 +105,39 @@ pub(crate) struct Flow {
     pub routes: Vec<HttpRoute>,
 }
 
+/// A route path with its parameters as `:id`: `{id}` (FastAPI, Actix, Axum), `<int:id>`
+/// (Flask, Django), `<id>` and `<path..>` (Rocket), `(?P<id>...)` (Django), `:id` (Axum).
+pub(crate) fn normalize(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path.trim_start_matches('^').trim_end_matches('$');
+    while let Some(c) = rest.chars().next() {
+        let (piece, used) = match c {
+            '{' => match rest.find('}') {
+                Some(e) => (format!(":{}", rest[1..e].split(':').next().unwrap_or("").trim_start_matches('*')), e + 1),
+                None => (c.to_string(), 1),
+            },
+            '<' => match rest.find('>') {
+                Some(e) => (format!(":{}", rest[1..e].rsplit(':').next().unwrap_or("").trim_end_matches("..")), e + 1),
+                None => (c.to_string(), 1),
+            },
+            '(' if rest.starts_with("(?P<") => match (rest.find('>'), rest.find(')')) {
+                (Some(g), Some(e)) if g < e => (format!(":{}", &rest[4..g]), e + 1),
+                _ => (c.to_string(), 1),
+            },
+            _ => (c.to_string(), c.len_utf8()),
+        };
+        out.push_str(&piece);
+        rest = &rest[used..];
+    }
+    let joined = format!("/{}", out.trim_start_matches('/'));
+    if joined.len() > 1 { joined.trim_end_matches('/').to_string() } else { joined }
+}
+
+pub(crate) fn join(prefix: &str, path: &str) -> String {
+    let path = path.trim_start_matches('^').trim_end_matches('$');
+    normalize(&format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/')))
+}
+
 fn provenance(source: Source, rule: &str, confidence: Confidence, reason: &str) -> Provenance {
     Provenance { source, rule: Some(rule.into()), confidence, reason: Some(reason.into()) }
 }

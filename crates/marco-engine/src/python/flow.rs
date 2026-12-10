@@ -19,7 +19,7 @@ use serde_json::json;
 use tree_sitter::Node;
 
 use super::domains::{Index, enclosing, keyword, last, name_of, string};
-use crate::lang::Flow;
+use crate::lang::{Flow, join};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
@@ -108,38 +108,6 @@ fn defs<'t>(ix: &Index<'t>) -> Defs<'t> {
         }
     }
     Defs { all, top, methods }
-}
-
-/// `{id}` (FastAPI), `<int:id>` (Flask, Django) and `(?P<id>...)` → `:id`.
-fn normalize(path: &str) -> String {
-    let mut out = String::new();
-    let mut rest = path.trim_start_matches('^').trim_end_matches('$');
-    while let Some(c) = rest.chars().next() {
-        let (piece, used) = match c {
-            '{' => match rest.find('}') {
-                Some(e) => (format!(":{}", rest[1..e].split(':').next().unwrap_or("")), e + 1),
-                None => (c.to_string(), 1),
-            },
-            '<' => match rest.find('>') {
-                Some(e) => (format!(":{}", rest[1..e].rsplit(':').next().unwrap_or("")), e + 1),
-                None => (c.to_string(), 1),
-            },
-            '(' if rest.starts_with("(?P<") => match (rest.find('>'), rest.find(')')) {
-                (Some(g), Some(e)) if g < e => (format!(":{}", &rest[4..g]), e + 1),
-                _ => (c.to_string(), 1),
-            },
-            _ => (c.to_string(), c.len_utf8()),
-        };
-        out.push_str(&piece);
-        rest = &rest[used..];
-    }
-    let joined = format!("/{}", out.trim_start_matches('/'));
-    if joined.len() > 1 { joined.trim_end_matches('/').to_string() } else { joined }
-}
-
-fn join(prefix: &str, path: &str) -> String {
-    let path = path.trim_start_matches('^').trim_end_matches('$');
-    normalize(&format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/')))
 }
 
 /// What a Django URL pattern includes.
@@ -856,7 +824,7 @@ impl<'t> Cx<'_, 't> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize;
+    use crate::lang::normalize;
 
     #[test]
     fn paths_use_colon_parameters() {

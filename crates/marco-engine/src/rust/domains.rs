@@ -10,6 +10,7 @@
 //! before it (`if x.status != Status::A { return ... }`, `err!`, `bail!`), and from a
 //! Diesel `.filter(table::status.eq(x))` in the same function.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 use marco_graph::{Confidence, FromSource, WriteKind};
@@ -69,11 +70,13 @@ struct Index<'t> {
     by_name: HashMap<String, Vec<usize>>,
     /// Calls by callee: `name` for `f(..)` and `x.name(..)`, `Type::name` for `Type::name(..)`.
     calls: HashMap<String, Vec<(usize, Node<'t>)>>,
+    /// What each name evaluated to, by file and position: a name is followed once.
+    names: RefCell<HashMap<(usize, usize), Vals>>,
 }
 
 impl<'t> Index<'t> {
     fn new(files: &'t [SourceFile]) -> Self {
-        let mut ix = Index { files, enums: Vec::new(), by_name: HashMap::new(), calls: HashMap::new() };
+        let mut ix = Index { files, enums: Vec::new(), by_name: HashMap::new(), calls: HashMap::new(), names: RefCell::new(HashMap::new()) };
         for (fi, f) in files.iter().enumerate() {
             let src = f.text.as_str();
             walk(f.tree_root(), &mut |n| match n.kind() {
@@ -119,11 +122,13 @@ impl<'t> Index<'t> {
         self.files[fi].text.as_str()
     }
 
-    /// The enum a type name means at `at`: `Self` in its own impl, a `use ... as` alias, or the
-    /// one enum of that name (the one in this file when several share it).
-    fn resolve(&self, fi: usize, at: Node, name: &str) -> Option<usize> {
+    /// The enum a type path means at `at`: `Self` in its own impl, a `use ... as` alias, or the
+    /// one enum of that name. When several share it: the one the path's modules name
+    /// (`crate::b::State`), then the one in this file, then the one a `use` imports.
+    fn resolve(&self, fi: usize, at: Node, path: &str) -> Option<usize> {
         let src = self.src(fi);
-        let name = match name {
+        let modules = path.rsplit_once("::").map(|(m, _)| m.trim_start_matches("crate::").trim_start_matches("crate"));
+        let name = match last_segment(path) {
             "Self" => impl_type(at, src)?,
             n => alias(at, src, n).unwrap_or(n).to_string(),
         };
@@ -131,8 +136,26 @@ impl<'t> Index<'t> {
         match found.as_slice() {
             [one] => Some(*one),
             many => {
+                let module = |e: usize| {
+                    let en = &self.enums[e];
+                    let file = self.files[en.fi].rel.trim_end_matches(".rs").trim_end_matches("/mod").replace('/', "::");
+                    let inline = mod_path(en.node, self.src(en.fi));
+                    if inline.is_empty() { file } else { format!("{file}::{inline}") }
+                };
+                if let Some(m) = modules.filter(|m| !m.is_empty() && !matches!(*m, "self" | "super")) {
+                    let named: Vec<usize> = many.iter().copied().filter(|e| module(*e).ends_with(m)).collect();
+                    if let [one] = named.as_slice() {
+                        return Some(*one);
+                    }
+                }
                 let here: Vec<usize> = many.iter().copied().filter(|e| self.enums[*e].fi == fi).collect();
                 if let [one] = here.as_slice() {
+                    return Some(*one);
+                }
+                // Several here: the one in the same inline module as `at`.
+                let scope = mod_path(at, src);
+                let same: Vec<usize> = here.iter().copied().filter(|e| mod_path(self.enums[*e].node, src) == scope).collect();
+                if let [one] = same.as_slice() {
                     return Some(*one);
                 }
                 // The enum whose module a `use` in this file names.
@@ -156,7 +179,7 @@ impl<'t> Index<'t> {
             "scoped_identifier" => {
                 let (Some(path), Some(name)) = (n.child_by_field_name("path"), n.child_by_field_name("name")) else { return Vals::dynamic() };
                 let variant = text(name, src);
-                match self.resolve(fi, n, last_segment(text(path, src))) {
+                match self.resolve(fi, n, text(path, src)) {
                     Some(e) if self.enums[e].variants.iter().any(|v| v == variant) => {
                         Vals { en: Some(e), variants: BTreeSet::from([variant.to_string()]), dynamic: false }
                     }
@@ -203,6 +226,22 @@ impl<'t> Index<'t> {
     /// A name: the `let` that binds it last before here, or a parameter, which takes what the
     /// function's callers pass.
     fn name(&self, fi: usize, n: Node<'t>, depth: usize) -> Vals {
+        let key = (fi, n.start_byte());
+        if let Some(v) = self.names.borrow().get(&key) {
+            return v.clone();
+        }
+        // Not yet known while it is being followed: a name that depends on itself is dynamic.
+        self.names.borrow_mut().insert(key, Vals::dynamic());
+        let v = self.follow(fi, n, depth);
+        self.names.borrow_mut().insert(key, v.clone());
+        v
+    }
+
+    fn follow(&self, fi: usize, n: Node<'t>, depth: usize) -> Vals {
+        // Each step through a binding or a caller counts: chains of reassignments stay bounded.
+        if depth >= 6 {
+            return Vals::dynamic();
+        }
         let src = self.src(fi);
         let name = text(n, src);
         let Some(f) = function(n) else { return Vals::dynamic() };
@@ -214,7 +253,7 @@ impl<'t> Index<'t> {
         }
         let ps = params(f, src);
         let Some(index) = ps.iter().position(|p| *p == name) else { return Vals::dynamic() };
-        if depth >= 3 {
+        if depth >= 4 {
             return Vals::dynamic();
         }
         let Some(fname) = f.child_by_field_name("name").map(|x| text(x, src)) else { return Vals::dynamic() };
@@ -269,7 +308,8 @@ impl<'t> Index<'t> {
 
 /// A write found in code, before it is attached to its machine.
 struct Found<'t> {
-    en: usize,
+    /// The enum, when the value or the field's type names it; otherwise found from the holders.
+    en: Option<usize>,
     owner: Option<String>,
     field: String,
     fi: usize,
@@ -295,7 +335,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
             let (Some(name), Some(body)) = (n.child_by_field_name("name"), n.child_by_field_name("body")) else { return };
             for field in named_children(body).into_iter().filter(|c| c.kind() == "field_declaration") {
                 let (Some(fname), Some(ty)) = (field.child_by_field_name("name"), field.child_by_field_name("type")) else { continue };
-                if let Some(e) = ix.resolve(fi, field, &type_name(text(ty, src))) {
+                if let Some(e) = ix.resolve(fi, field, &type_path(text(ty, src))) {
                     holders.push((e, text(name, src).to_string(), text(fname, src).to_string(), fi, field));
                 }
             }
@@ -318,7 +358,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 let owner = ix.receiver_type(fi, recv);
                 let vals = ix.eval(fi, right, 0);
                 let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
-                if let Some(en) = en {
+                if en.is_some() || owner.is_some() {
                     found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals });
                 }
             }
@@ -341,7 +381,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                     let field = text(field, src).to_string();
                     let vals = ix.eval(fi, value, 0);
                     let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
-                    if let Some(en) = en {
+                    if en.is_some() || owner.is_some() {
                         found.push(Found { en, owner: owner.clone(), field, fi, node: init, target: None, vals });
                     }
                 }
@@ -356,19 +396,28 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         add_holder(&mut machines[*e], owner, field, loc(&files[*fi], *node));
     }
     for w in &found {
-        if let Some(owner) = &w.owner {
-            add_holder(&mut machines[w.en], owner, &w.field, loc(&files[w.fi], w.node));
+        if let (Some(en), Some(owner)) = (w.en, &w.owner) {
+            add_holder(&mut machines[en], owner, &w.field, loc(&files[w.fi], w.node));
+        }
+    }
+    // A value that names no enum, on a field one enum's variants are written to (`self.status = raw`).
+    for w in found.iter_mut().filter(|w| w.en.is_none()) {
+        let Some(owner) = &w.owner else { continue };
+        let held: Vec<usize> = (0..machines.len()).filter(|&e| machines[e].holders.iter().any(|h| &h.owner == owner && h.field == w.field)).collect();
+        if let [one] = held.as_slice() {
+            w.en = Some(*one);
         }
     }
     for w in &found {
+        let Some(en) = w.en else { continue };
         // A field of a known owner only holds the enums it is declared or written with.
         if let Some(owner) = &w.owner
-            && !machines[w.en].holders.iter().any(|h| &h.owner == owner && h.field == w.field)
+            && !machines[en].holders.iter().any(|h| &h.owner == owner && h.field == w.field)
         {
             continue;
         }
-        let t = transition(&ix, &machines[w.en], w);
-        let d = &mut machines[w.en];
+        let t = transition(&ix, &machines[en], en, w);
+        let d = &mut machines[en];
         if t.initial {
             for v in &t.to {
                 if v != "*" && !d.initial.contains(v) {
@@ -403,7 +452,7 @@ fn add_holder(d: &mut Domain, owner: &str, field: &str, location: marco_graph::L
     }
 }
 
-fn transition(ix: &Index, d: &Domain, w: &Found) -> Transition {
+fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
     let file = &ix.files[w.fi];
     let src = file.text.as_str();
     let creates = w.target.is_none();
@@ -415,7 +464,7 @@ fn transition(ix: &Index, d: &Domain, w: &Found) -> Transition {
     let (from, from_source) = if creates {
         (vec![], FromSource::None)
     } else {
-        match prior(ix, d, w, &mut guards) {
+        match prior(ix, d, en, w, &mut guards) {
             Some(allowed) if !allowed.is_empty() => (d.values.iter().filter(|v| allowed.contains(*v)).cloned().collect(), FromSource::Guard),
             _ => (vec!["*".to_string()], FromSource::Unknown),
         }
@@ -444,7 +493,7 @@ fn transition(ix: &Index, d: &Domain, w: &Found) -> Transition {
 }
 
 /// The states the field may be in before the write, from the checks around it.
-fn prior(ix: &Index, d: &Domain, w: &Found, guards: &mut Vec<Guard>) -> Option<BTreeSet<String>> {
+fn prior(ix: &Index, d: &Domain, en: usize, w: &Found, guards: &mut Vec<Guard>) -> Option<BTreeSet<String>> {
     let file = &ix.files[w.fi];
     let src = file.text.as_str();
     let target = w.target.as_deref()?;
@@ -461,14 +510,17 @@ fn prior(ix: &Index, d: &Domain, w: &Found, guards: &mut Vec<Guard>) -> Option<B
         });
     };
     let check = |cond: Node, want: Truth| -> BTreeSet<String> {
-        d.values.iter().filter(|v| truth(ix, w.fi, cond, target, w.en, v) != want.not()).cloned().collect()
+        d.values.iter().filter(|v| truth(ix, w.fi, cond, target, en, v) != want.not()).cloned().collect()
     };
+    let f = function(w.node)?;
+    // A check says nothing once the field is written again, or its receiver bound anew, after it.
+    let holds = |from: usize| !changed(f, from, w.node.start_byte(), target, src);
     let mut child = w.node;
     let mut cur = w.node.parent();
     while let Some(p) = cur {
         match p.kind() {
             "if_expression" => {
-                if let Some(cond) = p.child_by_field_name("condition") {
+                if let Some(cond) = p.child_by_field_name("condition").filter(|c| holds(c.end_byte())) {
                     if p.child_by_field_name("consequence").is_some_and(|c| c == child) {
                         narrow(check(cond, Truth::True), cond, guards);
                     } else if p.child_by_field_name("alternative").is_some_and(|c| c == child) {
@@ -480,8 +532,8 @@ fn prior(ix: &Index, d: &Domain, w: &Found, guards: &mut Vec<Guard>) -> Option<B
                 if let Some(m) = p.parent().and_then(|b| b.parent()).filter(|m| m.kind() == "match_expression")
                     && let Some(value) = m.child_by_field_name("value")
                     && same(text(value, src), target)
-                    && let Some(pattern) = p.child_by_field_name("pattern")
-                    && let Some(set) = pattern_variants(ix, w.fi, pattern, w.en)
+                    && let Some(pattern) = p.child_by_field_name("pattern").filter(|x| holds(x.end_byte()))
+                    && let Some(set) = pattern_variants(ix, w.fi, pattern, en)
                 {
                     narrow(set, pattern, guards);
                 }
@@ -493,6 +545,7 @@ fn prior(ix: &Index, d: &Domain, w: &Found, guards: &mut Vec<Guard>) -> Option<B
                     if let Some(e) = e.filter(|e| e.kind() == "if_expression")
                         && e.child_by_field_name("alternative").is_none()
                         && e.child_by_field_name("consequence").is_some_and(|c| exits(c, src))
+                        && holds(e.end_byte())
                         && let Some(cond) = e.child_by_field_name("condition")
                     {
                         narrow(check(cond, Truth::False), cond, guards);
@@ -500,19 +553,26 @@ fn prior(ix: &Index, d: &Domain, w: &Found, guards: &mut Vec<Guard>) -> Option<B
                 }
             }
             "function_item" => {
-                // Diesel: `.filter(table::status.eq(x))` in the same function selects the rows.
+                // Diesel: an earlier `diesel::update(..filter(table::status.eq(x))).set(table::status.eq(..))`
+                // of this field selects the rows the write then mirrors.
                 walk(p, &mut |n| {
                     if n.kind() == "call_expression"
-                        && let Some(f) = n.child_by_field_name("function").filter(|f| f.kind() == "field_expression")
-                        && f.child_by_field_name("field").is_some_and(|x| text(x, src) == "filter")
-                        && let Some(arg) = n.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next())
-                        && let Some((column, value)) = diesel_eq(arg, src)
-                        && last_segment(column) == w.field
+                        && n.end_byte() <= w.node.start_byte()
+                        && holds(n.end_byte())
+                        && n.child_by_field_name("function").is_some_and(|f| last_segment(text(f, src)) == "update")
+                        && statement(n).is_some_and(|st| sets(st, &w.field, src))
                     {
-                        let v = ix.eval(w.fi, value, 0);
-                        if v.en == Some(w.en) && !v.dynamic {
-                            narrow(v.variants, arg, guards);
-                        }
+                        walk(n, &mut |x| {
+                            if let Some(arg) = filter_arg(x, src)
+                                && let Some((column, value)) = diesel_eq(arg, src)
+                                && last_segment(column) == w.field
+                            {
+                                let v = ix.eval(w.fi, value, 0);
+                                if v.en == Some(en) && !v.dynamic {
+                                    narrow(v.variants, arg, guards);
+                                }
+                            }
+                        });
                     }
                 });
                 break;
@@ -579,7 +639,12 @@ fn truth(ix: &Index, fi: usize, cond: Node, target: &str, en: usize, state: &str
                     if v.en != Some(en) || v.dynamic {
                         return Truth::Unknown;
                     }
-                    let is = if v.variants.contains(state) { Truth::True } else { Truth::False };
+                    // Equal to one of several possible values is not known to be equal.
+                    let is = match (v.variants.contains(state), v.variants.len()) {
+                        (false, _) => Truth::False,
+                        (true, 1) => Truth::True,
+                        (true, _) => Truth::Unknown,
+                    };
                     if op == "==" { is } else { is.not() }
                 }
                 _ => Truth::Unknown,
@@ -619,6 +684,59 @@ fn pattern_variants(ix: &Index, fi: usize, pattern: Node, en: usize) -> Option<B
         out.insert(name.to_string());
     }
     Some(out)
+}
+
+/// Is the field written again, or the receiver it is on bound anew by a `let`, between `from` and `to`?
+fn changed(f: Node, from: usize, to: usize, target: &str, src: &str) -> bool {
+    let root = target.split('.').next().unwrap_or(target).trim();
+    let mut found = false;
+    walk(f, &mut |n| {
+        if found || n.start_byte() < from || n.start_byte() >= to {
+            return;
+        }
+        found = match n.kind() {
+            "assignment_expression" => n.child_by_field_name("left").is_some_and(|l| same(text(l, src), target)),
+            "let_declaration" => root != "self" && n.child_by_field_name("pattern").and_then(|p| pattern_name(p, src)) == Some(root),
+            _ => false,
+        };
+    });
+    found
+}
+
+/// The statement a node is in: the ancestor directly in a block.
+fn statement(n: Node) -> Option<Node> {
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        if matches!(p.kind(), "block" | "source_file") {
+            return Some(cur);
+        }
+        cur = p;
+    }
+    None
+}
+
+/// Does the statement `.set(..)` the column `field` (`table::field.eq(..)`)?
+fn sets(statement: Node, field: &str, src: &str) -> bool {
+    let mut found = false;
+    walk(statement, &mut |n| {
+        if !found
+            && n.kind() == "call_expression"
+            && n.child_by_field_name("function")
+                .filter(|f| f.kind() == "field_expression")
+                .and_then(|f| f.child_by_field_name("field"))
+                .is_some_and(|x| text(x, src) == "set")
+        {
+            walk(n, &mut |x| found |= diesel_eq(x, src).is_some_and(|(c, _)| last_segment(c) == field));
+        }
+    });
+    found
+}
+
+/// The argument of a `.filter(arg)` call.
+fn filter_arg<'t>(n: Node<'t>, src: &str) -> Option<Node<'t>> {
+    let f = n.child_by_field_name("function").filter(|f| n.kind() == "call_expression" && f.kind() == "field_expression")?;
+    (f.child_by_field_name("field").map(|x| text(x, src)) == Some("filter"))
+        .then(|| n.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next()))?
 }
 
 /// `table::column.eq(value)`: the column path and the value.
@@ -679,6 +797,8 @@ fn binding<'t>(f: Node<'t>, name: &str, at: usize, src: &str) -> Option<Node<'t>
     walk(f, &mut |n| {
         if n.kind() == "let_declaration"
             && n.end_byte() <= at
+            // Only a `let` whose block is still open at `at`.
+            && n.parent().is_none_or(|b| b.end_byte() >= at)
             && let (Some(p), Some(v)) = (n.child_by_field_name("pattern"), n.child_by_field_name("value"))
             && pattern_name(p, src) == Some(name)
             && best.is_none_or(|b| b.start_byte() < v.start_byte())
@@ -777,14 +897,18 @@ fn impl_type(n: Node, src: &str) -> Option<String> {
 
 /// A type's name without wrappers, references and generics: `&mut Option<foo::State>` → `State`.
 fn type_name(t: &str) -> String {
+    last_segment(&type_path(t)).to_string()
+}
+
+/// A type's path without wrappers, references and generics: `&mut Option<foo::State>` → `foo::State`.
+fn type_path(t: &str) -> String {
     let mut t = t.trim().trim_start_matches('&').trim_start_matches("mut ").trim();
     for wrapper in ["Option<", "Box<", "Arc<", "Rc<"] {
         if let Some(inner) = t.strip_prefix(wrapper).and_then(|x| x.strip_suffix('>')) {
             t = inner.trim();
         }
     }
-    let t = t.split('<').next().unwrap_or(t);
-    last_segment(t).to_string()
+    t.split('<').next().unwrap_or(t).trim().to_string()
 }
 
 fn last_segment(path: &str) -> &str {
@@ -810,6 +934,22 @@ fn uses(root: Node, src: &str, name: &str) -> Option<String> {
         }
     });
     found
+}
+
+/// The inline modules (`mod a { mod b { .. } }`) a node is in: `a::b`.
+fn mod_path(n: Node, src: &str) -> String {
+    let mut parts = Vec::new();
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if p.kind() == "mod_item"
+            && let Some(name) = p.child_by_field_name("name")
+        {
+            parts.push(text(name, src));
+        }
+        cur = p.parent();
+    }
+    parts.reverse();
+    parts.join("::")
 }
 
 /// Is the file the module a `use` path names? `src/db/models/status.rs` for `db::models::status`.
