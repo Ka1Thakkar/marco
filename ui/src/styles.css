@@ -500,6 +500,8 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .ed text tspan.add { fill: var(--add); } .ed text tspan.chg { fill: var(--chg); }
 .ed text tspan.rem { fill: var(--rem); text-decoration: line-through; }
 .ed.chg text { text-decoration: none; }
+/* On the highlight, a selected or walked label takes its ink; diff colours would not read. */
+.ed.sel text tspan, .ed.walked text tspan { fill: inherit; }
 .fn.chg rect { stroke: var(--chg); stroke-width: 1.8; } .fn.chg text { fill: var(--chg); }
 .fe.chg path { stroke: var(--chg); stroke-width: 1.6; } .fe.chg text { fill: var(--chg); }
 .diffkey { display: inline-flex; align-items: center; gap: 10px; margin-left: 12px; font: 11.5px var(--ui); color: var(--muted); }

@@ -50,5 +50,7 @@ export function live(s: { mode: string; dataset: Graph | null }): Comparison | n
   return s.mode === "compare" && c?.baseRef.kind === LIVE ? c : null;
 }
 
-/** Changes are the same change across updates when they say the same thing. */
-export const changeKey = (c: Change) => `${c.m}\n${c.kind}\n${c.text}`;
+/** Changes are the same change across updates when they say the same thing
+ * about the same code: editing a transition again is a new change. */
+export const changeKey = (c: Change) =>
+  JSON.stringify([c.m, c.kind, c.text, c.t ?? null, c.file ?? null]);

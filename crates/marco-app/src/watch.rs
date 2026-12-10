@@ -46,7 +46,7 @@ fn watch(app: AppHandle, root: &Path) -> notify::Result<RecommendedWatcher> {
         if event.kind.is_access() {
             return;
         }
-        // A folder removed or renamed takes its files with it; its own path has no extension.
+        // A folder removed or renamed takes its files with it.
         let moved = matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
         if event.paths.iter().any(|p| ignores.relevant(p, moved)) {
             let _ = tx.send(());
@@ -101,7 +101,8 @@ impl Ignores {
         {
             self.by_dir.remove(dir);
         }
-        let folder = moved && path.extension().is_none();
+        // Gone or renamed, it may have been a folder of sources (`orders.v2` too).
+        let folder = moved && !path.is_file();
         (folder || marco_engine::reads(&rel)) && !self.ignored(path, folder)
     }
 
@@ -149,6 +150,7 @@ mod tests {
         assert!(!relevant(".git/index", false));
         assert!(!relevant("src/orders.test.ts", false));
         assert!(relevant("src/billing", true), "a removed folder may hold sources");
+        assert!(relevant("src/orders.v2", true), "folder names may have dots");
         assert!(!relevant("src/billing", false));
         assert!(!relevant("generated", true));
         std::fs::remove_dir_all(&root).unwrap();

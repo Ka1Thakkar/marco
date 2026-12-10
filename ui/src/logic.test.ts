@@ -1,4 +1,4 @@
-import type { Graph } from "./types";
+import type { Graph, Transition } from "./types";
 import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
@@ -291,5 +291,9 @@ describe("following changes", () => {
     const a = { m: "Order", kind: "add", text: "+ refunded", target: null } as const;
     expect(changeKey(a)).toBe(changeKey({ ...a, target: { state: "refunded" } }));
     expect(changeKey(a)).not.toBe(changeKey({ ...a, m: "Job" }));
+    const t = { from: ["delivered"], to: ["returned"] } as unknown as Transition;
+    expect(changeKey({ ...a, t })).not.toBe(
+      changeKey({ ...a, t: { ...t, guards: ["edited"] } as unknown as Transition }),
+    );
   });
 });
