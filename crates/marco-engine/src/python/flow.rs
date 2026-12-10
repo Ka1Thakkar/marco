@@ -242,21 +242,28 @@ impl<'t> Cx<'_, 't> {
         }
         let src = self.src(def.fi);
         let mut names: Vec<&str> = Vec::new();
+        // What its own `return`s give: `self.m`, in a tuple, a conditional or `self.p[1]`.
+        let mut returned: Vec<Node> = Vec::new();
         walk(def.node, &mut |n| {
-            if n.kind() != "attribute" || !n.child_by_field_name("object").is_some_and(|o| text(o, src) == "self") {
-                return;
-            }
-            let used = n.parent().is_some_and(|p| {
-                (p.kind() == "call" && p.child_by_field_name("function") == Some(n))
-                    || (p.kind() == "attribute" && p.child_by_field_name("object") == Some(n))
-            });
-            if let Some(a) = n.child_by_field_name("attribute").map(|a| text(a, src))
-                && !used
-                && !names.contains(&a)
-            {
-                names.push(a);
+            if n.kind() == "return_statement" && enclosing(n, "function_definition").is_some_and(|f| f.id() == def.node.id()) {
+                returned.extend(named_children(n));
             }
         });
+        let mut todo = returned;
+        while let Some(n) = todo.pop() {
+            match n.kind() {
+                "tuple" | "list" | "conditional_expression" | "parenthesized_expression" | "expression_list" => todo.extend(named_children(n)),
+                "subscript" => todo.extend(n.child_by_field_name("value")),
+                "attribute" if n.child_by_field_name("object").is_some_and(|o| text(o, src) == "self") => {
+                    if let Some(a) = n.child_by_field_name("attribute").map(|a| text(a, src))
+                        && !names.contains(&a)
+                    {
+                        names.push(a);
+                    }
+                }
+                _ => {}
+            }
+        }
         for name in names {
             let Some(m) = self.method(class, name) else { continue };
             if std::ptr::eq(m, def) || out.iter().any(|d| std::ptr::eq(*d, m)) {
@@ -574,9 +581,8 @@ impl<'t> Cx<'_, 't> {
 
     /// The view classes a registry serves under `key`: a class's `{"edit": self.edit_view, ..}`
     /// entry, followed through `self.edit_view` to a class attribute (`edit_view_class = EditView`),
-    /// directly or through the methods and properties that read it. Classes that start the
-    /// registry's own class name (`PageViewSet` for `PageViewSetRegistry()`) come first; without
-    /// one, a single entry for the key anywhere.
+    /// directly or through the methods and properties that read it. Only classes that start the
+    /// registry's own class name count (`PageViewSet` for `PageViewSetRegistry()`).
     fn registered(&self, fi: usize, registry: Node, key: &str) -> Vec<usize> {
         let src = self.src(fi);
         let name = text(registry, src);
@@ -608,15 +614,8 @@ impl<'t> Cx<'_, 't> {
             Some(r) => entries.iter().filter(|(ci, _)| r.starts_with(&self.ix.classes[*ci].name.to_ascii_lowercase())).cloned().collect(),
             None => Vec::new(),
         };
-        let entries = if !owned.is_empty() {
-            owned
-        } else if entries.len() == 1 {
-            entries
-        } else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
-        for (ci, attr) in entries {
+        for (ci, attr) in owned {
             self.attribute_classes(ci, &attr, 0, &mut out);
         }
         // Only views: classes that handle a verb or dispatch.
@@ -634,21 +633,21 @@ impl<'t> Cx<'_, 't> {
         if depth > 3 {
             return;
         }
-        let family = self.ix.lineage(ci);
-        for c in family {
+        // The first class in lookup order that defines `attr`, as an attribute or a method.
+        for c in self.ix.lineage(ci) {
             let class = &self.ix.classes[*c];
             let csrc = self.src(class.fi);
-            for a in crate::python::domains::assignments(class.body) {
-                if a.child_by_field_name("left").is_some_and(|l| text(l, csrc) == attr)
-                    && let Some(r) = a.child_by_field_name("right").filter(|r| matches!(r.kind(), "identifier" | "attribute"))
+            if let Some(a) = crate::python::domains::assignments(class.body)
+                .into_iter()
+                .find(|a| a.child_by_field_name("left").is_some_and(|l| text(l, csrc) == attr))
+            {
+                if let Some(r) = a.child_by_field_name("right").filter(|r| matches!(r.kind(), "identifier" | "attribute"))
                     && let Some(v) = self.ix.class(text(r, csrc), class.fi)
                 {
                     out.push(v);
-                    return;
                 }
+                return;
             }
-        }
-        for c in family {
             let Some(&d) = self.defs.methods.get(&(*c, attr.to_string())) else { continue };
             let def = &self.defs.all[d];
             let dsrc = self.src(def.fi);
@@ -959,8 +958,11 @@ impl<'t> Cx<'_, 't> {
                 let Some(target) = target else { return };
                 // `self.action_method()`, a property: the call runs the methods it hands back.
                 let mut targets = vec![(target, confidence, why)];
+                // Bound on the receiver, so a subclass's override is the one returned.
+                let receiver =
+                    f.child_by_field_name("object").filter(|_| f.kind() == "attribute").and_then(|o| self.class_of(fi, o, caller.node, &locals));
                 if self.is_property(target)
-                    && let Some(c) = target.class
+                    && let Some(c) = receiver.or(target.class)
                 {
                     let mut bound = Vec::new();
                     self.bound_methods(c, target, 0, &mut bound);

@@ -134,8 +134,24 @@ impl<'t> Index<'t> {
     /// An integer an expression is: a literal, or a `const` of one by name.
     fn integer(&self, fi: usize, n: Node) -> Option<i64> {
         let src = self.src(fi);
-        // `128`, `128i32`, `1_000`
-        let digits = |t: &str| t.replace('_', "").chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().ok();
+        // `128`, `128i32`, `1_000`, `0x80`, `0b1`; anything else is unknown.
+        let digits = |t: &str| {
+            let t = t.replace('_', "");
+            let (radix, body) = match t.get(..2) {
+                Some("0x") => (16, &t[2..]),
+                Some("0o") => (8, &t[2..]),
+                Some("0b") => (2, &t[2..]),
+                _ => (10, t.as_str()),
+            };
+            let end = body.find(['i', 'u']).unwrap_or(body.len());
+            let (number, suffix) = body.split_at(end);
+            if !(suffix.is_empty()
+                || matches!(suffix, "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"))
+            {
+                return None;
+            }
+            i64::from_str_radix(number, radix).ok()
+        };
         match n.kind() {
             "integer_literal" => return digits(text(n, src)),
             "parenthesized_expression" => return named_children(n).into_iter().next().and_then(|c| self.integer(fi, c)),

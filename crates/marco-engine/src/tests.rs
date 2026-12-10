@@ -2235,6 +2235,7 @@ class EditView(View):
 
     @property
     def action_method(self):
+        audit = self.delete_action
         return self.chosen[1]
 
     def post(self, request):
@@ -2245,11 +2246,24 @@ class EditView(View):
 
     def save_action(self):
         pass
+
+    def delete_action(self):
+        self.page.publish()
+
+class QuickEditView(EditView):
+    def submit_action(self):
+        self.page.publish()
+
+    def post(self, request):
+        return self.action_method()
 "#;
     let viewsets = r#"
 from app.views.pages import Action, EditView
 
-class PageViewSet:
+class BaseViewSet:
+    edit_view = Action
+
+class PageViewSet(BaseViewSet):
     edit_view_class = EditView
     action_view_class = Action
 
@@ -2273,14 +2287,16 @@ class PageViewSetRegistry:
         pass
 
 registry = PageViewSetRegistry()
+other = make_registry()
 "#;
     let urls = r#"
 from django.urls import path
-from app.viewsets import registry
+from app.viewsets import registry, other
 
 urlpatterns = [
     path("<int:page_id>/edit/", registry.as_view("edit", page_id_kwarg="page_id")),
     path("<int:page_id>/action/", registry.as_view("action", page_id_kwarg="page_id")),
+    path("other/<int:page_id>/edit/", other.as_view("edit")),
 ]
 "#;
     let g = index_sources(
@@ -2305,6 +2321,14 @@ urlpatterns = [
         "a method the property returns: {all:#?}"
     );
     assert!(edge("calls", "app/views/generic.py:BaseAction.post", "app/models.py:Page.publish"), "{all:#?}");
+    assert!(!edge("serves", "POST /:page_id/edit", "app/views/generic.py:BaseAction.post"), "the subclass's property hides the base attribute");
+    assert!(
+        !edge("calls", "app/views/pages.py:EditView.post", "app/views/pages.py:EditView.delete_action"),
+        "a reference the property does not return"
+    );
+    assert!(edge("calls", "app/views/pages.py:QuickEditView.post", "app/views/pages.py:QuickEditView.submit_action"), "the receiver's override");
+    assert!(!edge("calls", "app/views/pages.py:QuickEditView.post", "app/views/pages.py:EditView.submit_action"), "not the base method");
+    assert!(!g.nodes.iter().any(|n| n.id.contains("other/:page_id/edit")), "a registry no class owns stays unresolved");
 }
 
 #[test]
@@ -3194,7 +3218,7 @@ impl Step {
 
     pub fn advance(&mut self) {
         if self.phase < Phase::C as i32 {
-            self.phase += 1;
+            self.phase += 0x1;
         }
     }
 }
