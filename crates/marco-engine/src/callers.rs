@@ -60,10 +60,43 @@ fn parameter_index(f: Node, name: &str, src: &str) -> Option<usize> {
         return (text(p, src) == name).then_some(0);
     }
     let params = f.child_by_field_name("parameters")?;
-    named_children(params).into_iter().filter(|p| !p.kind().ends_with("comment")).position(|p| {
+    // TypeScript's `this: T` is erased: it takes no argument.
+    let runtime = |p: &Node| !p.kind().ends_with("comment") && p.child_by_field_name("pattern").is_none_or(|x| x.kind() != "this");
+    named_children(params).into_iter().filter(runtime).position(|p| {
         let pattern = p.child_by_field_name("pattern").or_else(|| p.child_by_field_name("left")).unwrap_or(p);
         pattern.kind() == "identifier" && text(pattern, src) == name
     })
+}
+
+/// Is `name`, used at `ident`, declared again between `ident` and function `f` (a `const` in an
+/// inner block, a loop variable, a `catch` parameter), so that it is not `f`'s parameter?
+fn shadowed(ident: Node, f: Node, name: &str, src: &str) -> bool {
+    let mut cur = ident.parent();
+    while let Some(a) = cur.filter(|a| a.id() != f.id()) {
+        let declares = |n: Node| {
+            let mut hit = false;
+            walk(n, &mut |x| hit |= x.kind() == "identifier" && text(x, src) == name);
+            hit
+        };
+        for c in named_children(a) {
+            let hit = match c.kind() {
+                "lexical_declaration" | "variable_declaration" => {
+                    named_children(c).into_iter().filter_map(|d| d.child_by_field_name("name")).any(declares)
+                }
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        if (a.kind() == "for_in_statement" && a.child_by_field_name("left").is_some_and(declares))
+            || (a.kind() == "catch_clause" && a.child_by_field_name("parameter").is_some_and(declares))
+        {
+            return true;
+        }
+        cur = a.parent();
+    }
+    false
 }
 
 fn scope(mut n: Node<'_>) -> Node<'_> {
@@ -393,31 +426,35 @@ impl<'a> CallIndex<'a> {
         (targets.len() == 1).then(|| *targets.first().unwrap())
     }
 
-    /// What a wrapper is passed. `name` is a parameter of the function around `at`, such as
+    /// What a wrapper is passed. `ident` names a parameter of the function around it, such as
     /// `command` in `const invoke = (command) => __TAURI__.core.invoke(command)`, or `path` in
     /// `const api = (path) => fetch(`/api${path}`)`. Returns the argument each resolved caller
     /// passes in its place, as (caller file, call, argument). An argument that is itself a
     /// parameter of the caller is followed to its callers, through at most three wrappers.
-    /// Empty when `name` is not a parameter or nothing calls the wrapper, so the caller keeps
-    /// its own reading.
-    pub(crate) fn passed(&self, file: usize, at: Node<'a>, name: &str) -> Vec<(usize, Node<'a>, Node<'a>)> {
+    /// Empty when `ident` is not a parameter (or a local shadows it) or nothing calls the
+    /// wrapper, so the caller keeps its own reading.
+    pub(crate) fn passed(&self, file: usize, ident: Node<'a>) -> Vec<(usize, Node<'a>, Node<'a>)> {
         let mut out = Vec::new();
-        self.passed_in(file, at, name, 0, &mut out);
+        self.passed_in(file, ident, 0, &mut out);
         out
     }
 
-    fn passed_in(&self, file: usize, at: Node<'a>, name: &str, depth: usize, out: &mut Vec<(usize, Node<'a>, Node<'a>)>) {
-        let Some(f) = enclosing_function(at) else { return };
+    fn passed_in(&self, file: usize, ident: Node<'a>, depth: usize, out: &mut Vec<(usize, Node<'a>, Node<'a>)>) {
+        let src = &self.files[file].text;
+        let name = text(ident, src);
+        let Some(f) = enclosing_function(ident) else { return };
         let Some(id) = self.function_at(file, f) else { return };
-        let Some(index) = parameter_index(f, name, &self.files[file].text) else { return };
+        if shadowed(ident, f, name, src) {
+            return;
+        }
+        let Some(index) = parameter_index(f, name, src) else { return };
         for &ci in self.callers.get(&id).into_iter().flatten() {
             let c = &self.calls[ci];
             let Some(&arg) = args(c.node).get(index) else { continue };
             let arg = unwrap_expr(arg);
-            let src = &self.files[c.file].text;
             let before = out.len();
             if depth < 2 && arg.kind() == "identifier" {
-                self.passed_in(c.file, c.node, text(arg, src), depth + 1, out);
+                self.passed_in(c.file, arg, depth + 1, out);
             }
             if out.len() == before {
                 out.push((c.file, c.node, arg));

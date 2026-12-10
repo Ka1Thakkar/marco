@@ -282,14 +282,15 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         // its own URL: the first parameter the URL uses is bound to what each caller passes.
         let mut sites = Vec::new();
         if let Some(u) = url {
-            let mut names = Vec::new();
+            let mut names: Vec<Node> = Vec::new();
             walk(u, &mut |n| {
-                if n.kind() == "identifier" && !names.contains(&text(n, src)) {
-                    names.push(text(n, src));
+                if n.kind() == "identifier" && !names.iter().any(|m| text(*m, src) == text(n, src)) {
+                    names.push(n);
                 }
             });
-            for name in names {
-                let passed = calls.passed(*fi, call, name);
+            for ident in names {
+                let name = text(ident, src);
+                let passed = calls.passed(*fi, ident);
                 if passed.is_empty() {
                     continue;
                 }
@@ -349,7 +350,13 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 }
             }
             graph.edges.push(Edge {
-                id: format!("requests:{}:{}", file.rel, at.start_byte()),
+                // A wrapper's caller can name several of its requests, so those ids also carry the
+                // request inside the wrapper.
+                id: if at.id() == call.id() {
+                    format!("requests:{}:{}", file.rel, at.start_byte())
+                } else {
+                    format!("requests:{}:{}:{}:{}", file.rel, at.start_byte(), files[*fi].rel, call.start_byte())
+                },
                 kind: EdgeKind::Requests,
                 from,
                 to: endpoint,

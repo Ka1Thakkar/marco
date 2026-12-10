@@ -823,7 +823,7 @@ fn named<'a>(files: &'a [SourceFile], calls: &CallIndex<'a>, fi: usize, call: No
     if arg.kind() != "identifier" {
         return Vec::new();
     }
-    calls.passed(fi, call, text(arg, src)).into_iter().filter_map(|(f, c, a)| static_string(a, &files[f].text).map(|s| (f, c, s))).collect()
+    calls.passed(fi, arg).into_iter().filter_map(|(f, c, a)| static_string(a, &files[f].text).map(|s| (f, c, s))).collect()
 }
 
 /// `#[tauri::command] fn name(...)` in Rust, called by `invoke("name")` from

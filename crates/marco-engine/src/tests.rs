@@ -3010,10 +3010,12 @@ export const invoke = <T>(command: string, args?: Record<string, unknown>): Prom
   window.__TAURI__.core.invoke(command, args);
 export const send = (channel: string) => window.ipcRenderer.invoke(channel);
 export function get(path: string) { return fetch(`/api${path}`); }
-export function post(path: string) { return fetch("/v1" + path, { method: "POST" }); }
+export function post(this: void, path: string, extra?: string) { return fetch("/v1" + path, { method: "POST" }); }
+export function both(p: string) { fetch("/a" + p); fetch("/b" + p); }
+export function fixed(path: string) { { const path = "/fixed"; fetch(path); } }
 "#;
     let app = r#"
-import { invoke, send, get, post } from "./api";
+import { invoke, send, get, post, both, fixed } from "./api";
 export function App() {
   async function load(command: string) {
     const g = await invoke<Graph>(command);
@@ -3021,7 +3023,8 @@ export function App() {
   async function open() { await load("open_workspace"); }
   async function refresh() { const r = await invoke<Refs>("refs"); }
   async function ping() { await send("ping"); }
-  async function books() { await get("/books"); await post("/orders"); }
+  async function books() { await get("/books"); await post("/orders", "/wrong"); }
+  function twice() { both("/x"); fixed("/other"); }
 }
 "#;
     let main = r#"
@@ -3044,4 +3047,7 @@ fn refs() {}
     assert!(has("App > books", "endpoint:http:GET /api/books"), "a template URL through a wrapper");
     assert!(has("App > books", "endpoint:http:POST /v1/orders"), "a concatenated URL through a wrapper");
     assert!(!requests.iter().any(|(_, t)| t.contains("{?}") || t.contains("{path}")), "no placeholder routes once callers are known");
+    assert!(has("App > twice", "endpoint:http:GET /a/x") && has("App > twice", "endpoint:http:GET /b/x"), "one caller of two requests keeps both");
+    assert!(has("api.ts:fixed", "endpoint:http:GET /fixed") && !requests.iter().any(|(_, t)| t.ends_with("/other")), "a local shadows the parameter");
+    assert!(!requests.iter().any(|(_, t)| t.contains("wrong")), "an erased `this` parameter takes no argument");
 }
