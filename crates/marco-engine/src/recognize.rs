@@ -2,6 +2,7 @@
 //! setters, entry points, declared machines). Each recognizer is a YAML file in
 //! `recognizers/`, compiled into the binary.
 
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail};
@@ -266,45 +267,62 @@ fn matches_in<'a, 't>(rec: &'a Compiled, file: &'t SourceFile) -> Vec<(&'a Compi
 
 pub(crate) fn run(recognizers: &[Compiled], files: &[SourceFile]) -> Facts {
     let mut facts = Facts { recognizers_run: recognizers.iter().map(|r| r.id.clone()).collect(), ..Facts::default() };
-    for (fi, file) in files.iter().enumerate() {
-        for rec in recognizers {
-            for (rule, m) in matches_in(rec, file) {
-                let env = m.get_env();
-                match &rule.emit {
-                    Emit::Write { kind, document, table, target, store, filter } => {
-                        let Some(doc) = capture(env, document) else { continue };
-                        let ctx = WriteContext {
-                            kind: *kind,
-                            table: table.as_deref().and_then(|v| capture(env, v)).map(|n| range_of(&n)),
-                            target: target.as_deref().and_then(|v| capture(env, v)).map(|n| range_of(&n)),
-                            store: *store,
-                            rule: rule.id.clone(),
-                            filter: filter.clone(),
-                        };
-                        facts.writes.entry((fi, range_of(&doc))).or_insert(ctx);
-                    }
-                    Emit::Entry { name, scope } => {
-                        let scope = match scope {
-                            Some(v) => match capture(env, v) {
-                                Some(n) => range_of(&n),
-                                None => continue,
-                            },
-                            None => range_of(&m),
-                        };
-                        facts.entries.entry(fi).or_default().entry(scope).or_insert_with(|| fill(name, &m));
-                    }
-                    Emit::Http { client } => {
-                        facts.http.push((fi, range_of(&m), client.clone()));
-                    }
-                    Emit::Machine { config } => {
-                        let Some(c) = capture(env, config) else { continue };
-                        facts.machines.push(MachineDecl { file: fi, config: range_of(&c), rule: rule.id.clone() });
-                    }
+    // Files match in parallel; every fact is keyed by its file, so merging in file order changes nothing.
+    let per_file: Vec<Facts> = files
+        .par_iter()
+        .enumerate()
+        .map(|(fi, file)| {
+            let mut f = Facts::default();
+            run_file(recognizers, fi, file, &mut f);
+            f
+        })
+        .collect();
+    for f in per_file {
+        facts.writes.extend(f.writes);
+        facts.entries.extend(f.entries);
+        facts.machines.extend(f.machines);
+        facts.http.extend(f.http);
+    }
+    facts
+}
+
+fn run_file(recognizers: &[Compiled], fi: usize, file: &SourceFile, facts: &mut Facts) {
+    for rec in recognizers {
+        for (rule, m) in matches_in(rec, file) {
+            let env = m.get_env();
+            match &rule.emit {
+                Emit::Write { kind, document, table, target, store, filter } => {
+                    let Some(doc) = capture(env, document) else { continue };
+                    let ctx = WriteContext {
+                        kind: *kind,
+                        table: table.as_deref().and_then(|v| capture(env, v)).map(|n| range_of(&n)),
+                        target: target.as_deref().and_then(|v| capture(env, v)).map(|n| range_of(&n)),
+                        store: *store,
+                        rule: rule.id.clone(),
+                        filter: filter.clone(),
+                    };
+                    facts.writes.entry((fi, range_of(&doc))).or_insert(ctx);
+                }
+                Emit::Entry { name, scope } => {
+                    let scope = match scope {
+                        Some(v) => match capture(env, v) {
+                            Some(n) => range_of(&n),
+                            None => continue,
+                        },
+                        None => range_of(&m),
+                    };
+                    facts.entries.entry(fi).or_default().entry(scope).or_insert_with(|| fill(name, &m));
+                }
+                Emit::Http { client } => {
+                    facts.http.push((fi, range_of(&m), client.clone()));
+                }
+                Emit::Machine { config } => {
+                    let Some(c) = capture(env, config) else { continue };
+                    facts.machines.push(MachineDecl { file: fi, config: range_of(&c), rule: rule.id.clone() });
                 }
             }
         }
     }
-    facts
 }
 
 #[cfg(test)]

@@ -61,20 +61,36 @@ pub(crate) fn files() -> Vec<LangFiles> {
     LANGUAGES.iter().map(|_| LangFiles::default()).collect()
 }
 
-/// Keep a file in the list of the adapter that reads it. `false` when no
-/// adapter wants it. Paths an adapter skips are claimed but dropped.
-pub(crate) fn add(langs: &mut [LangFiles], rel: &str, text: impl FnOnce() -> Option<String>) -> bool {
+/// A file an adapter keeps: a source it parses, or a resource it reads as text.
+pub(crate) enum Claim {
+    Source(SourceFile),
+    Resource(TextFile),
+}
+
+/// The adapter that reads a path and the file it keeps. `None` when no adapter
+/// wants it; paths an adapter skips are claimed but keep nothing.
+pub(crate) fn claim(rel: &str, text: impl FnOnce() -> Option<String>) -> Option<Option<(usize, Claim)>> {
     if let Some((i, l)) = for_path(rel) {
-        if !l.skips(rel)
-            && let Some(text) = text()
-        {
-            langs[i].sources.push(SourceFile::parse(rel, text));
-        }
-        return true;
+        return Some((!l.skips(rel)).then(text).flatten().map(|text| (i, Claim::Source(SourceFile::parse(rel, text)))));
     }
-    let Some(i) = LANGUAGES.iter().position(|l| l.resource(rel) && !l.skips(rel)) else { return false };
-    if let Some(text) = text() {
-        langs[i].resources.push(TextFile { rel: rel.into(), text });
+    let i = LANGUAGES.iter().position(|l| l.resource(rel) && !l.skips(rel))?;
+    Some(text().map(|text| (i, Claim::Resource(TextFile { rel: rel.into(), text }))))
+}
+
+/// Keep a claimed file in its adapter's list.
+pub(crate) fn keep(langs: &mut [LangFiles], (i, file): (usize, Claim)) {
+    match file {
+        Claim::Source(f) => langs[i].sources.push(f),
+        Claim::Resource(f) => langs[i].resources.push(f),
+    }
+}
+
+/// Keep a file in the list of the adapter that reads it. `false` when no
+/// adapter wants it.
+pub(crate) fn add(langs: &mut [LangFiles], rel: &str, text: impl FnOnce() -> Option<String>) -> bool {
+    let Some(claimed) = claim(rel, text) else { return false };
+    if let Some(c) = claimed {
+        keep(langs, c);
     }
     true
 }

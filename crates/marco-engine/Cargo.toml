@@ -13,6 +13,7 @@ ast-grep-language.workspace = true
 ignore.workspace = true
 marco-graph = { path = "../marco-graph" }
 protobuf = "3"
+rayon.workspace = true
 scip = "0.10"
 serde.workspace = true
 serde_json.workspace = true

@@ -510,24 +510,33 @@ fn fields<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>) -> 
             }
             false
         };
-        crate::syntax::walk(f, &mut |x| match x.kind() {
-            _ if x.start_byte() >= at || shadowed(x) => {}
-            "variable_declarator" | "assignment"
-                if x.child_by_field_name("name").or_else(|| x.child_by_field_name("left")).is_some_and(|v| text(v, src) == name) =>
-            {
-                if let Some(v) = x.child_by_field_name("value").or_else(|| x.child_by_field_name("right")).filter(|v| is_list(v.kind())) {
-                    elements(v, &mut objects);
-                }
+        crate::syntax::walk(f, &mut |x| {
+            if x.start_byte() >= at {
+                return;
             }
-            "call_expression" | "call" => {
-                let Some(f) = x.child_by_field_name("function") else { return };
-                let target = f.child_by_field_name("object").or_else(|| f.child_by_field_name("value"));
-                let method = f.child_by_field_name("property").or_else(|| f.child_by_field_name("attribute"));
-                if target.is_some_and(|t| text(t, src) == name) && method.is_some_and(|m| matches!(text(m, src), "push" | "append")) {
-                    objects.extend(named_args(x).into_iter().filter(|e| matches!(e.kind(), "object" | "dictionary")));
+            let mut found = Vec::new();
+            match x.kind() {
+                "variable_declarator" | "assignment"
+                    if x.child_by_field_name("name").or_else(|| x.child_by_field_name("left")).is_some_and(|v| text(v, src) == name) =>
+                {
+                    if let Some(v) = x.child_by_field_name("value").or_else(|| x.child_by_field_name("right")).filter(|v| is_list(v.kind())) {
+                        elements(v, &mut found);
+                    }
                 }
+                "call_expression" | "call" => {
+                    let Some(f) = x.child_by_field_name("function") else { return };
+                    let target = f.child_by_field_name("object").or_else(|| f.child_by_field_name("value"));
+                    let method = f.child_by_field_name("property").or_else(|| f.child_by_field_name("attribute"));
+                    if target.is_some_and(|t| text(t, src) == name) && method.is_some_and(|m| matches!(text(m, src), "push" | "append")) {
+                        found.extend(named_args(x).into_iter().filter(|e| matches!(e.kind(), "object" | "dictionary")));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            // Checked last: it walks the enclosing functions, too slow for every node.
+            if !found.is_empty() && !shadowed(x) {
+                objects.extend(found);
+            }
         });
     }
     for o in objects {

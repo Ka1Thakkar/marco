@@ -36,28 +36,7 @@ pub(crate) fn eval_values(node: Node, file: &SourceFile, depth: usize) -> Option
 }
 
 pub(crate) fn find_local_function_body<'t>(file: &'t SourceFile, name: &str) -> Option<Node<'t>> {
-    let src = file.text.as_str();
-    let mut found = None;
-    walk(file.tree_root(), &mut |node| {
-        if found.is_some() {
-            return;
-        }
-        match node.kind() {
-            "variable_declarator" => {
-                if node.child_by_field_name("name").map(|n| text(n, src)) == Some(name)
-                    && let Some(v) = node.child_by_field_name("value")
-                    && matches!(v.kind(), "arrow_function" | "function_expression" | "function")
-                {
-                    found = v.child_by_field_name("body");
-                }
-            }
-            "function_declaration" if node.child_by_field_name("name").map(|n| text(n, src)) == Some(name) => {
-                found = node.child_by_field_name("body");
-            }
-            _ => {}
-        }
-    });
-    found
+    file.function_body(name)
 }
 
 pub(crate) fn eval_function_body(body: Node, file: &SourceFile, depth: usize) -> Option<BTreeSet<String>> {
@@ -438,15 +417,11 @@ pub(crate) fn convex_args_object<'t>(node: Node<'t>, src: &str, files: &'t [Sour
                     }
                     if value.kind() == "identifier" {
                         let name = text(value, src);
-                        for f in files {
-                            let mut found = None;
-                            walk(f.tree_root(), &mut |d| {
-                                if found.is_none()
-                                    && d.kind() == "variable_declarator"
-                                    && d.child_by_field_name("name").map(|x| text(x, &f.text)) == Some(name)
-                                {
-                                    found = d.child_by_field_name("value").map(unwrap_expr).filter(|v| v.kind() == "object");
-                                }
+                        // Only a file whose text holds the name can declare it.
+                        for f in files.iter().filter(|f| f.text.contains(name)) {
+                            let found = f.declarations(name).find_map(|d| {
+                                let value = d.child_by_field_name("value").filter(|_| d.kind() == "variable_declarator").map(unwrap_expr)?;
+                                (value.kind() == "object").then_some(value)
                             });
                             if let Some(obj) = found {
                                 return Some((obj, f.text.as_str()));
