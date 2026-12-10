@@ -92,6 +92,7 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .projmenu .px { flex: none; width: 28px; justify-content: center; color: var(--faint); visibility: hidden; font-family: var(--ui); font-size: 14px; }
 .projmenu .prow:hover .px, .projmenu .prow.hi .px { visibility: visible; }
 .projmenu .px:hover { color: var(--ink); }
+.projmenu.inline { position: static; width: min(420px, calc(100vw - 32px)); max-height: 50dvh; text-align: left; box-shadow: none; }
 .projmenu .pfoot { border-top: 1px solid var(--line2); margin-top: 4px; padding-top: 4px; }
 .projmenu .pfoot button { font-family: var(--ui); }
 .menu .note { padding: 6px 12px 4px; color: var(--faint); font-size: 11.5px; border-top: 1px solid var(--line2); margin-top: 4px; }

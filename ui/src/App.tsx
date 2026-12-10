@@ -14,7 +14,7 @@ import { SHORTCUTS } from "./shortcuts";
 import { SourcePane } from "./SourcePane";
 import { storage } from "./storage";
 import { useStore, type AppState, type PaneName } from "./store";
-import { Toolbar } from "./Toolbar";
+import { ProjectMenu, Toolbar } from "./Toolbar";
 import type { Comparison, Graph } from "./types";
 import {
   choicesAt,
@@ -56,6 +56,7 @@ export function App() {
         graph: normalize(await invoke<Graph>(command, args)),
       });
       patch({ refs: await invoke<AppState["refs"]>("refs").catch(() => null) });
+      void refreshProjects();
     } catch (e) {
       patch({ error: String(e), busy: null });
     }
@@ -72,6 +73,12 @@ export function App() {
     } catch (e) {
       patch({ error: String(e) });
     }
+  }
+  async function refreshProjects() {
+    const projects = await invoke<AppState["projects"]>("projects").catch(
+      () => null,
+    );
+    if (projects) patch({ projects });
   }
   async function showProjects() {
     try {
@@ -247,6 +254,11 @@ export function App() {
         if (alive) dispatch({ type: "patch", value: { refs } });
       })
       .catch(() => {});
+    invoke<AppState["projects"]>("projects")
+      .then((projects) => {
+        if (alive) dispatch({ type: "patch", value: { projects } });
+      })
+      .catch(() => {});
     invoke<AppState["kover"]>("shortcuts")
       .then((kover) => {
         if (alive) dispatch({ type: "patch", value: { kover } });
@@ -273,8 +285,23 @@ export function App() {
     const timer = setInterval(() => step(1), stepDelay(s.speed));
     return () => clearInterval(timer);
   });
+  // Without machines there is no toolbar, so the start screen lists the projects.
+  const startList =
+    !s.busy && s.projects && (s.projects.open.length || s.projects.recent.length) ? (
+      <ProjectMenu
+        inline
+        list={s.projects}
+        pick={(path) => void switchTo(path)}
+        forget={(path) => void forget(path)}
+        browse={() => void open()}
+      />
+    ) : null;
   if (s.error && !s.dataset)
-    return <ErrorScreen message={s.error} open={() => void open()} />;
+    return (
+      <ErrorScreen message={s.error} open={() => void open()}>
+        {startList}
+      </ErrorScreen>
+    );
   if (!model || !machine)
     return (
       <BootScreen
@@ -282,6 +309,7 @@ export function App() {
         open={() => void open()}
       >
         <p>{s.busy ?? "Open a folder to see its state machines."}</p>
+        {startList}
       </BootScreen>
     );
   return (

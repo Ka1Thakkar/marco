@@ -117,11 +117,14 @@ export function ProjectMenu({
   pick,
   forget,
   browse,
+  inline = false,
 }: {
   list: ProjectList;
   pick: (path: string) => void;
   forget: (path: string) => void;
   browse: () => void;
+  /** On the start screen: in the page, not a popover. */
+  inline?: boolean;
 }) {
   const { s } = useStore(),
     [q, setQ] = useState(""),
@@ -163,9 +166,9 @@ export function ProjectMenu({
     );
   };
   return (
-    <div className="menu refmenu projmenu">
+    <div className={"menu refmenu projmenu" + (inline ? " inline" : "")}>
       <input
-        autoFocus
+        autoFocus={!inline}
         className="refq"
         placeholder="Search projects"
         value={q}
@@ -201,11 +204,14 @@ export function ProjectMenu({
           </div>
         )}
       </div>
-      <div className="pfoot">
-        <button onClick={browse}>
-          Open folder…<small>{keyHint("workspace.open", s.kover).trim().slice(1, -1)}</small>
-        </button>
-      </div>
+      {!inline && (
+        <div className="pfoot">
+          <button onClick={browse}>
+            Open folder…
+            <small>{keyHint("workspace.open", s.kover).trim().slice(1, -1)}</small>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

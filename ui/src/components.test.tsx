@@ -184,3 +184,18 @@ it("switches projects from the list, by search and arrow keys", () => {
   fireEvent.click(screen.getByText("Open folder…"));
   expect(picked.at(-1)).toBe("browse");
 });
+it("lists projects on the start screen without a second open button", () => {
+  render(
+    <StoreProvider>
+      <ProjectMenu
+        inline
+        list={{ current: null, open: [], recent: [{ name: "site", path: "/code/site", exists: true }] }}
+        pick={() => {}}
+        forget={() => {}}
+        browse={() => {}}
+      />
+    </StoreProvider>,
+  );
+  expect(screen.getByText("site")).toBeTruthy();
+  expect(screen.queryByText("Open folder…")).toBeNull();
+});

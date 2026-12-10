@@ -25,13 +25,16 @@ export function BootScreen({
 export function ErrorScreen({
   message,
   open,
+  children,
 }: {
   message: string;
   open: () => void;
+  children?: ReactNode;
 }) {
   return (
     <BootScreen title="Could not index the workspace" open={open}>
       <div className="err">{message}</div>
+      {children}
     </BootScreen>
   );
 }

@@ -17,6 +17,7 @@
 //! else `~/.config/marco/config.json` (`%APPDATA%\marco\config.json` on Windows).
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{Map, Value, json};
 
@@ -85,6 +86,14 @@ fn clean(v: &Value) -> Map<String, Value> {
     out
 }
 
+/// Held across each read-modify-write, so saving shortcuts while a folder is
+/// noted as opened keeps both changes.
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Recent project folders, most recent first, and the one opened last.
 #[derive(Debug, Default, PartialEq)]
 pub struct Projects {
@@ -121,6 +130,7 @@ fn save_projects(path: &Path, p: &Projects) -> Result<(), String> {
 
 /// Note a folder as opened: first in the recent list, and the one to reopen.
 pub fn opened_project(path: &Path, folder: &str) -> Result<(), String> {
+    let _held = lock();
     let mut p = load_projects(path);
     p.recent.retain(|r| r != folder);
     p.recent.insert(0, folder.to_string());
@@ -131,6 +141,7 @@ pub fn opened_project(path: &Path, folder: &str) -> Result<(), String> {
 
 /// Remove a folder from the recent list; it is no longer reopened at launch either.
 pub fn forget_project(path: &Path, folder: &str) -> Result<(), String> {
+    let _held = lock();
     let mut p = load_projects(path);
     p.recent.retain(|r| r != folder);
     if p.last.as_deref() == Some(folder) {
@@ -146,6 +157,7 @@ pub fn load_shortcuts(path: &Path) -> Map<String, Value> {
 /// Replace the shortcuts section, keeping the rest of the file. Written to a
 /// sibling and renamed so a crash never leaves half a file.
 pub fn save_shortcuts(path: &Path, overrides: &Value) -> Result<(), String> {
+    let _held = lock();
     let Value::Object(given) = overrides else { return Err("shortcuts must be an object".into()) };
     let kept = clean(overrides);
     if kept.len() != given.len().min(MAX_SHORTCUTS) || given.len() > MAX_SHORTCUTS {

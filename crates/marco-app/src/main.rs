@@ -35,6 +35,16 @@ impl Workspace {
         self.open.iter().find(|(r, _)| r == root).map(|(_, d)| d)
     }
 
+    /// Show `root` again if it was indexed this session, moving it first.
+    fn raise(&mut self, root: &Path) -> Option<Value> {
+        let i = self.open.iter().position(|(r, _)| r == root)?;
+        let entry = self.open.remove(i);
+        let d = entry.1.clone();
+        self.open.insert(0, entry);
+        self.root = Some(root.to_path_buf());
+        Some(d)
+    }
+
     /// Show `root`, keeping its dataset first among the open ones.
     fn show(&mut self, root: PathBuf, d: Value) {
         self.open.retain(|(r, _)| *r != root);
@@ -128,10 +138,8 @@ async fn open_workspace(path: String, reindex: Option<bool>, ws: State<'_, Share
     let root = PathBuf::from(path);
     if !reindex.unwrap_or(false) {
         let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-        let mut w = ws.lock().map_err(err)?;
-        if let Some(d) = w.open.iter().find(|(r, _)| *r == root).map(|(_, d)| d.clone()) {
-            w.show(root.clone(), d.clone());
-            drop(w);
+        let raised = ws.lock().map_err(err)?.raise(&root);
+        if let Some(d) = raised {
             remember(&root);
             return Ok(d);
         }
@@ -302,5 +310,8 @@ mod tests {
         assert_eq!(w.open[0].0, PathBuf::from("/p/5"));
         assert_eq!(w.open.len(), MAX_OPEN);
         assert_eq!(w.dataset(), Some(&json!("again")));
+        assert_eq!(w.raise(Path::new("/p/7")), Some(json!(7)));
+        assert_eq!((w.open[0].0.clone(), w.root.clone()), (PathBuf::from("/p/7"), Some(PathBuf::from("/p/7"))));
+        assert_eq!(w.raise(Path::new("/p/none")), None);
     }
 }
