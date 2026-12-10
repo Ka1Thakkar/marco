@@ -38,6 +38,8 @@ function normalize(g: Graph): Graph {
 export function App() {
   const { s, dispatch } = useStore(),
     canvas = useRef<CanvasAPI>(null),
+    /** Counts folder loads; only the latest one may show its result. */
+    loads = useRef(0),
     patch = (value: Partial<AppState>) => dispatch({ type: "patch", value });
   useAppearance();
   const model = useMemo(
@@ -49,16 +51,17 @@ export function App() {
     model?.machines.find((m) => m.lifecycle) ??
     model?.machines[0];
   async function load(command: string, args?: Record<string, unknown>) {
+    const n = ++loads.current;
     patch({ busy: "Indexing…", error: null });
     try {
-      dispatch({
-        type: "workspace",
-        graph: normalize(await invoke<Graph>(command, args)),
-      });
-      patch({ refs: await invoke<AppState["refs"]>("refs").catch(() => null) });
+      const graph = await invoke<Graph>(command, args);
+      if (n !== loads.current) return;
+      dispatch({ type: "workspace", graph: normalize(graph) });
+      const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
+      if (n === loads.current) patch({ refs });
       void refreshProjects();
     } catch (e) {
-      patch({ error: String(e), busy: null });
+      if (n === loads.current) patch({ error: String(e), busy: null });
     }
   }
   async function open() {
@@ -248,19 +251,24 @@ export function App() {
     // The folder shown last reopens at launch; indexing it takes a while, so
     // say so instead of asking for a folder meanwhile.
     void (async () => {
+      const n = ++loads.current,
+        latest = () => alive && n === loads.current;
       const projects = await invoke<AppState["projects"]>("projects").catch(
         () => null,
       );
       const name = projects?.current?.split(/[\\/]/).filter(Boolean).pop();
+      if (!latest()) return;
       set(name ? { projects, busy: `Opening ${name}…` } : { projects });
       try {
         const g = await invoke<Graph | null>("workspace");
-        if (alive && g) dispatch({ type: "workspace", graph: normalize(g) });
+        if (!latest()) return;
+        if (g) dispatch({ type: "workspace", graph: normalize(g) });
         else set({ busy: null });
-        set({ refs: await invoke<AppState["refs"]>("refs").catch(() => null) });
+        const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
+        if (latest()) set({ refs });
         set({ projects: await invoke<AppState["projects"]>("projects") });
       } catch (e) {
-        set({ error: String(e), busy: null });
+        if (latest()) set({ error: String(e), busy: null });
       }
     })();
     invoke<AppState["kover"]>("shortcuts")

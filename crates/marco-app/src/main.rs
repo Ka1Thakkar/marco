@@ -19,6 +19,8 @@ use tauri::{Manager, State};
 
 /// Files larger than this are not sent to the page.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+/// The error of an indexing run overtaken by a later request; the page ignores it.
+const SUPERSEDED: &str = "superseded by a later folder";
 /// Folders indexed this session whose datasets are kept, so switching back is instant.
 const MAX_OPEN: usize = 8;
 
@@ -27,6 +29,9 @@ struct Workspace {
     root: Option<PathBuf>,
     /// Datasets indexed this session, the most recently shown first.
     open: Vec<(PathBuf, Value)>,
+    /// Counts requests to show a folder; an indexing run that finishes after a
+    /// later request keeps its dataset but does not take over the window.
+    request: u64,
 }
 
 impl Workspace {
@@ -43,6 +48,13 @@ impl Workspace {
         self.open.insert(0, entry);
         self.root = Some(root.to_path_buf());
         Some(d)
+    }
+
+    /// Keep a dataset indexed for a request that was overtaken, behind the shown one.
+    fn keep(&mut self, root: PathBuf, d: Value) {
+        self.open.retain(|(r, _)| *r != root);
+        self.open.insert(self.open.len().min(1), (root, d));
+        self.open.truncate(MAX_OPEN);
     }
 
     /// Show `root`, keeping its dataset first among the open ones.
@@ -138,7 +150,11 @@ async fn open_workspace(path: String, reindex: Option<bool>, ws: State<'_, Share
     let root = PathBuf::from(path);
     if !reindex.unwrap_or(false) {
         let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-        let raised = ws.lock().map_err(err)?.raise(&root);
+        let raised = {
+            let mut w = ws.lock().map_err(err)?;
+            w.request += 1;
+            w.raise(&root)
+        };
         if let Some(d) = raised {
             remember(&root);
             return Ok(d);
@@ -149,9 +165,20 @@ async fn open_workspace(path: String, reindex: Option<bool>, ws: State<'_, Share
 
 async fn open_root(root: PathBuf, ws: State<'_, Shared>) -> Result<Value, String> {
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    let request = {
+        let mut w = ws.lock().map_err(err)?;
+        w.request += 1;
+        w.request
+    };
     let r = root.clone();
     let d = tauri::async_runtime::spawn_blocking(move || dataset(&r, &folder_name(&r))).await.map_err(err)??;
-    ws.lock().map_err(err)?.show(root.clone(), d.clone());
+    let mut w = ws.lock().map_err(err)?;
+    if w.request != request {
+        w.keep(root, d);
+        return Err(SUPERSEDED.into());
+    }
+    w.show(root.clone(), d.clone());
+    drop(w);
     remember(&root);
     Ok(d)
 }
@@ -271,7 +298,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Mutex::new(Workspace { root, open: Vec::new() }))
+        .manage(Mutex::new(Workspace { root, ..Default::default() }))
         .invoke_handler(tauri::generate_handler![workspace, open_workspace, projects, forget_project, refs, compare, shortcuts, save_shortcuts])
         .on_page_load(|webview, _| window_buttons(webview.window()))
         .on_window_event(|window, event| {
@@ -313,5 +340,7 @@ mod tests {
         assert_eq!(w.raise(Path::new("/p/7")), Some(json!(7)));
         assert_eq!((w.open[0].0.clone(), w.root.clone()), (PathBuf::from("/p/7"), Some(PathBuf::from("/p/7"))));
         assert_eq!(w.raise(Path::new("/p/none")), None);
+        w.keep(PathBuf::from("/p/late"), json!("late"));
+        assert_eq!((w.open[1].0.clone(), w.root.clone()), (PathBuf::from("/p/late"), Some(PathBuf::from("/p/7"))));
     }
 }
