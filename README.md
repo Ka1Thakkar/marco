@@ -23,6 +23,12 @@ cargo run -p marco -- index FOLDER -o graph.json
 cargo run -p marco -- export FOLDER --format mermaid
 ```
 
+Without `FOLDER` the app reopens the folder it showed last. The project name in
+the toolbar opens a switcher (`Mod+Alt+O`): folders indexed this session switch
+instantly, and recent ones are listed below them. Both the recent list and
+shortcut changes live in `~/.config/marco/config.json` (or
+`$MARCO_CONFIG_FILE`).
+
 Indexing is offline by default. `--types` (or `MARCO_TYPES=1`) also attributes
 writes using TypeScript's own types: it runs `@sourcegraph/scip-typescript`
 0.4.0 through npx, which downloads it on first use, and caches the result under

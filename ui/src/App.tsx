@@ -67,7 +67,28 @@ export function App() {
         multiple: false,
         title: "Open a folder to index",
       });
-      if (path) await load("open_workspace", { path });
+      patch({ menu: null });
+      if (path) await load("open_workspace", { path, reindex: true });
+    } catch (e) {
+      patch({ error: String(e) });
+    }
+  }
+  async function showProjects() {
+    try {
+      const projects = await invoke<AppState["projects"]>("projects");
+      patch({ projects, menu: "projects", settings: false });
+    } catch (e) {
+      patch({ error: String(e) });
+    }
+  }
+  async function switchTo(path: string) {
+    patch({ menu: null });
+    await load("open_workspace", { path });
+  }
+  async function forget(path: string) {
+    try {
+      await invoke("forget_project", { path });
+      patch({ projects: await invoke<AppState["projects"]>("projects") });
     } catch (e) {
       patch({ error: String(e) });
     }
@@ -184,6 +205,10 @@ export function App() {
     if (id.startsWith("panes."))
       dispatch({ type: "pane", pane: id.slice(6) as PaneName | "focus" });
     else if (id === "workspace.open") void open();
+    else if (id === "workspace.switch") {
+      if (s.menu === "projects") patch({ menu: null });
+      else void showProjects();
+    }
     else if (id === "mode.compare") void compare();
     else if (id === "mode.explore") patch({ mode: "explore" });
     else if (id === "search.focus") document.getElementById("q")?.focus();
@@ -264,7 +289,11 @@ export function App() {
       className="studio"
       onClick={(e) => {
         const target = e.target as Element;
-        if (s.menu && !target.closest(".refs")) patch({ menu: null });
+        if (
+          s.menu &&
+          !target.closest(s.menu === "projects" ? ".ds" : ".refs")
+        )
+          patch({ menu: null });
         if (s.settings && !target.closest(".toggles"))
           patch({ settings: false });
       }}
@@ -272,6 +301,11 @@ export function App() {
       <Toolbar
         machines={model.machines}
         open={() => void open()}
+        projects={{
+          show: () => void showProjects(),
+          pick: (path) => void switchTo(path),
+          forget: (path) => void forget(path),
+        }}
         compare={(b, h) => void compare(b, h)}
         pick={pick}
       />

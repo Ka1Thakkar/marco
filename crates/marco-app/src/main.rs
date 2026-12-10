@@ -1,7 +1,8 @@
 //! marco desktop app: one window over one workspace. The engine is linked in
 //! directly; the page in `ui/` talks to it through the commands below.
 //!
-//! `marco-app [FOLDER]` opens FOLDER; without it the page asks for one.
+//! `marco-app [FOLDER]` opens FOLDER; without it the folder opened last is
+//! reopened, and failing that the page asks for one.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -18,12 +19,29 @@ use tauri::{Manager, State};
 
 /// Files larger than this are not sent to the page.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+/// Folders indexed this session whose datasets are kept, so switching back is instant.
+const MAX_OPEN: usize = 8;
 
 #[derive(Default)]
 struct Workspace {
     root: Option<PathBuf>,
-    /// The working tree's dataset, once indexed.
-    dataset: Option<Value>,
+    /// Datasets indexed this session, the most recently shown first.
+    open: Vec<(PathBuf, Value)>,
+}
+
+impl Workspace {
+    fn dataset(&self) -> Option<&Value> {
+        let root = self.root.as_ref()?;
+        self.open.iter().find(|(r, _)| r == root).map(|(_, d)| d)
+    }
+
+    /// Show `root`, keeping its dataset first among the open ones.
+    fn show(&mut self, root: PathBuf, d: Value) {
+        self.open.retain(|(r, _)| *r != root);
+        self.open.insert(0, (root.clone(), d));
+        self.open.truncate(MAX_OPEN);
+        self.root = Some(root);
+    }
 }
 
 type Shared = Mutex<Workspace>;
@@ -92,7 +110,7 @@ fn folder_name(root: &Path) -> String {
 async fn workspace(ws: State<'_, Shared>) -> Result<Option<Value>, String> {
     let root = {
         let w = ws.lock().map_err(err)?;
-        if let Some(d) = &w.dataset {
+        if let Some(d) = w.dataset() {
             return Ok(Some(d.clone()));
         }
         match &w.root {
@@ -103,20 +121,75 @@ async fn workspace(ws: State<'_, Shared>) -> Result<Option<Value>, String> {
     open_root(root, ws).await.map(Some)
 }
 
-/// Open a folder and index it.
+/// Open a folder, indexing it unless it was indexed this session; `reindex`
+/// indexes it again regardless.
 #[tauri::command]
-async fn open_workspace(path: String, ws: State<'_, Shared>) -> Result<Value, String> {
-    open_root(PathBuf::from(path), ws).await
+async fn open_workspace(path: String, reindex: Option<bool>, ws: State<'_, Shared>) -> Result<Value, String> {
+    let root = PathBuf::from(path);
+    if !reindex.unwrap_or(false) {
+        let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+        let mut w = ws.lock().map_err(err)?;
+        if let Some(d) = w.open.iter().find(|(r, _)| *r == root).map(|(_, d)| d.clone()) {
+            w.show(root.clone(), d.clone());
+            drop(w);
+            remember(&root);
+            return Ok(d);
+        }
+    }
+    open_root(root, ws).await
 }
 
 async fn open_root(root: PathBuf, ws: State<'_, Shared>) -> Result<Value, String> {
     let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
     let r = root.clone();
     let d = tauri::async_runtime::spawn_blocking(move || dataset(&r, &folder_name(&r))).await.map_err(err)??;
-    let mut w = ws.lock().map_err(err)?;
-    w.root = Some(root);
-    w.dataset = Some(d.clone());
+    ws.lock().map_err(err)?.show(root.clone(), d.clone());
+    remember(&root);
     Ok(d)
+}
+
+/// Note the folder in the config file's recent projects; a failure only loses the note.
+fn remember(root: &Path) {
+    if let Some(p) = config::path()
+        && let Err(e) = config::opened_project(&p, &root.to_string_lossy())
+    {
+        eprintln!("Could not note the recent project: {e}");
+    }
+}
+
+/// The folders indexed this session (switching to them is instant) and the
+/// ones opened before, most recent first; `current` is the one shown.
+#[tauri::command]
+fn projects(ws: State<'_, Shared>) -> Result<Value, String> {
+    let w = ws.lock().map_err(err)?;
+    let entry = |path: &Path| json!({ "name": folder_name(path), "path": path.to_string_lossy() });
+    let open: Vec<Value> = w.open.iter().map(|(r, _)| entry(r)).collect();
+    let recent: Vec<Value> = config::path()
+        .map(|p| config::load_projects(&p).recent)
+        .unwrap_or_default()
+        .iter()
+        .map(PathBuf::from)
+        .filter(|r| !w.open.iter().any(|(o, _)| o == r))
+        .map(|r| {
+            let mut e = entry(&r);
+            e["exists"] = json!(r.is_dir());
+            e
+        })
+        .collect();
+    Ok(json!({ "current": w.root.as_ref().map(|r| r.to_string_lossy()), "open": open, "recent": recent }))
+}
+
+/// Remove a folder from the recent projects, and drop its dataset unless it is shown.
+#[tauri::command]
+fn forget_project(path: String, ws: State<'_, Shared>) -> Result<(), String> {
+    let mut w = ws.lock().map_err(err)?;
+    let root = PathBuf::from(&path);
+    if w.root.as_ref() != Some(&root) {
+        w.open.retain(|(r, _)| *r != root);
+    }
+    drop(w);
+    let p = config::path().ok_or("no config folder: set MARCO_CONFIG_FILE")?;
+    config::forget_project(&p, &path)
 }
 
 fn root_of(ws: &State<'_, Shared>) -> Result<PathBuf, String> {
@@ -183,12 +256,15 @@ fn window_buttons(window: tauri::Window) {
 }
 
 fn main() {
-    let root = std::env::args_os().nth(1).map(PathBuf::from);
+    let root = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| {
+        let last = config::load_projects(&config::path()?).last?;
+        Some(PathBuf::from(last)).filter(|p| p.is_dir())
+    });
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Mutex::new(Workspace { root, dataset: None }))
-        .invoke_handler(tauri::generate_handler![workspace, open_workspace, refs, compare, shortcuts, save_shortcuts])
+        .manage(Mutex::new(Workspace { root, open: Vec::new() }))
+        .invoke_handler(tauri::generate_handler![workspace, open_workspace, projects, forget_project, refs, compare, shortcuts, save_shortcuts])
         .on_page_load(|webview, _| window_buttons(webview.window()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {
@@ -213,5 +289,18 @@ mod tests {
         let sources = d["sources"].as_object().unwrap();
         assert!(sources.keys().any(|k| k.ends_with("schema.ts")));
         assert_eq!(d["workspace"]["name"], "books");
+    }
+
+    #[test]
+    fn showing_a_folder_puts_it_first_and_caps_the_open_ones() {
+        let mut w = Workspace::default();
+        for i in 0..MAX_OPEN + 2 {
+            w.show(PathBuf::from(format!("/p/{i}")), json!(i));
+        }
+        assert_eq!(w.open.len(), MAX_OPEN);
+        w.show(PathBuf::from("/p/5"), json!("again"));
+        assert_eq!(w.open[0].0, PathBuf::from("/p/5"));
+        assert_eq!(w.open.len(), MAX_OPEN);
+        assert_eq!(w.dataset(), Some(&json!("again")));
     }
 }

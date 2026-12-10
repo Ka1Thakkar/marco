@@ -7,7 +7,7 @@ import { ShortcutSheet, useKeyboard } from "./keyboard";
 import { Pane } from "./Pane";
 import { StoreProvider, useStore } from "./store";
 import { bindings, IS_MAC } from "./shortcuts";
-import { RefMenu, Search } from "./Toolbar";
+import { ProjectMenu, RefMenu, Search } from "./Toolbar";
 afterEach(cleanup);
 function Harness() {
   const { s, dispatch } = useStore();
@@ -143,4 +143,44 @@ it("the flow key explains the arrows the flow uses", () => {
   expect(key.textContent).not.toContain("Mirrors");
   fireEvent.click(screen.getByRole("button", { name: "Key" }));
   expect(screen.queryByRole("region", { name: "Arrow key" })).toBeNull();
+});
+it("switches projects from the list, by search and arrow keys", () => {
+  const picked: string[] = [],
+    forgot: string[] = [];
+  render(
+    <StoreProvider>
+      <ProjectMenu
+        list={{
+          current: "/code/app",
+          open: [
+            { name: "app", path: "/code/app" },
+            { name: "lib", path: "/code/lib" },
+          ],
+          recent: [
+            { name: "gone", path: "/old/gone", exists: false },
+            { name: "site", path: "/code/site", exists: true },
+          ],
+        }}
+        pick={(p) => picked.push(p)}
+        forget={(p) => forgot.push(p)}
+        browse={() => picked.push("browse")}
+      />
+    </StoreProvider>,
+  );
+  expect(screen.getByText("Open")).toBeTruthy();
+  expect(screen.getByText("Folder not found")).toBeTruthy();
+  expect(screen.queryByLabelText("Remove app")).toBeNull();
+  const input = screen.getByPlaceholderText("Search projects");
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(picked).toEqual(["/code/site"]);
+  fireEvent.change(input, { target: { value: "LIB" } });
+  expect(screen.queryByText("Recent")).toBeNull();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(picked).toEqual(["/code/site", "/code/lib"]);
+  fireEvent.click(screen.getByLabelText("Remove lib"));
+  expect(forgot).toEqual(["/code/lib"]);
+  fireEvent.click(screen.getByText("Open folder…"));
+  expect(picked.at(-1)).toBe("browse");
 });

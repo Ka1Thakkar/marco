@@ -79,6 +79,21 @@ svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-widt
 .menu button { color: var(--ink); display: flex; justify-content: space-between; gap: 8px; width: 100%; border: 0; background: none; padding: 5px 12px; text-align: left; font-family: var(--mono); font-size: 12px; }
 .menu button:hover { background: var(--hover); } .menu button[disabled] { color: var(--faint); cursor: default; } .menu button[disabled]:hover { background: none; }
 .menu small { color: var(--muted); font-family: var(--ui); } .menu .cur { color: var(--acc); font-weight: 600; }
+.ds { position: relative; }
+.projmenu { left: 0; width: 420px; }
+.projmenu .prow { display: flex; align-items: stretch; }
+.projmenu .prow.hi { background: var(--hover); }
+.projmenu .prow > button:first-child { flex: 1; min-width: 0; justify-content: flex-start; font-family: var(--ui); }
+.projmenu .prow button:hover { background: none; }
+.projmenu .pcheck { width: 12px; flex: none; color: var(--acc); }
+.projmenu .pname { display: grid; min-width: 0; }
+.projmenu .pname > span { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projmenu .pname small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.projmenu .px { flex: none; width: 28px; justify-content: center; color: var(--faint); visibility: hidden; font-family: var(--ui); font-size: 14px; }
+.projmenu .prow:hover .px, .projmenu .prow.hi .px { visibility: visible; }
+.projmenu .px:hover { color: var(--ink); }
+.projmenu .pfoot { border-top: 1px solid var(--line2); margin-top: 4px; padding-top: 4px; }
+.projmenu .pfoot button { font-family: var(--ui); }
 .menu .note { padding: 6px 12px 4px; color: var(--faint); font-size: 11.5px; border-top: 1px solid var(--line2); margin-top: 4px; }
 
 .body { display: grid; min-height: 0; }

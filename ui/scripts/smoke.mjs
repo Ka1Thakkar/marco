@@ -68,6 +68,12 @@ await page.addInitScript(
         invoke: async (command, args) => {
           if (command === "workspace" || command === "open_workspace")
             return structuredClone(graph);
+          if (command === "projects")
+            return {
+              current: "/fixture",
+              open: [{ name: "convex-books", path: "/fixture" }],
+              recent: [{ name: "other", path: "/code/other", exists: true }],
+            };
           if (command === "shortcuts")
             return JSON.parse(localStorage.getItem("test-shortcuts") || "{}");
           if (command === "save_shortcuts") {
@@ -208,6 +214,18 @@ try {
     const canvas = document.querySelector(".canvas")?.getBoundingClientRect();
     return frame && canvas && frame.left >= canvas.left && frame.right <= canvas.right && frame.top >= canvas.top && frame.bottom <= canvas.bottom;
   });
+  await page.locator("[data-projects]").click();
+  await page.locator(".projmenu").waitFor();
+  assert.equal(await page.locator(".projmenu .prow").count(), 2, "open and recent projects");
+  await page.screenshot({ path: resolve(screenshots, "projects.png"), clip: { x: 0, y: 0, width: 640, height: 300 } });
+  await page.locator(".projmenu input").press("ArrowDown");
+  await page.locator(".projmenu input").press("Enter");
+  await page.locator(".projmenu").waitFor({ state: "detached" });
+  await page.locator(".cl").first().waitFor();
+  await page.locator("[data-projects]").click();
+  await page.locator(".projmenu").waitFor();
+  await page.locator(".logo").click();
+  await page.locator(".projmenu").waitFor({ state: "detached" });
   await page.locator('[data-mode="compare"]').click();
   await page.locator('[data-menu="base"]').waitFor();
   await page.locator('[data-menu="base"]').click();
@@ -301,7 +319,7 @@ try {
   );
   assert.deepEqual(errors, []);
   console.log(
-    "Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, compare, ref filtering, shortcut conflict/reset, theme import/export and appearance persistence; zero console errors.",
+    "Built-page smoke passed: explore, walkthrough, scenarios, source, pane toggles, search, project switcher, compare, ref filtering, shortcut conflict/reset, theme import/export and appearance persistence; zero console errors.",
   );
 } catch (error) {
   console.error(await page.locator("body").innerText());

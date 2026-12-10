@@ -61,6 +61,13 @@ const SHORTCUTS: Shortcut[] = [
     whileTyping: true,
   },
   {
+    id: "workspace.switch",
+    label: "Switch project",
+    group: "Navigate",
+    keys: "Mod+Alt+O",
+    whileTyping: true,
+  },
+  {
     id: "walk.next",
     label: "Next step or change",
     group: "Walk through",

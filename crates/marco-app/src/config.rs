@@ -1,12 +1,17 @@
 //! The user's config file, `config.json`:
 //!
 //! ```json
-//! { "version": 1, "shortcuts": { "panes.left": "Mod+Alt+1", "walk.play": null } }
+//! {
+//!   "version": 1,
+//!   "shortcuts": { "panes.left": "Mod+Alt+1", "walk.play": null },
+//!   "projects": { "recent": ["/code/app", "/code/lib"], "last": "/code/app" }
+//! }
 //! ```
 //!
 //! Only changed shortcuts are stored; `null` removes an action's shortcut. The
 //! page owns the list of actions and validates chords; this side keeps the file
-//! well formed, bounded, and leaves other sections alone.
+//! well formed, bounded, and leaves other sections alone. `projects` lists the
+//! folders opened most recently first, and the one to reopen at launch.
 //!
 //! Location: `$MARCO_CONFIG_FILE`, else `$XDG_CONFIG_HOME/marco/config.json`,
 //! else `~/.config/marco/config.json` (`%APPDATA%\marco\config.json` on Windows).
@@ -18,6 +23,8 @@ use serde_json::{Map, Value, json};
 /// Config files larger than this are ignored.
 const MAX_BYTES: u64 = 64 * 1024;
 const MAX_SHORTCUTS: usize = 200;
+/// Recent projects kept in the file.
+pub const MAX_RECENT: usize = 30;
 
 pub fn path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MARCO_CONFIG_FILE").filter(|p| !p.is_empty()) {
@@ -78,6 +85,60 @@ fn clean(v: &Value) -> Map<String, Value> {
     out
 }
 
+/// Recent project folders, most recent first, and the one opened last.
+#[derive(Debug, Default, PartialEq)]
+pub struct Projects {
+    pub recent: Vec<String>,
+    pub last: Option<String>,
+}
+
+fn path_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.contains('\0')
+}
+
+pub fn load_projects(path: &Path) -> Projects {
+    let file = read(path);
+    let Some(Value::Object(p)) = file.get("projects") else { return Projects::default() };
+    let mut recent: Vec<String> = Vec::new();
+    for x in p.get("recent").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(s) = x.as_str().filter(|s| path_ok(s))
+            && !recent.iter().any(|r| r == s)
+            && recent.len() < MAX_RECENT
+        {
+            recent.push(s.to_string());
+        }
+    }
+    let last = p.get("last").and_then(Value::as_str).filter(|s| path_ok(s)).map(str::to_string);
+    Projects { recent, last }
+}
+
+fn save_projects(path: &Path, p: &Projects) -> Result<(), String> {
+    let mut file = read(path);
+    file.insert("version".into(), json!(1));
+    file.insert("projects".into(), json!({ "recent": p.recent, "last": p.last }));
+    write(path, file)
+}
+
+/// Note a folder as opened: first in the recent list, and the one to reopen.
+pub fn opened_project(path: &Path, folder: &str) -> Result<(), String> {
+    let mut p = load_projects(path);
+    p.recent.retain(|r| r != folder);
+    p.recent.insert(0, folder.to_string());
+    p.recent.truncate(MAX_RECENT);
+    p.last = Some(folder.to_string());
+    save_projects(path, &p)
+}
+
+/// Remove a folder from the recent list; it is no longer reopened at launch either.
+pub fn forget_project(path: &Path, folder: &str) -> Result<(), String> {
+    let mut p = load_projects(path);
+    p.recent.retain(|r| r != folder);
+    if p.last.as_deref() == Some(folder) {
+        p.last = None;
+    }
+    save_projects(path, &p)
+}
+
 pub fn load_shortcuts(path: &Path) -> Map<String, Value> {
     read(path).get("shortcuts").map(clean).unwrap_or_default()
 }
@@ -97,6 +158,11 @@ pub fn save_shortcuts(path: &Path, overrides: &Value) -> Result<(), String> {
     } else {
         file.insert("shortcuts".into(), Value::Object(kept));
     }
+    write(path, file)
+}
+
+/// Write the file through a sibling renamed into place, so a crash never leaves half a file.
+fn write(path: &Path, file: Map<String, Value>) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -131,6 +197,25 @@ mod tests {
         save_shortcuts(&p, &json!({})).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert!(v.get("shortcuts").is_none());
+    }
+
+    #[test]
+    fn projects_are_recent_first_deduplicated_and_kept_beside_shortcuts() {
+        let p = temp("projects");
+        save_shortcuts(&p, &json!({ "panes.left": "Mod+Alt+1" })).unwrap();
+        opened_project(&p, "/code/a").unwrap();
+        opened_project(&p, "/code/b").unwrap();
+        opened_project(&p, "/code/a").unwrap();
+        assert_eq!(load_projects(&p), Projects { recent: vec!["/code/a".into(), "/code/b".into()], last: Some("/code/a".into()) });
+        assert_eq!(load_shortcuts(&p)["panes.left"], "Mod+Alt+1", "other sections are kept");
+        forget_project(&p, "/code/a").unwrap();
+        assert_eq!(load_projects(&p), Projects { recent: vec!["/code/b".into()], last: None });
+        for i in 0..MAX_RECENT + 5 {
+            opened_project(&p, &format!("/code/{i}")).unwrap();
+        }
+        assert_eq!(load_projects(&p).recent.len(), MAX_RECENT);
+        std::fs::write(&p, r#"{"projects":{"recent":["/x",5,"","/x"],"last":7}}"#).unwrap();
+        assert_eq!(load_projects(&p), Projects { recent: vec!["/x".into()], last: None });
     }
 
     #[test]

@@ -11,6 +11,18 @@ import type { Theme } from "./themes";
 import type { Comparison, Graph, Transition } from "./types";
 import type { WalkStep } from "./walk";
 export type PaneName = "left" | "right" | "bottom";
+export interface Project {
+  name: string;
+  path: string;
+  /** Recent projects only: whether the folder is still there. */
+  exists?: boolean;
+}
+/** Folders indexed this session (instant to switch to) and ones opened before. */
+export interface ProjectList {
+  current: string | null;
+  open: Project[];
+  recent: Project[];
+}
 export interface AppState {
   dataset: Graph | null;
   error: string | null;
@@ -35,7 +47,8 @@ export interface AppState {
   srcView: "diff" | "file";
   query: string;
   settings: boolean;
-  menu: "base" | "head" | null;
+  menu: "base" | "head" | "projects" | null;
+  projects: ProjectList | null;
   keys: boolean;
   rec: string | null;
   conflict: { id: string; c: string; other: string } | null;
@@ -85,6 +98,7 @@ export function initialState(): AppState {
     query: "",
     settings: false,
     menu: null,
+    projects: null,
     keys: false,
     rec: null,
     conflict: null,
