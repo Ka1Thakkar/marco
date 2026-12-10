@@ -315,7 +315,14 @@ The third slice (`rust/flow.rs`) links what starts a write to the function that 
   Calls that reach no write are pruned.
 
   A path that names an `impl` type declared in several modules resolves only when one of them is in the calling file. Re-export aliases are followed at most four deep.
-* **Known limit.** Function ids are `fn:{file}:{name}`, the scheme every adapter and the trigger scores share. So two methods of one name in different `impl`s of one file are one node.
+* **Function ids.** A method's id names its type: `fn:{file}:{Type}.{name}`, taken from the enclosing class or `impl` in every language (`syntax::owner_type`, `lang::fn_id`). Two methods of one name in one file are then two nodes. Each exported transition carries its `function` id. Its `trigger`, which the goldens score, stays the bare name.
+
+  Splitting these nodes removed false paths:
+  * vaultwarden: `OrganizationApiKey::new` was merged with `Membership::new`, which writes `MembershipStatus`.
+  * pgqueuer: several `run` methods were merged into one node, which made a fake cycle.
+  * libredex: the private `#x` methods of many classes in a minified bundle were merged.
+
+  The goldens are unchanged.
 
 On vaultwarden, 9 entry points reach the `EmergencyAccessStatus` writes:
 

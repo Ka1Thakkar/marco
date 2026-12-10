@@ -474,6 +474,10 @@
           "description": "Entry point or function that performs the write, e.g. `mutation:resolveConflict`.",
           "type": "string"
         },
+        "function": {
+          "description": "Graph id of the function node that performs the write. A method's id names its type\n(`fn:src/order.rs:Order.place`), so methods of one name in one file stay apart.",
+          "type": "string"
+        },
         "guards": {
           "type": "array",
           "items": {

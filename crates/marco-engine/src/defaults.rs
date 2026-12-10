@@ -72,6 +72,7 @@ pub(crate) fn apply(files: &[SourceFile], facts: &Facts, domains: &mut [Domain])
                 to: vec![value.clone()],
                 initial: true,
                 trigger: trigger_name(anchor, src, &facts.entries_for(fi)),
+                owner: crate::syntax::owner_type(anchor, src),
                 kind: WriteKind::Create,
                 from_source: FromSource::None,
                 guards: vec![],

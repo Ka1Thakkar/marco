@@ -8,6 +8,9 @@ import type {
   Change,
   State,
 } from "./types";
+/** The graph id of the function that makes a write. Older exports lack `function`. */
+const functionId = (t: Transition): string =>
+  t.function || `fn:${t.write.file}:${t.trigger}`;
 const label = (t: Transition) => {
   if (t.event) return t.event;
   const p = t.trigger.split(" > ");
@@ -152,8 +155,8 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
   const hashH = hashes(head),
     hashB = hashes(base);
   const edited = (t: Transition, was: Transition) => {
-    const a = hashB.get(`fn:${was.write.file}:${was.trigger}`),
-      b = hashH.get(`fn:${t.write.file}:${t.trigger}`);
+    const a = hashB.get(functionId(was)),
+      b = hashH.get(functionId(t));
     return a !== undefined && b !== undefined && a !== b;
   };
   // Identity survives file moves because it is the machine's name (type or table + field).
@@ -443,6 +446,7 @@ function lineDiff(
 }
 
 export {
+  functionId,
   buildModel,
   label,
   guardsOf,

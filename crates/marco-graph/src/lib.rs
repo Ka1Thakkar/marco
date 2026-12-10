@@ -247,6 +247,10 @@ pub struct Transition {
     pub from_source: FromSource,
     /// Entry point or function that performs the write, e.g. `mutation:resolveConflict`.
     pub trigger: String,
+    /// Graph id of the function node that performs the write. A method's id names its type
+    /// (`fn:src/order.rs:Order.place`), so methods of one name in one file stay apart.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<Guard>,
     /// A guard like `x.status === args.status` rules out writing the same state again.

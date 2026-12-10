@@ -309,6 +309,7 @@ pub(crate) fn domains(sources: &[SourceFile], db: &Defaults) -> Vec<Domain> {
                 to,
                 initial: creates,
                 trigger,
+                owner: crate::syntax::owner_type(method, src),
                 kind: if creates { WriteKind::Create } else { WriteKind::Update },
                 from_source,
                 guards,

@@ -36,7 +36,10 @@ pub(crate) fn owner(node: Node, file: &SourceFile, entries: &BTreeMap<(usize, us
         }
         cur = n.parent();
     }
-    (format!("fn:{}:{name}", file.rel), name, loc(file, definition), NodeKind::Function)
+    let owner = crate::syntax::owner_type(node, &file.text);
+    let id = crate::lang::fn_id(&file.rel, owner.as_deref(), &name);
+    let shown = owner.map_or(name.clone(), |o| format!("{o}.{name}"));
+    (id, shown, loc(file, definition), NodeKind::Function)
 }
 
 /// A test of `<x>.<field>` against literal values.

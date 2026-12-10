@@ -111,6 +111,37 @@ pub(crate) fn callee(call: Node<'_>) -> Option<Node<'_>> {
     Some(if f.kind() == "await_expression" { f.named_child(0).unwrap_or(f) } else { f })
 }
 
+/// The type a function at `n` belongs to: the nearest enclosing class (TypeScript, Python,
+/// Java) or `impl`/`trait` (Rust). Methods' graph ids name it (see `lang::fn_id`).
+pub(crate) fn owner_type(n: Node, src: &str) -> Option<String> {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "class_definition"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "trait_item" => {
+                if let Some(name) = p.child_by_field_name("name") {
+                    return Some(text(name, src).to_string());
+                }
+            }
+            "impl_item" => {
+                // `impl<T> Trait for path::Type<T>`: the type, without its path or generics.
+                let t = text(p.child_by_field_name("type")?, src);
+                let t = t.split('<').next().unwrap_or(t).trim();
+                return Some(t.rsplit("::").next().unwrap_or(t).to_string());
+            }
+            _ => {}
+        }
+        cur = p.parent();
+    }
+    None
+}
+
 pub(crate) fn args(call: Node<'_>) -> Vec<Node<'_>> {
     call.child_by_field_name("arguments").map(named_children).unwrap_or_default().into_iter().filter(|n| n.kind() != "comment").collect()
 }

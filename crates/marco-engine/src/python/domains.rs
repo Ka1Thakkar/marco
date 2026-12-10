@@ -1172,6 +1172,7 @@ impl Writes<'_, '_> {
             to,
             initial: creates,
             trigger: name_of(func, src).to_string(),
+            owner: crate::syntax::owner_type(func, src),
             kind: if creates { WriteKind::Create } else { WriteKind::Update },
             from_source,
             guards,

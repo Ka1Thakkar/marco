@@ -1182,6 +1182,7 @@ pub(crate) fn collect_writes(
                 to,
                 initial,
                 trigger: trigger_name(raw.node, src, &entries),
+                owner: crate::syntax::owner_type(raw.node, src),
                 kind: a.kind,
                 from_source,
                 guards,

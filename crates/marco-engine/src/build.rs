@@ -114,6 +114,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                 kind: t.kind,
                 from_source: t.from_source,
                 trigger: t.trigger.clone(),
+                function: if d.explicit { String::new() } else { crate::lang::fn_id(&t.write.file, t.owner.as_deref(), &t.trigger) },
                 guards: t
                     .guards
                     .iter()
@@ -132,11 +133,11 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
             });
             // The code that writes the state, as a function node with a writes edge.
             if !d.explicit {
-                let fn_id = format!("fn:{}:{}", t.write.file, t.trigger);
+                let fn_id = crate::lang::fn_id(&t.write.file, t.owner.as_deref(), &t.trigger);
                 nodes.entry(fn_id.clone()).or_insert_with(|| Node {
                     id: fn_id.clone(),
                     kind: NodeKind::Function,
-                    name: t.trigger.clone(),
+                    name: t.owner.as_ref().map_or_else(|| t.trigger.clone(), |o| format!("{o}.{}", t.trigger)),
                     locations: vec![t.write.clone()],
                     attrs: BTreeMap::new(),
                     provenance: provenance(Source::Syntax, None, Confidence::High),

@@ -59,6 +59,8 @@ pub(crate) struct Transition {
     pub to: Vec<String>,
     pub initial: bool,
     pub trigger: String,
+    /// The class or `impl` of the function that writes, from `syntax::owner_type`.
+    pub owner: Option<String>,
     pub kind: WriteKind,
     pub from_source: FromSource,
     pub guards: Vec<Guard>,

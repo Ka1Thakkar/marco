@@ -500,6 +500,7 @@ pub(super) fn add(
                     to,
                     initial: false,
                     trigger: trigger_of(method, src),
+                    owner: crate::syntax::owner_type(method, src),
                     kind: WriteKind::Update,
                     from_source,
                     guards,

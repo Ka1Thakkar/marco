@@ -112,15 +112,18 @@ impl<'t> Cx<'_, 't> {
         self.files[fi].text.as_str()
     }
 
-    fn id(&self, d: usize) -> String {
+    /// The function's graph id and display name: `Type.name` for a method.
+    fn id(&self, d: usize) -> (String, String) {
         let def = &self.defs[d];
-        format!("fn:{}:{}", self.files[def.fi].rel, def.name)
+        let owner = crate::syntax::owner_type(def.node, self.src(def.fi));
+        let name = owner.as_ref().map_or_else(|| def.name.to_string(), |o| format!("{o}.{}", def.name));
+        (crate::lang::fn_id(&self.files[def.fi].rel, owner.as_deref(), def.name), name)
     }
 
     fn function(&self, flow: &mut Flow, d: usize) -> String {
-        let id = self.id(d);
+        let (id, name) = self.id(d);
         let def = &self.defs[d];
-        flow.function(&id, def.name, loc(&self.files[def.fi], def.node));
+        flow.function(&id, &name, loc(&self.files[def.fi], def.node));
         id
     }
 

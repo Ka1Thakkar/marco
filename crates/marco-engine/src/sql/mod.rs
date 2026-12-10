@@ -29,6 +29,7 @@ struct Site {
     location: Location,
     code: String,
     trigger: String,
+    owner: Option<String>,
     table: String,
     column: String,
     kind: parse::WriteKind,
@@ -49,13 +50,15 @@ struct Create {
     location: Location,
     code: String,
     trigger: String,
+    owner: Option<String>,
 }
 
 /// One file's text and how to name the code at a byte.
 struct Source<'a> {
     rel: &'a str,
     text: &'a str,
-    trigger: Box<dyn Fn(usize) -> String + 'a>,
+    /// The function at a byte: its trigger name and its class or `impl`.
+    trigger: Box<dyn Fn(usize) -> (String, Option<String>) + 'a>,
 }
 
 /// Does this string hold (part of) a statement marco reads?
@@ -358,29 +361,30 @@ fn stem(rel: &str) -> String {
 }
 
 /// The function a byte of a parsed file is in.
-fn code_trigger<'a>(file: &'a SourceFile, entries: Option<BTreeMap<(usize, usize), String>>) -> Box<dyn Fn(usize) -> String + 'a> {
+fn code_trigger<'a>(file: &'a SourceFile, entries: Option<BTreeMap<(usize, usize), String>>) -> Box<dyn Fn(usize) -> (String, Option<String>) + 'a> {
     Box::new(move |byte| {
         let src = file.text.as_str();
-        let Some(node) = file.tree_root().descendant_for_byte_range(byte, byte + 1) else { return stem(&file.rel) };
+        let Some(node) = file.tree_root().descendant_for_byte_range(byte, byte + 1) else { return (stem(&file.rel), None) };
+        let owner = crate::syntax::owner_type(node, src);
         if let Some(entries) = &entries {
             let name = crate::writes::trigger_name(node, src, entries);
             if !name.is_empty() {
-                return name;
+                return (name, owner);
             }
         }
         let mut f = render::enclosing_function(node);
         while let Some(x) = f {
             if let Some(name) = render::function_name(x, src) {
-                return name.to_string();
+                return (name.to_string(), owner);
             }
             f = render::enclosing_function(x);
         }
-        stem(&file.rel)
+        (stem(&file.rel), None)
     })
 }
 
 /// The SQL function a byte of a `.sql` file is in: `CREATE FUNCTION name`.
-fn sql_trigger(file: &TextFile) -> Box<dyn Fn(usize) -> String + '_> {
+fn sql_trigger(file: &TextFile) -> Box<dyn Fn(usize) -> (String, Option<String>) + '_> {
     let tokens = parse::lex(&file.text);
     let mut starts: Vec<(usize, String)> = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
@@ -398,7 +402,7 @@ fn sql_trigger(file: &TextFile) -> Box<dyn Fn(usize) -> String + '_> {
             }
         }
     }
-    Box::new(move |byte| starts.iter().rev().find(|(at, _)| *at <= byte).map(|(_, n)| n.clone()).unwrap_or_else(|| stem(&file.rel)))
+    Box::new(move |byte| (starts.iter().rev().find(|(at, _)| *at <= byte).map(|(_, n)| n.clone()).unwrap_or_else(|| stem(&file.rel)), None))
 }
 
 /// Test suites, benchmarks and developer tools hold SQL the application never runs.
@@ -497,7 +501,8 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     named,
                     location: location(source.rel, source.text, byte),
                     code: line_at(source.text, byte),
-                    trigger: (source.trigger)(byte),
+                    trigger: (source.trigger)(byte).0,
+                    owner: (source.trigger)(byte).1,
                 });
             }
             for w in read.writes {
@@ -510,7 +515,8 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     byte,
                     location: location(source.rel, source.text, byte),
                     code: line_at(source.text, byte),
-                    trigger: (source.trigger)(byte),
+                    trigger: (source.trigger)(byte).0,
+                    owner: (source.trigger)(byte).1,
                     table: w.table.clone(),
                     column: w.column.clone(),
                     kind: w.kind.clone(),
@@ -687,6 +693,7 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 to,
                 initial: creates,
                 trigger: s.trigger.clone(),
+                owner: s.owner.clone(),
                 kind: if creates { WriteKind::Create } else { WriteKind::Update },
                 from_source,
                 guards: Vec::new(),
@@ -710,6 +717,7 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     to: defaults.clone(),
                     initial: true,
                     trigger: c.trigger.clone(),
+                    owner: c.owner.clone(),
                     kind: WriteKind::Create,
                     from_source: FromSource::None,
                     guards: Vec::new(),

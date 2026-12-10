@@ -42,7 +42,7 @@ struct Defs<'t> {
 }
 
 fn fn_id(file: &SourceFile, def: &Def) -> String {
-    format!("fn:{}:{}", file.rel, def.name)
+    crate::lang::fn_id(&file.rel, crate::syntax::owner_type(def.node, &file.text).as_deref(), &def.name)
 }
 
 pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {

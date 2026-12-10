@@ -2,7 +2,7 @@ import { Icon } from "./Icon";
 import { keyHint } from "./shortcuts";
 import { useMemo, useState } from "react";
 import { layout } from "./layout";
-import { guardsOf, label } from "./model";
+import { functionId, guardsOf, label } from "./model";
 import { SchemaView } from "./SourcePane";
 import { useStore } from "./store";
 import type { Machine } from "./types";
@@ -182,7 +182,7 @@ export function Inspector({ machine }: { machine: Machine }) {
                       type: "patch",
                       value: {
                         view: "flow",
-                        flowFocus: `fn:${t.write.file}:${t.trigger}`,
+                        flowFocus: functionId(t),
                         file: t.write.file,
                         line: t.write.line,
                         side: t.side ?? "head",

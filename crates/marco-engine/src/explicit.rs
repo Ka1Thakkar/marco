@@ -97,6 +97,7 @@ fn machine(file: &SourceFile, config: Node, rule: &str) -> Option<Domain> {
         to: vec![to],
         initial: from.is_none(),
         trigger: event.clone().unwrap_or_else(|| "(start)".into()),
+        owner: None,
         kind: if from.is_none() { WriteKind::Create } else { WriteKind::Update },
         from_source: if from.is_none() { FromSource::None } else { FromSource::Explicit },
         guards: Vec::new(),

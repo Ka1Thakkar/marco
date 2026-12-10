@@ -151,9 +151,12 @@ const MAPPINGS: [(&str, &str); 6] = [
     ("RequestMapping", ""),
 ];
 
+/// A method's graph id and display name (`Class.method`).
 fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
     let name = trigger_of(method, &file.text);
-    (format!("fn:{}:{name}", file.rel), name)
+    let owner = crate::syntax::owner_type(method, &file.text);
+    let shown = owner.as_ref().map_or_else(|| name.clone(), |o| format!("{o}.{name}"));
+    (crate::lang::fn_id(&file.rel, owner.as_deref(), &name), shown)
 }
 
 /// Spring MVC routes: `@RequestMapping` on the class gives the prefix, a
@@ -271,7 +274,8 @@ fn listeners(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: 
                                 "on a schedule".into()
                             };
                             flow.function(&id, &name, loc(file, m));
-                            let key = format!("{}.{name}", class.name);
+                            // `name` is already `Class.method`.
+                            let key = name.clone();
                             let attrs = BTreeMap::from([("schedule".into(), json!(when))]);
                             flow.endpoint("schedule", &key, format!("{key} ({when})"), loc(file, m), attrs, &id);
                         }
@@ -526,7 +530,7 @@ fn calls(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
                     let Some(ty) = resolve(&t).filter(|&i| classes[i].constructors) else { return };
                     let target = &classes[ty];
                     let Some(from) = caller(file, n, flow) else { return };
-                    let to = format!("fn:{}:new {}", files[target.file].rel, target.name);
+                    let to = crate::lang::fn_id(&files[target.file].rel, Some(&target.name), &format!("new {}", target.name));
                     // Only constructors that matter (they write state) stay after pruning.
                     if from != to {
                         flow.call(&from, &to, loc(file, n), Confidence::High, "creates an instance of this class");

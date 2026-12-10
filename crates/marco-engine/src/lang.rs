@@ -133,6 +133,16 @@ pub(crate) fn normalize(path: &str) -> String {
     if joined.len() > 1 { joined.trim_end_matches('/').to_string() } else { joined }
 }
 
+/// A function's graph id: `fn:{file}:{name}`, or `fn:{file}:{Type}.{name}` for a method, so two
+/// types' methods of one name in one file are two nodes. Transitions and every adapter's flow
+/// build ids here, from `syntax::owner_type`.
+pub(crate) fn fn_id(file: &str, owner: Option<&str>, name: &str) -> String {
+    match owner {
+        Some(o) => format!("fn:{file}:{o}.{name}"),
+        None => format!("fn:{file}:{name}"),
+    }
+}
+
 pub(crate) fn join(prefix: &str, path: &str) -> String {
     let path = path.trim_start_matches('^').trim_end_matches('$');
     normalize(&format!("{}/{}", prefix.trim_end_matches('/'), path.trim_start_matches('/')))

@@ -479,6 +479,7 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
         to,
         initial: creates,
         trigger: trigger(w.node, src).unwrap_or_else(|| file.rel.clone()),
+        owner: function(w.node).and_then(|f| crate::syntax::owner_type(f, src)),
         kind: if creates { WriteKind::Create } else { WriteKind::Update },
         from_source,
         guards,

@@ -43,6 +43,8 @@ export interface Transition {
   kind: "create" | "update" | "produce";
   fromSource: string;
   trigger: string;
+  /** Graph id of the writing function (`fn:file:Type.name` for a method); absent in older exports. */
+  function?: string;
   guards?: { text: string; aboutState: boolean; location: Location }[];
   excludesSelfLoop?: boolean;
   event?: string;

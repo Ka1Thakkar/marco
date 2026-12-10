@@ -743,9 +743,9 @@ fn ts_enum_on_a_class_field_is_a_machine() {
     assert_eq!(to("paid").from, vec!["draft"]);
     assert_eq!(to("shipped").from, vec!["paid"]);
     assert!(
-        g.edges
-            .iter()
-            .any(|e| e.kind == marco_graph::EdgeKind::Reads && e.from == "fn:order.service.ts:label" && e.attrs["values"] == json!(["cancelled"])),
+        g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Reads
+            && e.from == "fn:order.service.ts:OrderService.label"
+            && e.attrs["values"] == json!(["cancelled"])),
         "{:#?}",
         g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Reads).collect::<Vec<_>>()
     );
@@ -1347,17 +1347,20 @@ fn java_flow_from_spring_routes_events_and_schedules_to_writes() {
     let edge = |kind: &str, from: &str, to: &str| {
         g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
     };
-    assert!(edge("serves", "endpoint:http:POST /api/orders/:id/pay", "OrderController.java:pay"), "route with class prefix");
+    assert!(edge("serves", "endpoint:http:POST /api/orders/:id/pay", "OrderController.java:OrderController.pay"), "route with class prefix");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:GET /api/orders/:id"), "regex path variable and method=");
-    assert!(edge("calls", "OrderController.java:pay", "OrderService.java:pay"), "through the interface to its implementation");
-    assert!(edge("calls", "OrderService.java:pay", "Order.java:pay"), "a local's declared type");
-    assert!(edge("requests", "OrderService.java:pay", "endpoint:event:OrderPaid"), "publishEvent");
-    assert!(edge("serves", "endpoint:event:OrderPaid", "OrderService.java:onPaid"), "@EventListener by parameter type");
-    assert!(edge("calls", "OrderService.java:onPaid", "Order.java:ship"));
-    assert!(edge("serves", "endpoint:schedule:DefaultOrderService.sweep", "OrderService.java:sweep"), "@Scheduled");
-    assert!(edge("calls", "OrderService.java:sweep", "Order.java:expire"), "an enhanced-for variable's type");
-    assert!(edge("calls", "OrderService.java:create", "Order.java:new Order"), "a constructor that sets the state");
-    assert!(!g.nodes.iter().any(|n| n.id.ends_with("OrderService.java:find")), "calls that reach no state are dropped");
+    assert!(
+        edge("calls", "OrderController.java:OrderController.pay", "OrderService.java:DefaultOrderService.pay"),
+        "through the interface to its implementation"
+    );
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.pay", "Order.java:Order.pay"), "a local's declared type");
+    assert!(edge("requests", "OrderService.java:DefaultOrderService.pay", "endpoint:event:OrderPaid"), "publishEvent");
+    assert!(edge("serves", "endpoint:event:OrderPaid", "OrderService.java:DefaultOrderService.onPaid"), "@EventListener by parameter type");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.onPaid", "Order.java:Order.ship"));
+    assert!(edge("serves", "endpoint:schedule:DefaultOrderService.sweep", "OrderService.java:DefaultOrderService.sweep"), "@Scheduled");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.sweep", "Order.java:Order.expire"), "an enhanced-for variable's type");
+    assert!(edge("calls", "OrderService.java:DefaultOrderService.create", "Order.java:Order.new Order"), "a constructor that sets the state");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("OrderService.java:DefaultOrderService.find")), "calls that reach no state are dropped");
     assert!(edge("requests", "web/api.ts:pay", "endpoint:http:POST /api/orders/:id/pay"), "a TypeScript client reaches the Spring route");
 }
 
@@ -1433,7 +1436,10 @@ fn java_routes_and_topics_named_by_constants_and_split_by_service() {
     assert!(ids.contains(&"endpoint:http:billing-service:GET /api/orders/:id"), "one path in two services stays two routes");
     assert!(ids.contains(&"endpoint:http:order-service:POST /api/orders/api/pay"), "a constant joined with a literal, under the class prefix");
     assert!(ids.contains(&"endpoint:topic:orders.paid"), "a listener topic held in a constant");
-    assert!(g.edges.iter().any(|e| e.to == "endpoint:topic:orders.paid" && e.from.ends_with("Order.java:pay")), "a statically imported topic");
+    assert!(
+        g.edges.iter().any(|e| e.to == "endpoint:topic:orders.paid" && e.from.ends_with("Order.java:OrderController.pay")),
+        "a statically imported topic: one file's two `pay` methods stay apart"
+    );
     let named = g.nodes.iter().find(|n| n.id == "endpoint:http:billing-service:GET /api/orders/:id").unwrap();
     assert_eq!(named.name, "GET /api/orders/:id (billing-service)");
 }
@@ -2164,22 +2170,22 @@ app.conf.beat_schedule = {
     assert!(edge("serves", "endpoint:http:POST /api/orders/:order_id/pay", "shop/api.py:pay"), "router prefix under include_router: {all:#?}");
     assert!(edge("serves", "endpoint:http:PUT /api/orders/new", "shop/api.py:create"), "api_route methods");
     assert!(edge("calls", "shop/api.py:sweep_now", "shop/service.py:expire_all"), "a background task");
-    assert!(edge("calls", "shop/api.py:pay", "shop/service.py:pay"), "a Depends() parameter's class");
-    assert!(edge("calls", "shop/service.py:pay", "shop/models.py:pay"), "an annotated parameter");
-    assert!(edge("calls", "shop/service.py:create", "shop/models.py:__init__"), "a constructor that sets the state");
-    assert!(edge("requests", "shop/service.py:pay", "endpoint:topic:shop.service.ship_order"), ".delay queues the task");
+    assert!(edge("calls", "shop/api.py:pay", "shop/service.py:OrderService.pay"), "a Depends() parameter's class");
+    assert!(edge("calls", "shop/service.py:OrderService.pay", "shop/models.py:Order.pay"), "an annotated parameter");
+    assert!(edge("calls", "shop/service.py:OrderService.create", "shop/models.py:Order.__init__"), "a constructor that sets the state");
+    assert!(edge("requests", "shop/service.py:OrderService.pay", "endpoint:topic:shop.service.ship_order"), ".delay queues the task");
     assert!(edge("serves", "endpoint:topic:shop.service.ship_order", "shop/service.py:ship_order"), "@shared_task");
-    assert!(edge("calls", "shop/service.py:ship_order", "shop/models.py:ship"), "a local made from a class");
+    assert!(edge("calls", "shop/service.py:ship_order", "shop/models.py:Order.ship"), "a local made from a class");
     assert!(edge("serves", "endpoint:schedule:orders.sweep", "shop/service.py:sweep"), "a beat schedule: {all:#?}");
     assert!(edge("calls", "shop/service.py:sweep", "shop/service.py:expire_all"));
     assert!(edge("serves", "endpoint:http:POST /v1/expire/:id", "shop/admin.py:expire"), "register_blueprint's url_prefix replaces the blueprint's");
-    assert!(edge("serves", "endpoint:http:POST /shop/expire", "shop/views.py:post"), "a Django class view through include()");
+    assert!(edge("serves", "endpoint:http:POST /shop/expire", "shop/views.py:ExpireView.post"), "a Django class view through include()");
     assert!(edge("serves", "endpoint:http:* /shop/:pk/ship", "shop/views.py:ship"), "a Django function view");
     assert!(edge("serves", "endpoint:http:* /shop/:pk/cancel", "shop/views.py:cancel"), "include() of a list, re_path anchors: {all:#?}");
     assert!(edge("serves", "endpoint:http:* /shop/expire-all", "shop/views.py:expire_many"), "urlpatterns +=");
-    assert!(edge("calls", "shop/views.py:cancel", "shop/models.py:expire"), "an optional annotated parameter");
-    assert!(edge("calls", "shop/views.py:expire_one", "shop/models.py:expire"), "get_object_or_404");
-    assert!(edge("calls", "shop/views.py:expire_many", "shop/models.py:expire"), "a loop over a manager query");
+    assert!(edge("calls", "shop/views.py:cancel", "shop/models.py:Order.expire"), "an optional annotated parameter");
+    assert!(edge("calls", "shop/views.py:expire_one", "shop/models.py:Order.expire"), "get_object_or_404");
+    assert!(edge("calls", "shop/views.py:expire_many", "shop/models.py:Order.expire"), "a loop over a manager query");
     assert!(!g.nodes.iter().any(|n| n.id.ends_with("service.py:lookup")), "calls that reach no state are dropped");
 }
 
@@ -2321,21 +2327,21 @@ urlpatterns = [path("close/", view)]
     };
     let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /api/tickets/:id/done"), "nested mounts without a doubled slash: {all:#?}");
-    assert!(!edge("calls", "shop/api.py:done", "shop/models.py:finish"), "the last binding before the call wins");
-    assert!(edge("calls", "shop/api.py:again", "shop/models.py:reopen"), "a nested function's binding is its own");
-    let named = g.edges.iter().find(|e| e.from.ends_with("shop/api.py:close") && e.to.ends_with("shop/models.py:finish")).is_some();
+    assert!(!edge("calls", "shop/api.py:done", "shop/models.py:Ticket.finish"), "the last binding before the call wins");
+    assert!(edge("calls", "shop/api.py:again", "shop/models.py:Ticket.reopen"), "a nested function's binding is its own");
+    let named = g.edges.iter().find(|e| e.from.ends_with("shop/api.py:close") && e.to.ends_with("shop/models.py:Ticket.finish")).is_some();
     assert!(!named, "`current_ticket` is not named after `Ticket`; `note` names `Note`, which writes nothing");
     let by_name = g
         .edges
         .iter()
-        .find(|e| e.from.ends_with("shop/api.py:finish_it") && e.to.ends_with("shop/models.py:finish"))
+        .find(|e| e.from.ends_with("shop/api.py:finish_it") && e.to.ends_with("shop/models.py:Ticket.finish"))
         .expect("`ticket` names `Ticket`");
     assert_eq!(by_name.provenance.confidence, marco_graph::Confidence::Medium);
     assert!(
-        !edge("calls", "shop/api.py:merge", "shop/models.py:finish"),
+        !edge("calls", "shop/api.py:merge", "shop/models.py:Ticket.finish"),
         "a dict literal and another object's attribute are not named after a class"
     );
-    assert!(edge("calls", "shop/api.py:update", "shop/models.py:finish"), "`self.ticket` is");
+    assert!(edge("calls", "shop/api.py:Payload.update", "shop/models.py:Ticket.finish"), "`self.ticket` is");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /custom/close"), "a Flask mount prefix replaces the blueprint's: {all:#?}");
     assert!(g.nodes.iter().any(|n| n.id == "endpoint:http:POST /plain/open"), "a Flask mount without a prefix keeps the blueprint's");
     assert!(!edge("requests", "shop/tasks.py:plan", "endpoint:topic:shop.tasks.close_later"), "a signature is not a dispatch");
@@ -2832,8 +2838,8 @@ fn cleanup() { drop(1); }
         edge("serves", "endpoint:http:POST /api/orders/:id/cancel", "src/api/admin.rs:cancel_order"),
         "routes appended from another module's helper"
     );
-    assert!(edge("calls", "src/api/mod.rs:place_order", "src/models.rs:place"), "a method on a local's type");
-    assert!(edge("calls", "src/api/admin.rs:cancel_order", "src/models.rs:cancel"), "an annotated local");
+    assert!(edge("calls", "src/api/mod.rs:place_order", "src/models.rs:Order.place"), "a method on a local's type");
+    assert!(edge("calls", "src/api/admin.rs:cancel_order", "src/models.rs:Order.cancel"), "an annotated local");
     assert!(edge("serves", "endpoint:schedule:ship_all", "src/main.rs:ship_all"), "a scheduled job's closure");
     assert!(
         edge("serves", "endpoint:http:POST /svc/v2/orders/:id/ship", "axum_routes.rs:ship_handler"),
@@ -3079,4 +3085,33 @@ impl Paint {
     assert_eq!(lifecycle("NodeKind"), Some(false), "a kind stays a value kind however often it is reset");
     assert_eq!(lifecycle("Phase"), Some(true), "one update guarded by a prior state is a step");
     assert_eq!(lifecycle("Color"), Some(false), "a single unguarded overwrite is not a lifecycle");
+}
+
+#[test]
+fn methods_of_one_name_in_one_file_are_separate_functions() {
+    let code = r#"
+pub enum OrderState { Open, Closed }
+pub enum TicketState { Open, Closed }
+pub struct Order { pub state: OrderState }
+pub struct Ticket { pub state: TicketState }
+impl Order {
+    pub fn close(&mut self) { if self.state == OrderState::Open { self.state = OrderState::Closed; } }
+}
+impl Ticket {
+    pub fn close(&mut self) { if self.state == TicketState::Open { self.state = TicketState::Closed; } }
+}
+pub fn close_order(o: &mut Order) { o.close(); }
+"#;
+    let g = index_sources(&[("src/model.rs", code)], &[]).unwrap();
+    let writes = |f: &str, d: &str| g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Writes && e.from == f && e.to.ends_with(d));
+    assert!(writes("fn:src/model.rs:Order.close", "OrderState"));
+    assert!(writes("fn:src/model.rs:Ticket.close", "TicketState"));
+    assert!(!writes("fn:src/model.rs:Order.close", "TicketState"), "one method does not take the other's writes");
+    let order = g.state_machines.iter().find(|m| m.name == "OrderState").unwrap();
+    assert!(order.transitions.iter().all(|t| t.trigger == "close" && t.function == "fn:src/model.rs:Order.close"), "the trigger stays the bare name");
+    assert!(
+        g.edges
+            .iter()
+            .any(|e| e.kind == marco_graph::EdgeKind::Calls && e.from == "fn:src/model.rs:close_order" && e.to == "fn:src/model.rs:Order.close")
+    );
 }
