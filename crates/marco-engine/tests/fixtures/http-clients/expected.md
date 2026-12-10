@@ -1,6 +1,6 @@
 # State machines in tests/fixtures/http-clients
 
-Scanned 1 files with recognizers http, convex, prisma, typeorm, react, zustand, redux-toolkit, xstate, setters. Found 0 state sets: 0 lifecycles (changed after they are first set) and 0 value kinds (only set when a record or value is created).
+Scanned 1 files with recognizers http, convex, prisma, typeorm, react, zustand, redux-toolkit, xstate, setters. Found 0 state sets: 0 lifecycles (moved between states after they are first set) and 0 value kinds (set when created, or only reclassified).
 
 How to read: `*` as a source means the prior state is unknown; `*` as a target means the written value is dynamic. Kinds: create (new record or initial value), update (changes an existing value), produce (a value built and handed on; listed, not drawn).
 

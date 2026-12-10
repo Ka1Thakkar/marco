@@ -96,7 +96,7 @@ pub fn markdown(g: &Graph, all: bool) -> String {
     let others: Vec<&StateMachine> = g.state_machines.iter().filter(|m| !m.lifecycle).collect();
     out.push_str(&format!("# State machines in {}\n\n", g.workspace.root));
     out.push_str(&format!(
-        "Scanned {} files with recognizers {}. Found {} state sets: {} lifecycles (changed after they are first set) and {} value kinds (only set when a record or value is created).\n\n",
+        "Scanned {} files with recognizers {}. Found {} state sets: {} lifecycles (moved between states after they are first set) and {} value kinds (set when created, or only reclassified).\n\n",
         g.workspace.files,
         if g.workspace.recognizers.is_empty() { "(none)".to_string() } else { g.workspace.recognizers.join(", ") },
         g.state_machines.len(),

@@ -1,5 +1,7 @@
 //! Internal analysis model; converted to the public graph in `build.rs`.
 
+use std::collections::BTreeSet;
+
 use marco_graph::{Confidence, DataShape, FromSource, Location, WriteKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +97,29 @@ impl Domain {
 
     /// A lifecycle is a field that is changed after it is first set. Fields only
     /// ever set at creation (kinds, roles, discriminators) are value kinds.
+    ///
+    /// Being changed once is not enough: code reclassifies values too (`node.kind = Ui`,
+    /// `edge.confidence = Medium`). Unless the set is declared as a machine or named like
+    /// a state, its updates must reach two or more values or one guarded by a prior
+    /// state, and a set named as a
+    /// classification (`NodeKind`, `type`, `role`) stays a value kind.
     pub fn is_lifecycle(&self) -> bool {
-        self.explicit || self.update_count() > 0
+        if self.explicit || (self.update_count() > 0 && self.name_hint()) {
+            return true;
+        }
+        let moved: BTreeSet<&str> =
+            self.transitions.iter().filter(|t| t.kind == WriteKind::Update).flat_map(|t| t.to.iter().map(String::as_str)).collect();
+        // An update guarded by a specific prior state is a step, even when it is the only one.
+        let stepped = self.transitions.iter().any(|t| t.kind == WriteKind::Update && !t.from.is_empty() && !t.from.iter().any(|f| f == "*"));
+        (moved.len() >= 2 || stepped) && !self.classification()
+    }
+
+    /// Named as a classification rather than a state: the set's name or a holder's field
+    /// ends in kind, type, category, source, confidence, role, level, priority or severity.
+    fn classification(&self) -> bool {
+        const WORDS: [&str; 9] = ["kind", "type", "category", "source", "confidence", "role", "level", "priority", "severity"];
+        let last = self.name.rsplit('.').next().unwrap_or(&self.name).to_ascii_lowercase();
+        std::iter::once(last).chain(self.holders.iter().map(|h| h.field.to_ascii_lowercase())).any(|n| WORDS.iter().any(|w| n.ends_with(w)))
     }
 
     pub fn name_hint(&self) -> bool {

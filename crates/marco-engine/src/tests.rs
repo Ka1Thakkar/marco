@@ -3051,3 +3051,32 @@ fn refs() {}
     assert!(has("api.ts:fixed", "endpoint:http:GET /fixed") && !requests.iter().any(|(_, t)| t.ends_with("/other")), "a local shadows the parameter");
     assert!(!requests.iter().any(|(_, t)| t.contains("wrong")), "an erased `this` parameter takes no argument");
 }
+
+#[test]
+fn reclassified_kinds_are_not_lifecycles() {
+    let code = r#"
+pub enum NodeKind { Function, Endpoint, Ui }
+pub enum Phase { Open, Review, Closed }
+pub enum Color { Red, Green, Blue }
+pub struct Node { pub kind: NodeKind }
+pub struct Doc { pub phase: Phase }
+pub struct Paint { pub color: Color }
+impl Node {
+    pub fn new() -> Self { Self { kind: NodeKind::Function } }
+    pub fn mark(&mut self) { self.kind = NodeKind::Ui; self.kind = NodeKind::Endpoint; }
+}
+impl Doc {
+    pub fn new() -> Self { Self { phase: Phase::Open } }
+    pub fn close(&mut self) { if self.phase == Phase::Review { self.phase = Phase::Closed; } }
+}
+impl Paint {
+    pub fn new() -> Self { Self { color: Color::Red } }
+    pub fn tint(&mut self) { self.color = Color::Green; }
+}
+"#;
+    let g = index_sources(&[("src/model.rs", code)], &[]).unwrap();
+    let lifecycle = |name: &str| g.state_machines.iter().find(|m| m.name == name).map(|m| m.lifecycle);
+    assert_eq!(lifecycle("NodeKind"), Some(false), "a kind stays a value kind however often it is reset");
+    assert_eq!(lifecycle("Phase"), Some(true), "one update guarded by a prior state is a step");
+    assert_eq!(lifecycle("Color"), Some(false), "a single unguarded overwrite is not a lifecycle");
+}
