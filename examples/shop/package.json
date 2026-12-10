@@ -1,0 +1,10 @@
+{
+  "name": "marco-example-shop",
+  "private": true,
+  "description": "A small order-tracking app for trying marco. It is read, never run.",
+  "dependencies": {
+    "@prisma/client": "^6.0.0",
+    "express": "^5.0.0",
+    "react": "^19.0.0"
+  }
+}

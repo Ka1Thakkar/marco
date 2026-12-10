@@ -1,0 +1,16 @@
+enum OrderStatus {
+  pending
+  paid
+  shipped
+  delivered
+  cancelled
+  refunded
+}
+
+model Order {
+  id        String      @id @default(cuid())
+  status    OrderStatus @default(pending)
+  total     Int
+  email     String
+  createdAt DateTime    @default(now())
+}

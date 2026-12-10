@@ -1,48 +1,202 @@
 # marco
 
-An open-source tool that maps any codebase, or a folder of microservices, into state machines, data shapes and system diagrams, then lets you dive into the code that produces each piece of state.
+**See every piece of state in a codebase: what it can be, what changes it, and why.**
 
-Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and every service answers "Polo!".
+[![Quality](https://github.com/Ka1Thakkar/marco/actions/workflows/quality.yml/badge.svg)](https://github.com/Ka1Thakkar/marco/actions/workflows/quality.yml)
+[![Release](https://img.shields.io/github/v/release/Ka1Thakkar/marco?include_prereleases&sort=semver)](https://github.com/Ka1Thakkar/marco/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
-Status: early. The engine indexes TypeScript (Convex, Prisma, React, Redux, Zustand, XState; states declared as string unions, enums, `as const` arrays, Zod enums and objects, or React state variables) and Java (enums, the fields they type, `String` status fields written from a closed set of literals or constants, guarded writes and repository `@Query` UPDATEs, the data shape of the classes that hold them, initial states from JPA, Liquibase and Flyway; Spring routes, event and message listeners and schedules, linked through resolved calls to the writes), and infers state machines. Python (enums including Django `TextChoices`, Django fields with literal `choices`, `str` status fields written from a closed set, the fields that hold them, and their writes: assignments, dict entries, constructor and `objects.create` keywords, queryset `.update()`, `*Update` payloads; prior states from `if` and early-exit guards; the data shape of the classes that hold them; FastAPI, Flask and Django routes, Celery tasks and schedules, linked through resolved calls to the writes) is the second adapter. State machines kept only in raw SQL are read in every language and in `.sql` files: the SQL in strings is rendered back to text through interpolation, constants, helpers and callers, then `UPDATE … SET` and `INSERT` statements, their `WHERE` state tests and the CTEs that pick their rows give the transitions, and enum types, `CHECK` lists and defaults give the states; bind parameters take the literals and constants that the calls running each statement pass. Rust is the third adapter. It reads enums and the struct fields they type or are cast into (`as i32`), and their writes: assignments and struct literals. Values are followed through `let`, `if`/`match` arms and callers. Prior states come from `if`, `match`, `matches!`, early exits (`return`, `err!`, `bail!`) and Diesel filters. It also reads SQL in Rust strings and `sqlx::query!` macros, binding enum variants as sqlx stores them. Rocket, Actix and Axum routes and cron jobs are linked through resolved calls to the writes. Go is the fourth adapter. It reads named types with typed constants, the struct fields declared with them, and their writes: assignments and composite literals. Values are followed through locals and callers. Prior states come from `if`, `switch`, early exits, and the checks at call sites. gin, echo, chi and net/http routes and robfig/cron jobs are linked through resolved calls to the writes. Every popular language comes before 1.0. Each language besides TypeScript is an adapter: one module implementing `Language` in `crates/marco-engine/src/lang.rs`, registered in `LANGUAGES`.
+marco reads a codebase, or a folder of services, and draws the state machines
+hidden in it: an order's `status`, a job's lifecycle, a form's `saving` flag. For
+each one it shows the states, the code that moves between them, the guards on
+each move, and the route, button, job or event that starts it. It runs fully
+offline and never executes your code.
 
-## Download
+![An order lifecycle in marco, with the pay transition selected and its code below](docs/images/explore.png)
 
-Desktop installers and CLI archives are available on [GitHub Releases](https://github.com/Ka1Thakkar/marco/releases). See [installation instructions](docs/install.md) for platform downloads, beta and stable channels, and checksum verification.
+Named after Marco Polo, who mapped the unknown. Call "Marco!" into a codebase and
+every service answers "Polo!".
 
-## Running
+## Why
+
+State bugs hide in the gaps between files. A status is declared in a schema, set
+in an API handler, tested in a UI component and changed again by a cron job, and
+no single file shows the whole lifecycle. That gets worse when much of the code is
+written by agents, faster than anyone can read it.
+
+marco puts the lifecycle back in one picture. Ask it which states exist, which
+transitions are possible, where each one is written, and what a change to the
+code did to them.
+
+## Features
+
+- **State machines from source.** States come from enums, string unions, `as
+  const` arrays, Zod enums, database enum types and `CHECK` lists. Transitions
+  come from the writes that change them, with prior states taken from the guards
+  around each write.
+- **Explore.** Pick a machine to see its diagram. Click a transition to read the
+  exact lines that make it, with the guard and the confidence of each match.
+  Selecting something lights its path and fades the rest; nothing is hidden.
+- **Flow.** Follow a button, route, job or event through its calls to the writes
+  it causes, across files and across the client–server boundary.
+- **Compare.** Diff the machines on any two Git refs, or a ref and your working
+  tree. Added, removed and changed states and transitions are marked in place.
+- **Data shapes.** The fields of the record that holds each state.
+- **Export.** Markdown, Mermaid or JSON from the command line, for docs, reviews
+  and CI.
+- **Offline and fast.** A Rust engine built on tree-sitter. Nothing leaves your
+  machine.
+
+| Flow: from a button to the write | Compare: `main` against the working tree |
+| --- | --- |
+| ![Flow view following POST /api/orders/:id/pay to its write](docs/images/flow.png) | ![Compare view with a new refunded state marked as added](docs/images/compare.png) |
+
+## Install
+
+Desktop installers for macOS, Windows and Linux, and CLI archives, are on
+[GitHub Releases](https://github.com/Ka1Thakkar/marco/releases). See the
+[installation guide](docs/install.md) for beta and stable channels and checksum
+verification. Builds are not yet code-signed, so your OS may ask you to confirm
+the first launch.
+
+From source (Rust stable, Node 24 and npm):
 
 ```sh
-# Desktop app: build the bundled UI first (Node 24 and npm required).
+cargo install --path crates/marco-cli   # the `marco` command
+```
+
+## Quick start
+
+The repository ships a small demo, [`examples/shop`](examples/shop): a Prisma
+schema, an Express API that moves orders between states behind guards, and a
+React page that calls it.
+
+```sh
+# Print every state machine as Markdown
+marco export examples/shop
+
+# Or as a Mermaid diagram
+marco export examples/shop --format mermaid
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST /api/orders
+    pending --> paid: POST /api/orders/{id}/pay
+    paid --> shipped: POST /api/orders/{id}/ship
+    shipped --> delivered: POST /api/orders/{id}/deliver
+    pending --> cancelled: POST /api/orders/{id}/cancel
+    paid --> cancelled: POST /api/orders/{id}/cancel
+    delivered --> refunded: POST /api/orders/{id}/refund
+```
+
+It also finds the page's own `saving` state (`idle → saving → idle | failed`).
+
+To open it in the desktop app, build the UI once and run:
+
+```sh
+npm --prefix ui ci && npm --prefix ui run build
+cargo run -p marco-app -- examples/shop
+```
+
+## Supported languages
+
+| Language | States | Writes and guards | Entry points |
+| --- | --- | --- | --- |
+| TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch` calls |
+| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules |
+| Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules |
+| Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
+| Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
+| SQL (any language, and `.sql` files) | enum types, `CHECK` lists, defaults | `UPDATE … SET` and `INSERT` with their `WHERE` tests, including SQL built from strings, constants and helpers | the code that runs each statement |
+
+Zig and more languages are planned before 1.0. Each language besides TypeScript
+is one module implementing the `Language` trait in
+[`crates/marco-engine/src/lang.rs`](crates/marco-engine/src/lang.rs).
+
+## How it works
+
+1. **Parse.** Every source file is parsed with tree-sitter. Nothing is compiled
+   or run.
+2. **Find state.** Each adapter finds state types (enums, unions, literal sets)
+   and the fields they type.
+3. **Find writes and guards.** Assignments, ORM calls and SQL statements that
+   set those fields are resolved to a machine. Values are followed through
+   locals, branches and callers; the conditions around each write give the
+   state it leaves.
+4. **Link triggers.** Routes, handlers, jobs and UI events are linked to the
+   writes through resolved calls, including client `fetch` calls to server
+   routes.
+5. **Build the graph.** The result is one graph of machines, states,
+   transitions, data shapes and `writes`, `reads` and `calls` edges. Every
+   inferred fact carries a confidence and the reason it was inferred.
+
+Indexing is offline by default. `--types` (or `MARCO_TYPES=1`) also attributes
+TypeScript writes with the compiler's own types: it runs
+`@sourcegraph/scip-typescript` 0.4.0 through npx, which downloads it on first
+use, and caches the result under `$TMPDIR/marco-scip`, keyed by Git HEAD, source
+contents and configuration. A first run takes minutes on a mid-sized repo; cached
+runs cost nothing extra. If the indexer fails or times out (300 seconds), marco
+prints one line and falls back to syntax attribution.
+
+## Command line
+
+```sh
+marco index [FOLDER] -o graph.json                 # the full graph as JSON
+marco export [FOLDER] --format markdown|mermaid|json
+marco export --graph graph.json --only OrderStatus # from a saved graph, one machine
+marco export [FOLDER] --all                        # include value kinds, not just lifecycles
+marco eval ...                                     # score against a golden, see docs/evaluation.md
+marco schema                                       # JSON schema of the graph
+```
+
+Run `marco <command> --help` for every option.
+
+## Desktop app
+
+Open the app, or run `cargo run -p marco-app -- FOLDER` from source. Without a folder the app reopens the one it showed last. The project name in the
+toolbar opens a switcher: folders indexed this session switch instantly, and
+recent ones are listed below them. The button beside it indexes the project again
+to pick up edits.
+
+| Shortcut | Action |
+| --- | --- |
+| `Mod+1` / `Mod+2` | Explore / Compare |
+| `/` | Go to a machine or state |
+| `Mod+O` | Open a folder |
+| `Mod+Alt+O` | Switch project |
+| `Mod+Alt+R` | Index the project again |
+| `[` / `]` | Previous / next step or change |
+| `Space` | Start, play or pause a flow |
+| `Mod+B` / `Mod+J` | Show or hide the explorer / source |
+| `F` | Hide or bring back every panel |
+| `0` / `Shift+0` | Fit this machine / fit everything |
+| `Shift+/` | All shortcuts |
+
+`Mod` is Cmd on macOS and Ctrl elsewhere. Every shortcut can be rebound in
+Settings (`Mod+,`). The recent list and shortcut changes live in
+`~/.config/marco/config.json` (or `$MARCO_CONFIG_FILE`).
+
+## Accuracy
+
+marco is early. It is measured against hand-written goldens on private and public
+repositories, scoring states, initial states, transitions and triggers for
+precision and recall. The method, every baseline and the known gaps are in
+[docs/evaluation.md](docs/evaluation.md). Every inferred transition in the app
+shows its confidence and the reason behind it, so you can judge each one.
+
+## Development
+
+```sh
+# Desktop app: build the bundled UI first.
 npm --prefix ui ci
 npm --prefix ui run build
 cargo run -p marco-app -- FOLDER
 
-# Command line: index a folder, or export Markdown, Mermaid or JSON.
+# Command line
 cargo run -p marco -- index FOLDER -o graph.json
 cargo run -p marco -- export FOLDER --format mermaid
 ```
-
-Without `FOLDER` the app reopens the folder it showed last. The project name in
-the toolbar opens a switcher (`Mod+Alt+O`): folders indexed this session switch
-instantly, and recent ones are listed below them. The button beside it
-(`Mod+Alt+R`) indexes the project again to pick up edits. Both the recent list and
-shortcut changes live in `~/.config/marco/config.json` (or
-`$MARCO_CONFIG_FILE`).
-
-Indexing is offline by default. `--types` (or `MARCO_TYPES=1`) also attributes
-writes using TypeScript's own types: it runs `@sourcegraph/scip-typescript`
-0.4.0 through npx, which downloads it on first use, and caches the result under
-`$TMPDIR/marco-scip`, keyed by Git HEAD, source contents and configuration. A
-first run takes minutes on a mid-sized repo; cached runs cost nothing extra. If
-the indexer fails or times out (300 seconds), marco prints one line and falls
-back to syntax attribution.
-
-Besides the machines, the graph records how state moves through the code:
-`writes` edges from the functions that change a state, `reads` edges from the
-functions that test it (`x.status === "paid"`, `switch`, `[...].includes`), and
-`calls` edges on any call path that leads to one of those. Reads are matched to
-a machine the same way writes are, and carry the same confidence and reason.
 
 For live UI development, install the Tauri CLI and run from the app directory:
 
@@ -53,8 +207,17 @@ cargo tauri dev
 ```
 
 Tauri starts Vite on port 1420. `npm --prefix ui run dev` also opens the UI alone,
-which needs a stub Tauri bridge for workspace data. UI checks are
-`npm --prefix ui run typecheck`, `npm --prefix ui run lint`, and `npm --prefix ui test`.
+which needs a stub Tauri bridge for workspace data.
+
+Checks, as CI runs them:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+npm --prefix ui run typecheck && npm --prefix ui run lint && npm --prefix ui test
+```
+
 The built-page Chrome smoke test uses a fixture indexed by the Rust CLI:
 
 ```sh
@@ -63,22 +226,35 @@ npm --prefix ui exec playwright install chromium
 npm --prefix ui run smoke -- /tmp/marco-fixture.json
 ```
 
-Direct `cargo build -p marco-app` embeds the last `ui/dist` build, so rebuild the UI
-first after changing it. `cargo tauri build` does that automatically.
-
-To build an installable app locally, install the Tauri CLI once and bundle:
+Direct `cargo build -p marco-app` embeds the last `ui/dist` build, so rebuild the
+UI first after changing it. `cargo tauri build` does that automatically. To build
+an installable app locally:
 
 ```sh
-cargo install tauri-cli --version '=2.13.0' --locked
 cd crates/marco-app && cargo tauri build --bundles app
 # target/release/bundle/macos/marco.app
 ```
 
-To put the CLI on your PATH from source: `cargo install --path crates/marco-cli`.
+Releases are described in [docs/releasing.md](docs/releasing.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Good places to start:
+
+- **A new language.** Implement `Language` in
+  [`lang.rs`](crates/marco-engine/src/lang.rs) and register it in `LANGUAGES`;
+  the core needs no changes. The Rust and Go adapters are compact examples.
+- **A missed or wrong transition.** A small fixture under
+  `crates/marco-engine/tests/fixtures` with the expected machine is the most
+  useful bug report.
+- **A golden for a public repository.** See
+  [docs/evaluation.md](docs/evaluation.md#adding-or-updating-a-repository).
+
+Please run the checks above before opening a pull request.
 
 ## Research basis and references
 
-- **State-machine inference background:** [Mining Specifications](https://www.cs.purdue.edu/homes/xyzhang/spring07/Papers/p4-ammons.pdf) (Ammons, Bodik and Larus, POPL 2002) learns API protocol state machines from execution traces. Specification mining and the related idea of typestate inform marco's approach to recovering state-dependent behaviour. The current engine instead uses static analysis of TypeScript state values, writes and guards; it does not implement the paper's trace-learning algorithm.
+- **State-machine inference background:** [Mining Specifications](https://www.cs.purdue.edu/homes/xyzhang/spring07/Papers/p4-ammons.pdf) (Ammons, Bodik and Larus, POPL 2002) learns API protocol state machines from execution traces. Specification mining and the related idea of typestate inform marco's approach to recovering state-dependent behaviour. The current engine instead uses static analysis of state values, writes and guards; it does not implement the paper's trace-learning algorithm.
 - **Planned system-map evaluation:** [Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications](https://arxiv.org/abs/2412.08352) (Schneider et al., 2024) compares recovered architecture against ground truth. Its method and dataset are proposed benchmarks for marco's service and connection recovery; marco has not yet been evaluated on that dataset.
 
 ## License
