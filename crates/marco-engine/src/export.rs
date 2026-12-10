@@ -26,18 +26,43 @@ fn confidence_name(c: Confidence) -> &'static str {
 }
 
 /// The short label of a trigger: the entry name (`mutation:setStatus` -> `setStatus`)
-/// or the innermost named function.
+/// or the innermost named function. A route (`POST /orders/:id/pay`) is kept
+/// whole: its `:` starts a path parameter, not an entry kind.
 fn trigger_label(t: &marco_graph::Transition) -> String {
     if let Some(e) = &t.event {
         return e.clone();
     }
+    let entry = |p: &&str| p.split_once(':').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
     t.trigger
         .split(" > ")
-        .find(|p| p.contains(':'))
+        .find(entry)
         .map(|p| p.split(':').nth(1).unwrap_or(p))
         .or_else(|| t.trigger.rsplit(" > ").next())
         .unwrap_or(&t.trigger)
         .to_string()
+}
+
+/// A transition label Mermaid accepts: a `:` would end it, so path parameters
+/// (`/:id`) become `/{id}` and any other `:` a space.
+pub(crate) fn mermaid_label(s: &str) -> String {
+    let mut out = String::new();
+    let mut param = false;
+    for (i, c) in s.char_indices() {
+        if c == ':' {
+            param = s[..i].ends_with('/') && s[i + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            out.push(if param { '{' } else { ' ' });
+            continue;
+        }
+        if param && !(c.is_alphanumeric() || c == '_') {
+            out.push('}');
+            param = false;
+        }
+        out.push(c);
+    }
+    if param {
+        out.push('}');
+    }
+    out
 }
 
 /// A Mermaid `stateDiagram-v2` for one machine. `None` when it has no drawable transitions.
@@ -73,7 +98,7 @@ pub fn mermaid(m: &StateMachine) -> Option<String> {
     }
     for ((f, g), labels) in edges {
         let labels: Vec<String> = labels.into_iter().collect();
-        out.push_str(&format!("    {f} --> {g}: {}\n", labels.join(", ").replace(':', " ")));
+        out.push_str(&format!("    {f} --> {g}: {}\n", mermaid_label(&labels.join(", "))));
     }
     Some(out)
 }

@@ -4095,3 +4095,9 @@ func Run(j *external.Job) {
     let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
     assert_eq!(set.to, vec!["ready".to_string()], "go.mod shows the import is another module");
 }
+
+#[test]
+fn route_triggers_keep_their_path_in_labels() {
+    assert_eq!(crate::export::mermaid_label("POST /orders/:id/pay, mutation:x"), "POST /orders/{id}/pay, mutation x");
+    assert_eq!(crate::export::mermaid_label("GET /a/:b_c"), "GET /a/{b_c}");
+}

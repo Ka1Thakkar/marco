@@ -14,7 +14,8 @@ const functionId = (t: Transition): string =>
 const label = (t: Transition) => {
   if (t.event) return t.event;
   const p = t.trigger.split(" > ");
-  const e = p.find((x) => x.includes(":"));
+  // `mutation:setStatus` names an entry; a route's `:id` is a path parameter.
+  const e = p.find((x) => /^\w+:/.test(x));
   return e ? e.split(":")[1] : p[p.length - 1];
 };
 const tkey = (t: Transition) =>
