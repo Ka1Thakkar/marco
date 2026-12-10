@@ -499,7 +499,9 @@ fn fields<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>) -> 
                     hit
                 });
                 crate::syntax::walk(h, &mut |d| {
-                    declares |= d.kind() == "variable_declarator" && d.child_by_field_name("name").is_some_and(|v| text(v, src) == name);
+                    declares |= d.kind() == "variable_declarator"
+                        && d.child_by_field_name("name").is_some_and(|v| text(v, src) == name)
+                        && enclosing_function(d) == Some(h);
                 });
                 if declares {
                     return true;

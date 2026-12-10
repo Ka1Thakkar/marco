@@ -2599,6 +2599,29 @@ def fail(names) -> str:
 }
 
 #[test]
+fn recordset_fields_pass_only_through_subqueries_that_select_them() {
+    let schema =
+        "CREATE TYPE job_state AS ENUM ('created', 'active', 'completed');\nCREATE TABLE job (id int, state job_state NOT NULL DEFAULT 'created');\n";
+    let plans = r#"
+export function copyJobs() {
+  return `INSERT INTO job (state) SELECT j.state FROM (SELECT 'active' AS state FROM json_to_recordset($1::json) AS x (state text)) j`
+}
+export function finish() { return "UPDATE job SET state = 'completed' WHERE state = 'active'" }
+"#;
+    let caller = r#"
+import * as plans from './plans'
+export function run() {
+  const jobs = [{ state: 'completed' }]
+  return { text: plans.copyJobs(), values: [JSON.stringify(jobs)] }
+}
+"#;
+    let g = index_sources(&[("migrations/1.sql", schema), ("src/plans.ts", plans), ("src/caller.ts", caller)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    let insert = m.transitions.iter().find(|t| t.trigger == "copyJobs").expect("the insert");
+    assert!(!insert.to.contains(&"completed".to_string()), "`j.state` is the subquery's literal, not the recordset's: {:?}", insert.to);
+}
+
+#[test]
 fn tables_declared_in_code_give_defaults_and_keep_placeholders_apart() {
     let schema = r#"
 from app.schema.model import Table, column
@@ -3028,6 +3051,34 @@ impl Member {
     pub fn bump(&mut self) {
         self.status += 1;
     }
+
+    pub fn odd(&mut self) {
+        if self.status > MemberStatus::Revoked as u8 {
+            self.status = MemberStatus::Confirmed as i32;
+        }
+    }
+}
+
+pub enum Phase {
+    A,
+    B,
+    C,
+}
+
+pub struct Step {
+    pub phase: i32,
+}
+
+impl Step {
+    pub fn new() -> Self {
+        Self { phase: Phase::A as i32 }
+    }
+
+    pub fn advance(&mut self) {
+        if self.phase < Phase::C as i32 {
+            self.phase += 1;
+        }
+    }
 }
 "#;
     let g = index_sources(&[("src/member.rs", src)], &[]).unwrap();
@@ -3040,6 +3091,10 @@ impl Member {
     assert_eq!(pair("revoke"), (v(&["Invited", "Accepted", "Confirmed"]), v(&["Revoked"])), "`>` by discriminant, then down past all of them");
     assert_eq!(pair("restore"), (v(&["Revoked"]), v(&["Invited", "Accepted", "Confirmed"])), "the variant on the left");
     assert_eq!(pair("bump"), (v(&["*"]), v(&["*"])), "an offset from an unknown state lands anywhere");
+    assert_eq!(pair("odd"), (v(&["*"]), v(&["Confirmed"])), "`as u8` makes -1 the largest, so the order is unknown");
+    let phase = machine(&g, "Phase");
+    let advance = phase.transitions.iter().find(|t| t.trigger == "advance").expect("advance");
+    assert_eq!((advance.from.clone(), advance.to.clone()), (v(&["A", "B"]), v(&["B", "C"])), "a step within the span moves each state");
 }
 
 #[test]
@@ -3229,8 +3284,8 @@ import * as plans from './plans'
 export function build(schema: string, bridge: boolean) {
   const jobs: unknown[] = []
   jobs.push({ name: 'a' })
-  if (bridge) jobs.push({ name: 'b', state: 'completed' })
   const other = () => { const jobs: unknown[] = []; jobs.push({ name: 'c', state: 'active' }); return jobs }
+  ;[1].forEach(() => { if (bridge) jobs.push({ name: 'b', state: 'completed' }); const inner = () => { const jobs = [] } })
   return { text: plans.insertJobs(schema), values: [JSON.stringify(jobs)] }
 }
 "#;

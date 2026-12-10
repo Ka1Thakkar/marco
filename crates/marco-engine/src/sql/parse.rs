@@ -728,11 +728,27 @@ impl Reader<'_> {
     /// `state` when no other recordset declares it.
     fn recordset(&self, qualifier: Option<&str>, column: &str) -> Option<String> {
         let t = self.t;
-        // Is the recordset at `i` named `q`, by its own alias or a subquery's around it?
+        // Does the subquery opened at `o` pass `column` through: `SELECT *`, `SELECT x.state, ..`?
+        let passes = |o: usize| {
+            if !t.get(o + 1).is_some_and(|x| x.is("select")) {
+                return false;
+            }
+            let end = close_of(t, o);
+            let from = (o + 2..end).find(|&k| t[k].is("from") && depth_at(t, o + 2, k) == 0).unwrap_or(end);
+            split(t, o + 2, from, |x| x.kind == K::Comma).into_iter().any(|(s, e)| {
+                let item = &t[s..e];
+                matches!(item, [x] if x.text == "*" || x.text == column)
+                    || matches!(item, [_, d, x] if d.kind == K::Dot && (x.text == "*" || x.text == column))
+            })
+        };
+        // Is the recordset at `i` named `q`, by its own alias or a passthrough subquery's around it?
         let named = |i: usize, alias: &str, q: &str| {
             alias.eq_ignore_ascii_case(q)
                 || (0..i).any(|o| {
-                    t[o].kind == K::Open && close_of(t, o) > i && alias_at(t, close_of(t, o) + 1).0.is_some_and(|a| a.eq_ignore_ascii_case(q))
+                    t[o].kind == K::Open
+                        && close_of(t, o) > i
+                        && alias_at(t, close_of(t, o) + 1).0.is_some_and(|a| a.eq_ignore_ascii_case(q))
+                        && passes(o)
                 })
         };
         let found: Vec<(usize, &str, String)> = (0..t.len())

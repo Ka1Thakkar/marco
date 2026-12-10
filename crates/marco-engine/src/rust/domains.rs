@@ -131,6 +131,37 @@ impl<'t> Index<'t> {
         ix
     }
 
+    /// An integer an expression is: a literal, or a `const` of one by name.
+    fn integer(&self, fi: usize, n: Node) -> Option<i64> {
+        let src = self.src(fi);
+        // `128`, `128i32`, `1_000`
+        let digits = |t: &str| t.replace('_', "").chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>().ok();
+        match n.kind() {
+            "integer_literal" => return digits(text(n, src)),
+            "parenthesized_expression" => return named_children(n).into_iter().next().and_then(|c| self.integer(fi, c)),
+            "identifier" | "scoped_identifier" => {}
+            _ => return None,
+        }
+        let name = last_segment(text(n, src));
+        let mut found = None;
+        for f in self.files {
+            let s = f.text.as_str();
+            walk(f.tree_root(), &mut |c| {
+                if found.is_none()
+                    && c.kind() == "const_item"
+                    && c.child_by_field_name("name").is_some_and(|x| text(x, s) == name)
+                    && let Some(v) = c.child_by_field_name("value")
+                {
+                    found = (v.kind() == "integer_literal").then(|| digits(text(v, s))).flatten();
+                }
+            });
+            if found.is_some() {
+                break;
+            }
+        }
+        found
+    }
+
     fn src(&self, fi: usize) -> &'t str {
         self.files[fi].text.as_str()
     }
@@ -332,6 +363,8 @@ struct Found<'t> {
     vals: Vals,
     /// An integer-encoded state moved by an offset (`self.status -= DIFF`): `-1` down, `1` up.
     step: i8,
+    /// The offset's size, when it is a literal or a `const` of one.
+    amount: Option<i64>,
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
@@ -374,7 +407,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 let vals = ix.eval(fi, right, 0);
                 let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
                 if en.is_some() || owner.is_some() {
-                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals, step: 0 });
+                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals, step: 0, amount: None });
                 }
             }
             // `self.status -= ACTIVATE_REVOKE_DIFF`: an integer state moved by a positive offset.
@@ -389,15 +422,26 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                     "-=" => -1,
                     _ => return,
                 };
-                if left.kind() != "field_expression" || in_test(n, src) || text(right, src).trim_start().starts_with('-') {
+                if left.kind() != "field_expression" || in_test(n, src) {
                     return;
                 }
+                let amount = ix.integer(fi, right);
                 let (Some(recv), Some(field)) = (left.child_by_field_name("value"), left.child_by_field_name("field")) else { return };
                 let field = text(field, src).to_string();
                 let owner = ix.receiver_type(fi, recv);
                 let en = owner.as_deref().and_then(|o| typed(o, &field));
                 if en.is_some() || owner.is_some() {
-                    found.push(Found { en, owner, field, fi, node: n, target: Some(text(left, src).to_string()), vals: Vals::dynamic(), step });
+                    found.push(Found {
+                        en,
+                        owner,
+                        field,
+                        fi,
+                        node: n,
+                        target: Some(text(left, src).to_string()),
+                        vals: Vals::dynamic(),
+                        step,
+                        amount,
+                    });
                 }
             }
             "struct_expression" => {
@@ -420,7 +464,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                     let vals = ix.eval(fi, value, 0);
                     let en = vals.en.or_else(|| owner.as_deref().and_then(|o| typed(o, &field)));
                     if en.is_some() || owner.is_some() {
-                        found.push(Found { en, owner: owner.clone(), field, fi, node: init, target: None, vals, step: 0 });
+                        found.push(Found { en, owner: owner.clone(), field, fi, node: init, target: None, vals, step: 0, amount: None });
                     }
                 }
             }
@@ -503,8 +547,11 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
             _ => (vec!["*".to_string()], FromSource::Unknown),
         }
     };
-    let mut to: Vec<String> =
-        if w.step != 0 { offset(&ix.enums[en], &from, w.step) } else { d.values.iter().filter(|v| w.vals.variants.contains(*v)).cloned().collect() };
+    let mut to: Vec<String> = if w.step != 0 {
+        offset(&ix.enums[en], &from, w.step, w.amount)
+    } else {
+        d.values.iter().filter(|v| w.vals.variants.contains(*v)).cloned().collect()
+    };
     if (w.step == 0 && w.vals.dynamic) || to.is_empty() {
         to.push("*".into());
     }
@@ -532,15 +579,35 @@ fn transition(ix: &Index, d: &Domain, en: usize, w: &Found) -> Transition {
     }
 }
 
-/// Where an offset moves an integer-encoded state: past every prior state in its direction, to
-/// the variants there (`status -= DIFF` from `Invited`/`Accepted`/`Confirmed` to `Revoked`). The
-/// encoding keeps the old value recoverable, so the move lands on that side, not one exact value.
-fn offset(e: &Enum, from: &[String], step: i8) -> Vec<String> {
-    let Some(ds) = &e.discriminants else { return Vec::new() };
+/// Where an offset moves an integer-encoded state. One within the discriminants' span moves each
+/// prior state to the variant it reaches (`+= 1` from `A` to `B`), or to `*` past the ends. One
+/// larger than the span is an encoding that keeps the old value recoverable (`status -= 128`
+/// revokes `Invited`/`Accepted`/`Confirmed`): it lands on the variants past every prior state in
+/// its direction. An unknown size or prior gives nothing, which the caller reads as `*`.
+fn offset(e: &Enum, from: &[String], step: i8, amount: Option<i64>) -> Vec<String> {
+    let (Some(ds), Some(amount)) = (&e.discriminants, amount) else { return Vec::new() };
+    let delta = amount.saturating_mul(step as i64);
     let of = |v: &str| e.variants.iter().position(|x| x == v).map(|i| ds[i]);
     let Some(prior) = from.iter().map(|v| of(v)).collect::<Option<Vec<i64>>>() else { return Vec::new() };
-    let (Some(lo), Some(hi)) = (prior.iter().min(), prior.iter().max()) else { return Vec::new() };
-    e.variants.iter().zip(ds).filter(|(_, d)| if step < 0 { *d < lo } else { *d > hi }).map(|(v, _)| v.clone()).collect()
+    let (Some(&lo), Some(&hi)) = (prior.iter().min(), prior.iter().max()) else { return Vec::new() };
+    let (min, max) = (ds.iter().min().copied().unwrap_or(0), ds.iter().max().copied().unwrap_or(0));
+    if delta == 0 {
+        return from.to_vec();
+    }
+    if delta.unsigned_abs() > max.abs_diff(min) {
+        return e.variants.iter().zip(ds).filter(|(_, d)| if delta < 0 { **d < lo } else { **d > hi }).map(|(v, _)| v.clone()).collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in prior {
+        let v = match ds.iter().position(|d| *d == p.saturating_add(delta)) {
+            Some(i) => e.variants[i].clone(),
+            None => "*".to_string(),
+        };
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    e.variants.iter().filter(|v| out.contains(v)).cloned().chain(out.iter().filter(|v| *v == "*").cloned()).collect()
 }
 
 /// The states the field may be in before the write, from the checks around it.
@@ -712,6 +779,12 @@ fn truth(ix: &Index, fi: usize, cond: Node, target: &str, en: usize, state: &str
                     let (Some(ds), true, false, 1) = (&e.discriminants, v.en == Some(en), v.dynamic, v.variants.len()) else {
                         return Truth::Unknown;
                     };
+                    // `as u8` turns `-1` into 255: discriminants order as written only in a signed cast.
+                    let unsigned =
+                        other.kind() == "type_cast_expression" && other.child_by_field_name("type").is_some_and(|t| text(t, src).starts_with('u'));
+                    if unsigned && ds.iter().any(|d| *d < 0) {
+                        return Truth::Unknown;
+                    }
                     let of = |name: &str| e.variants.iter().position(|x| x == name).map(|i| ds[i]);
                     let (Some(a), Some(b)) = (of(state), v.variants.iter().next().and_then(|n| of(n))) else { return Truth::Unknown };
                     let (a, b) = if flip { (b, a) } else { (a, b) };
