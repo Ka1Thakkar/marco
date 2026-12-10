@@ -146,10 +146,29 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
   }
   const head = headGraph(),
     base = baseGraph();
-  const byName = (g: Graph) =>
-    new Map<string, Machine>(g.stateMachines.map((m) => [m.name, m]));
-  const H = byName(head),
-    B = byName(base);
+  // Pair each head machine with its base. A name only one machine has on each
+  // side pairs by name, which survives file moves; same-named machines pair by
+  // the file that declares them. Unpaired base machines keep their own key.
+  const origin = (m: Machine) => m.origin ?? m.name;
+  const H = new Map<string, Machine>(head.stateMachines.map((m) => [m.name, m]));
+  const B = new Map<string, Machine>();
+  const paired = new Set<Machine>();
+  for (const hm of head.stateMachines) {
+    const n = origin(hm),
+      same = base.stateMachines.filter((b) => !paired.has(b) && origin(b) === n),
+      alone = head.stateMachines.filter((x) => origin(x) === n).length === 1;
+    const bm = alone && same.length === 1 ? same[0] : same.find((b) => b.where === hm.where);
+    if (bm) {
+      paired.add(bm);
+      B.set(hm.name, bm);
+    }
+  }
+  for (const bm of base.stateMachines)
+    if (!paired.has(bm)) {
+      let key = bm.name;
+      for (let i = 2; H.has(key) || B.has(key); i++) key = `${bm.name} (base #${i})`;
+      B.set(key, bm);
+    }
   // Fingerprints of each function's code, to spot a write whose code was edited.
   const hashes = (g: Graph) => new Map((g.nodes ?? []).filter((n) => n.attrs?.hash).map((n) => [n.id, String(n.attrs!.hash)]));
   const hashH = hashes(head),
@@ -188,7 +207,7 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
   for (const name of names) {
     const h = H.get(name),
       b = B.get(name),
-      m: Machine = structuredClone((h || b)!);
+      m: Machine = { ...structuredClone((h || b)!), name };
     m.base = b || null;
     m.head = h || null;
     m.diff = !b ? "add" : !h ? "rem" : null;
@@ -462,29 +481,39 @@ export {
 /**
  * Prepare a graph from the engine for the page: creations become initial
  * transitions, and machines that share a name (two local types of the same
- * name in different files) get the file they live in added, so each can be
- * picked, keyed and compared on its own.
+ * name in different files) get the shortest end of their file's path that
+ * tells them apart, so each can be picked and keyed on its own. `origin` and
+ * `where` keep the engine's name and the full file for Compare to pair them.
  */
 export function normalize(g: Graph): Graph {
-  const count = new Map<string, number>();
-  for (const m of g.stateMachines) count.set(m.name, (count.get(m.name) ?? 0) + 1);
+  const where = (m: Machine) => m.shapes?.[0]?.location.file ?? m.transitions[0]?.write.file;
+  const groups = new Map<string, Machine[]>();
+  for (const m of g.stateMachines) groups.set(m.name, [...(groups.get(m.name) ?? []), m]);
+  const labels = new Map<Machine, string>();
+  for (const [name, ms] of groups) {
+    if (ms.length < 2) continue;
+    const paths = ms.map((m) => (where(m) ?? "").split("/"));
+    const deepest = Math.max(...paths.map((p) => p.length));
+    let k = 1;
+    const tail = (p: string[]) => p.slice(-k).join("/");
+    while (k < deepest && new Set(paths.map(tail)).size < ms.length) k++;
+    ms.forEach((m, i) => labels.set(m, tail(paths[i]) ? `${name} · ${tail(paths[i])}` : name));
+  }
+  // Only machines in the same file with the same name are left alike; number those.
   const taken = new Set<string>();
-  const stem = (f?: string) => f?.split("/").pop()?.replace(/\.[^.]+$/, "");
   return {
     ...g,
     stateMachines: g.stateMachines.map((m) => {
-      let name = m.name;
-      if ((count.get(name) ?? 0) > 1) {
-        const where = stem(m.shapes?.[0]?.location.file ?? m.transitions[0]?.write.file),
-          first = where ? `${m.name} · ${where}` : m.name;
-        name = first;
-        for (let i = 2; taken.has(name); i++) name = `${first} #${i}`;
-      }
+      const first = labels.get(m) ?? m.name;
+      let name = first;
+      for (let i = 2; taken.has(name); i++) name = `${first} #${i}`;
       taken.add(name);
       return {
         ...m,
         id: name === m.name ? m.id : `${m.id}#${name}`,
         name,
+        origin: m.name,
+        where: where(m),
         transitions: m.transitions.map((t) =>
           t.kind === "produce" ? { ...t, initial: true, from: [] } : t,
         ),

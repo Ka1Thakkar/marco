@@ -150,22 +150,44 @@ it("marks a write as changed when only the code that makes it was edited", () =>
   expect(model("1", "2").changes[0].text).toContain("create edited");
   expect(model("1", "1").machines[0].transitions[0].diff).toBeFalsy();
 });
-it("gives machines that share a name their file, so each stays pickable", () => {
-  const m = (file: string | null) => ({
-    id: "machine:ts:Fetch.state",
-    name: "Fetch.state",
-    transitions: file ? [{ kind: "update", write: { file, line: 1 } }] : [],
-  });
+const fetchMachine = (file: string | null, states: string[] = ["idle"]) => ({
+  id: "machine:ts:Fetch.state",
+  name: "Fetch.state",
+  kind: "inferred",
+  holders: [],
+  states: states.map((value) => ({ value })),
+  transitions: file ? [{ kind: "update", from: ["*"], to: [states[0]], trigger: "set", write: { file, line: 1 }, guards: [], provenance: { confidence: "high" } }] : [],
+  provenance: { confidence: "high" },
+});
+it("gives machines that share a name the end of their path, whatever their order", () => {
   const g = normalize({
-    stateMachines: [m("src/A.tsx"), m("src/B.tsx"), m(null), m(null)],
+    stateMachines: [fetchMachine("a/index.ts"), fetchMachine("b/index.ts"), fetchMachine("src/C.tsx"), fetchMachine(null), fetchMachine(null)],
   } as unknown as Graph);
   expect(g.stateMachines.map((x) => x.name)).toEqual([
-    "Fetch.state · A",
-    "Fetch.state · B",
+    "Fetch.state · a/index.ts",
+    "Fetch.state · b/index.ts",
+    "Fetch.state · src/C.tsx",
     "Fetch.state",
     "Fetch.state #2",
   ]);
-  expect(new Set(g.stateMachines.map((x) => x.id)).size).toBe(4);
-  const single = normalize({ stateMachines: [m("src/A.tsx")] } as unknown as Graph);
-  expect(single.stateMachines[0].name).toBe("Fetch.state");
+  expect(new Set(g.stateMachines.map((x) => x.id)).size).toBe(5);
+  const reversed = normalize({ stateMachines: [fetchMachine("b/index.ts"), fetchMachine("a/index.ts")] } as unknown as Graph);
+  expect(reversed.stateMachines.map((x) => x.name)).toEqual(["Fetch.state · b/index.ts", "Fetch.state · a/index.ts"]);
+  expect(normalize({ stateMachines: [fetchMachine("src/A.tsx")] } as unknown as Graph).stateMachines[0].name).toBe("Fetch.state");
+});
+it("pairs same-named machines across Compare by the file that declares them", () => {
+  const base = normalize({ nodes: [], stateMachines: [fetchMachine("A.ts", ["idle"])] } as unknown as Graph);
+  const head = normalize({
+    nodes: [],
+    stateMachines: [fetchMachine("A.ts", ["idle", "done"]), fetchMachine("B.ts", ["idle"])],
+  } as unknown as Graph);
+  const model = buildModel(
+    { ...head, compare: { base, head: "self", baseRef: { kind: "branch", name: "main" }, headRef: { kind: "worktree", name: "Working tree" } } } as unknown as Graph,
+    "compare",
+  );
+  const byName = new Map(model.machines.map((m) => [m.name, m]));
+  expect(byName.get("Fetch.state · A.ts")?.base?.states).toHaveLength(1);
+  expect(byName.get("Fetch.state · A.ts")?.states.find((s) => s.value === "done")?.diff).toBe("add");
+  expect(byName.get("Fetch.state · B.ts")?.diff).toBe("add");
+  expect(model.machines).toHaveLength(2);
 });

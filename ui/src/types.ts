@@ -94,6 +94,10 @@ export interface Machine {
   head?: Machine | null;
   side?: "base" | "head";
   renamedFrom?: string;
+  /** The engine's name when `name` was made unique by `normalize`. */
+  origin?: string;
+  /** The file that declares the machine (or first writes it), for telling same-named machines apart. */
+  where?: string;
   shapeDiff?: (SchemaRow & { state: string })[];
 }
 export interface Graph {
