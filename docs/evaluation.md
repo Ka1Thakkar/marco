@@ -110,6 +110,9 @@ Totals per engine change, same goldens and pinned commits. P is precision, R is 
 | --- | --- | --- | --- | --- |
 | Baseline (`b60b7fa`) | 43.75% / 35.00% | 45.45% / 38.46% | 26.67% | 28.57% |
 | Validated dynamic values list the domain's states | 62.50% / 50.00% | 72.73% / 61.54% | 66.67% | 71.43% |
+| Shorthand properties write the `const` they name (2026-12-10) | 70.59% / 60.00% | 76.92% / 76.92% | 80.00% | 85.71% |
+
+The last row comes from `{ role }` in an object written to the database. It names a local, so marco reads it as a write of that field. When the local is a `const` declared earlier in the same function (`const role = args.role ?? "owner"`), its initializer is the written value: the argument's validator plus the fallback. Triggers rise too: leaflogue from 54.55% / 48.00% to 60.00% / 60.00%, and libredex from 71.43% / 52.63% to 76.47% / 68.42%. The other goldens are unchanged.
 
 Public corpus baseline at `dc1ab60` (2026-12-09); details, pins and reproduction
 commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).

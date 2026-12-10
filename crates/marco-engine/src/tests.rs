@@ -53,6 +53,29 @@ fn convex_guard_narrows_prior_state() {
 }
 
 #[test]
+fn shorthand_properties_write_the_const_they_name() {
+    let schema = r#"
+        export const tables = { members: defineTable({ role: v.union(v.literal("owner"), v.literal("editor"), v.literal("viewer")) }) };
+    "#;
+    let code = r#"
+        export const join = mutation({ args: { role: v.optional(v.union(v.literal("editor"), v.literal("viewer"))) }, handler: async (ctx, args) => {
+            const role = args.role ?? "viewer";
+            await ctx.db.insert("members", { role, createdAt: 1 });
+        } });
+        export const promote = mutation({ args: { id: v.id("members") }, handler: async (ctx, args) => {
+            const role = "owner";
+            await ctx.db.patch(args.id, { role });
+        } });
+    "#;
+    let g = index_sources(&[("schema.ts", schema), ("members.ts", code)], &["convex"]).unwrap();
+    let m = machine(&g, "members.role");
+    let join = m.transitions.iter().find(|t| t.trigger == "mutation:join > handler").expect("the shorthand insert");
+    assert!(join.to.contains(&"viewer".to_string()), "the const's fallback: {:?}", join.to);
+    let promote = m.transitions.iter().find(|t| t.trigger == "mutation:promote > handler").expect("the shorthand patch");
+    assert_eq!(promote.to, vec!["owner".to_string()]);
+}
+
+#[test]
 fn dynamic_write_typed_by_args_validator_excludes_self_loop() {
     let code = r#"
         const readingStatus = v.union(v.literal("unread"), v.literal("reading"), v.literal("finished"));

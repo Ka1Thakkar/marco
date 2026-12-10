@@ -456,7 +456,7 @@ pub(crate) fn convex_id_table(v: Node, src: &str) -> Option<String> {
 
 /// The recognizer write context whose document is the object holding `write_node`.
 fn context_for<'a>(write_node: Node, file_idx: usize, facts: &'a Facts) -> Option<&'a WriteContext> {
-    if write_node.kind() != "pair" {
+    if !matches!(write_node.kind(), "pair" | "shorthand_property_identifier") {
         return None;
     }
     // The object, or the same object wrapped in parentheses, `as`, or as a branch
@@ -746,6 +746,30 @@ fn folder(path: &str) -> &str {
     path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
 }
 
+/// A property in an object literal: `status: x` or the shorthand `{ status }`.
+fn is_property(n: Node) -> bool {
+    matches!(n.kind(), "pair" | "shorthand_property_identifier")
+}
+
+/// The initializer of `const name = ..` declared earlier in the function around `at`.
+fn const_init<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
+    let mut f = at.parent();
+    while let Some(n) = f.filter(|n| !is_function_kind(n.kind())) {
+        f = n.parent();
+    }
+    let mut found = None;
+    walk(f?, &mut |d| {
+        if d.kind() == "variable_declarator"
+            && d.end_byte() <= at.start_byte()
+            && d.parent().is_some_and(|p| p.kind() == "lexical_declaration" && text(p, src).starts_with("const"))
+            && d.child_by_field_name("name").is_some_and(|x| x.kind() == "identifier" && text(x, src) == name)
+        {
+            found = d.child_by_field_name("value");
+        }
+    });
+    found
+}
+
 fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
     let src = file.text.as_str();
     let mut out = Vec::new();
@@ -757,6 +781,10 @@ fn raw_writes<'t>(file: &'t SourceFile) -> Vec<RawWrite<'t>> {
                     return;
                 }
                 (property_name(k, src), v)
+            }
+            // `{ role, updatedAt }`: the property is the local of that name.
+            "shorthand_property_identifier" if node.parent().is_some_and(|p| p.kind() == "object") => {
+                (text(node, src).to_string(), const_init(node, text(node, src), src).unwrap_or(node))
             }
             "assignment_expression" => {
                 let (Some(l), Some(r)) = (node.child_by_field_name("left"), node.child_by_field_name("right")) else { return };
@@ -985,7 +1013,7 @@ pub(crate) fn collect_writes(
                     None if raw.holder.is_some() => vec!["*".into()],
                     None => continue,
                 };
-                if d.realm.is_database() && !database && raw.node.kind() == "pair" {
+                if d.realm.is_database() && !database && is_property(raw.node) {
                     // A literal in an object that is not written to the database is a
                     // value shape, not a state change.
                     continue;
@@ -1014,7 +1042,7 @@ pub(crate) fn collect_writes(
             // other machine has that field and value: keep it only when this file can
             // see the machine (declares it, imports its type, or sits beside it).
             // Unrelated objects in other parts of the code share field names freely.
-            if matches!(basis, Basis::Only) && raw.node.kind() == "pair" && raw.holder.is_none() && ctx.is_none() {
+            if matches!(basis, Basis::Only) && is_property(raw.node) && raw.holder.is_none() && ctx.is_none() {
                 candidates.retain(|(di, _)| {
                     let d = &domains[*di];
                     d.realm.is_database()
