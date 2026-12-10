@@ -2798,6 +2798,15 @@ fn config(cfg: &mut web::ServiceConfig) {
     cfg.service(web::scope("/act").service(web::resource("/orders/{id}/place").route(web::post().to(place_it))));
 }
 async fn place_it() { let mut o = crate::models::find(2); o.place(); }
+fn chained(cfg: &mut web::ServiceConfig) {
+    cfg.service(web::scope("/ch").service(ship_it).service(place_too));
+}
+#[post("/ship")]
+async fn ship_it() { super::super::ship_all(); }
+#[post("/place")]
+async fn place_too() { let mut o = crate::models::find(3); o.place(); }
+use std::mem::drop as drop;
+fn cleanup() { drop(1); }
 "#;
     let g = index_sources(
         &[
@@ -2832,6 +2841,8 @@ async fn place_it() { let mut o = crate::models::find(2); o.place(); }
     );
     assert!(edge("calls", "axum_routes.rs:ship_handler", "src/main.rs:ship_all"));
     assert!(edge("serves", "endpoint:http:POST /act/orders/:id/place", "actix_routes.rs:place_it"), "actix scope and resource");
+    assert!(edge("serves", "endpoint:http:POST /ch/ship", "actix_routes.rs:ship_it"), "one scope prefix for chained services: {all:#?}");
+    assert!(!all.iter().any(|e| e.contains("/ch/ch")), "a sibling service adds no prefix");
     assert!(edge("serves", "endpoint:http:GET /svc/v2/orders/:id/ship", "axum_routes.rs:show"), "a chained method router");
     assert!(!g.nodes.iter().any(|n| n.id.ends_with("models.rs:unrelated")), "calls that reach no state are dropped");
 }

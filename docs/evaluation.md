@@ -313,6 +313,9 @@ The third slice (`rust/flow.rs`) links what starts a write to the function that 
 
   Calls that reach no write are pruned.
 
+  A path that names an `impl` type declared in several modules resolves only when one of them is in the calling file. Re-export aliases are followed at most four deep.
+* **Known limit.** Function ids are `fn:{file}:{name}`, the scheme every adapter and the trigger scores share. So two methods of one name in different `impl`s of one file are one node.
+
 On vaultwarden, 9 entry points reach the `EmergencyAccessStatus` writes:
 
 * 7 routes under `/api/emergency-access`, through the mount in `main.rs`

@@ -33,6 +33,8 @@ struct Cx<'a, 't> {
     by_name: HashMap<&'t str, Vec<usize>>,
     /// `pub use path::name as alias;` across the workspace: alias → path.
     reexports: HashMap<&'t str, &'t str>,
+    /// (file, function node id) → definition.
+    at: HashMap<(usize, usize), usize>,
 }
 
 pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
@@ -60,7 +62,8 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     for (i, d) in defs.iter().enumerate() {
         by_name.entry(d.name).or_default().push(i);
     }
-    let cx = Cx { files, ix: &ix, defs, by_name, reexports };
+    let at = defs.iter().enumerate().map(|(i, d)| ((d.fi, d.node.id()), i)).collect();
+    let cx = Cx { files, ix: &ix, defs, by_name, reexports, at };
     cx.attribute_routes(&mut flow);
     cx.axum_routes(&mut flow);
     cx.actix_routes(&mut flow);
@@ -123,6 +126,12 @@ impl<'t> Cx<'_, 't> {
     /// The function a path names from file `fi`: `name` here or the one of that name,
     /// `module::name` by module, `Type::name` by impl, or a re-export alias.
     fn resolve_path(&self, fi: usize, at: Node, path: &str) -> Option<(usize, Confidence)> {
+        self.resolve_in(fi, at, path, 0)
+    }
+
+    /// `resolve_path`, following at most a few re-export aliases (`use std::mem::drop as drop`
+    /// names itself).
+    fn resolve_in(&self, fi: usize, at: Node, path: &str, aliases: usize) -> Option<(usize, Confidence)> {
         let name = last_segment(path);
         let prefix = path.rsplit_once("::").map(|(p, _)| p);
         let found = self.by_name.get(name).map(Vec::as_slice).unwrap_or_default();
@@ -133,7 +142,7 @@ impl<'t> Cx<'_, 't> {
                 // `Type::f` (or `Self::f`): an associated function or method of that impl.
                 let owner = if first == "Self" { impl_type(at, self.src(fi)) } else { Some(last_segment(p).to_string()) };
                 if first.chars().next().is_some_and(char::is_uppercase)
-                    && let Some(&d) = found.iter().find(|&&d| self.defs[d].owner == owner)
+                    && let Some(d) = self.owned(fi, found, owner.as_deref())
                 {
                     return Some((d, Confidence::High));
                 }
@@ -143,9 +152,10 @@ impl<'t> Cx<'_, 't> {
                     return Some((*one, Confidence::High));
                 }
                 if found.is_empty()
+                    && aliases < 4
                     && let Some(original) = self.reexports.get(name)
                 {
-                    return self.resolve_path(fi, at, original);
+                    return self.resolve_in(fi, at, original, aliases + 1);
                 }
                 let free: Vec<usize> = found.iter().copied().filter(|&d| self.defs[d].owner.is_none()).collect();
                 match free.as_slice() {
@@ -161,9 +171,22 @@ impl<'t> Cx<'_, 't> {
                 let free: Vec<usize> = found.iter().copied().filter(|&d| self.defs[d].owner.is_none()).collect();
                 match free.as_slice() {
                     [one] => Some((*one, Confidence::Medium)),
-                    _ => self.reexports.get(name).filter(|_| found.is_empty()).and_then(|p| self.resolve_path(fi, at, p)),
+                    _ => self.reexports.get(name).filter(|_| found.is_empty() && aliases < 4).and_then(|p| self.resolve_in(fi, at, p, aliases + 1)),
                 }
             }
+        }
+    }
+
+    /// The one definition among `found` in an `impl` of `owner`: the only one, or the only one
+    /// in file `fi` when types of that name are declared in several modules.
+    fn owned(&self, fi: usize, found: &[usize], owner: Option<&str>) -> Option<usize> {
+        let all: Vec<usize> = found.iter().copied().filter(|&d| owner.is_some() && self.defs[d].owner.as_deref() == owner).collect();
+        match all.as_slice() {
+            [one] => Some(*one),
+            _ => match all.iter().filter(|&&d| self.defs[d].fi == fi).collect::<Vec<_>>().as_slice() {
+                [one] => Some(**one),
+                _ => None,
+            },
         }
     }
 
@@ -178,7 +201,7 @@ impl<'t> Cx<'_, 't> {
                 let found = self.by_name.get(name)?;
                 let recv = f.child_by_field_name("value")?;
                 if let Some(owner) = self.ix.receiver_type(fi, recv)
-                    && let Some(&d) = found.iter().find(|&&d| self.defs[d].owner.as_deref() == Some(owner.as_str()))
+                    && let Some(d) = self.owned(fi, found, Some(owner.as_str()))
                 {
                     return Some((d, Confidence::High, "a method of the receiver's type"));
                 }
@@ -246,7 +269,7 @@ impl<'t> Cx<'_, 't> {
                         add(self.gathered(fi, *routes, 0, &mut seen), prefix);
                     }
                     ("service", [handler]) => {
-                        if let Some(prefix) = scope_prefix(n, src)
+                        if let Some(prefix) = scope_prefix(*handler, src)
                             && let Some((d, _)) = self.resolve_path(fi, n, text(*handler, src))
                         {
                             add(vec![d], prefix);
@@ -466,7 +489,7 @@ impl<'t> Cx<'_, 't> {
     /// The function a node is in.
     fn def_at(&self, fi: usize, n: Node) -> Option<usize> {
         let f = function(n)?;
-        self.defs.iter().position(|d| d.fi == fi && d.node == f)
+        self.at.get(&(fi, f.id())).copied()
     }
 }
 
@@ -497,12 +520,14 @@ fn receiver_call<'t>(n: Node<'t>, src: &str, name: &str) -> Option<Node<'t>> {
     None
 }
 
-/// The `web::scope("/a")` prefixes of the `.service(..)` calls a node is inside, outermost first.
+/// The `web::scope("/a")` prefixes of the `.service(..)` calls whose argument holds a node,
+/// outermost first. (`scope("/a").service(x).service(y)`: `x` is not inside `.service(y)`.)
 fn scope_prefix(n: Node, src: &str) -> Option<String> {
     let mut parts = Vec::new();
-    let mut cur = Some(n);
+    let mut cur = n.parent();
     while let Some(p) = cur {
-        if let Some(("service", _)) = method_call(p, src)
+        if let Some(("service", args)) = method_call(p, src)
+            && args.iter().any(|a| a.start_byte() <= n.start_byte() && n.end_byte() <= a.end_byte())
             && let Some(scope) = receiver_call(p, src, "scope")
             && let Some(prefix) =
                 scope.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().next()).and_then(|s| string(s, src))
