@@ -242,23 +242,27 @@ export function App() {
   }, save);
   useEffect(() => {
     let alive = true;
-    invoke<Graph | null>("workspace")
-      .then((g) => {
+    const set = (value: Partial<AppState>) => {
+      if (alive) dispatch({ type: "patch", value });
+    };
+    // The folder shown last reopens at launch; indexing it takes a while, so
+    // say so instead of asking for a folder meanwhile.
+    void (async () => {
+      const projects = await invoke<AppState["projects"]>("projects").catch(
+        () => null,
+      );
+      const name = projects?.current?.split(/[\\/]/).filter(Boolean).pop();
+      set(name ? { projects, busy: `Opening ${name}…` } : { projects });
+      try {
+        const g = await invoke<Graph | null>("workspace");
         if (alive && g) dispatch({ type: "workspace", graph: normalize(g) });
-      })
-      .catch((e) => {
-        if (alive) dispatch({ type: "patch", value: { error: String(e) } });
-      });
-    invoke<AppState["refs"]>("refs")
-      .then((refs) => {
-        if (alive) dispatch({ type: "patch", value: { refs } });
-      })
-      .catch(() => {});
-    invoke<AppState["projects"]>("projects")
-      .then((projects) => {
-        if (alive) dispatch({ type: "patch", value: { projects } });
-      })
-      .catch(() => {});
+        else set({ busy: null });
+        set({ refs: await invoke<AppState["refs"]>("refs").catch(() => null) });
+        set({ projects: await invoke<AppState["projects"]>("projects") });
+      } catch (e) {
+        set({ error: String(e), busy: null });
+      }
+    })();
     invoke<AppState["kover"]>("shortcuts")
       .then((kover) => {
         if (alive) dispatch({ type: "patch", value: { kover } });
