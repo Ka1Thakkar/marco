@@ -1038,7 +1038,7 @@ fn typeorm_column_default_and_repository_writes() {
     assert_eq!((done.kind, done.trigger.as_str()), (marco_graph::WriteKind::Update, "registerCartCompletion"));
 }
 
-fn edges<'a>(g: &'a Graph, kind: marco_graph::EdgeKind) -> Vec<(&'a str, &'a str)> {
+fn edges(g: &Graph, kind: marco_graph::EdgeKind) -> Vec<(&str, &str)> {
     g.edges.iter().filter(|e| e.kind == kind).map(|e| (e.from.as_str(), e.to.as_str())).collect()
 }
 
