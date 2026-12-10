@@ -7,6 +7,12 @@ interface Window {
         args?: Record<string, unknown>,
       ): Promise<T>;
     };
+    event?: {
+      listen<T>(
+        event: string,
+        handler: (e: { payload: T }) => void,
+      ): Promise<() => void>;
+    };
     dialog: {
       open(options: {
         directory: boolean;

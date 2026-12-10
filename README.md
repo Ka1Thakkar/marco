@@ -44,8 +44,10 @@ code did to them.
 - **Data shapes.** The fields of the record that holds each state.
 - **Export.** Markdown, Mermaid or JSON from the command line, for docs, reviews
   and CI.
-- **Offline and fast.** A Rust engine built on tree-sitter. Nothing leaves your
-  machine.
+- **Live.** The app watches the folder and updates as files change, so you can
+  follow what an agent is doing to your state machines while it works.
+- **Offline and fast.** A Rust engine built on tree-sitter that indexes files in
+  parallel. Nothing leaves your machine.
 
 | Flow: from a button to the write | Compare: `main` against the working tree |
 | --- | --- |
@@ -156,8 +158,14 @@ Run `marco <command> --help` for every option.
 
 Open the app, or run `cargo run -p marco-app -- FOLDER` from source. Without a folder the app reopens the one it showed last. The project name in the
 toolbar opens a switcher: folders indexed this session switch instantly, and
-recent ones are listed below them. The button beside it indexes the project again
-to pick up edits.
+recent ones are listed below them.
+
+The app watches the folder it shows and updates itself when a file it reads
+changes, so edits by you or an agent appear without a click. It waits for edits
+to pause for a second, keeps updates at least five seconds apart, and still
+updates every ten seconds during edits that never pause. The view and selection
+stay as they were. The button beside the project name indexes again right away,
+ahead of any waiting update.
 
 | Shortcut | Action |
 | --- | --- |

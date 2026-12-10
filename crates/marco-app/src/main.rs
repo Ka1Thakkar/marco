@@ -8,6 +8,7 @@
 
 mod config;
 mod git;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -144,6 +145,13 @@ async fn workspace(ws: State<'_, Shared>) -> Result<Option<Value>, String> {
         }
     };
     open_root(root, ws).await.map(Some)
+}
+
+/// Watch the folder the page shows; edits to it emit `workspace-changed`. A
+/// folder that cannot be watched is still shown, only without live updates.
+#[tauri::command]
+fn watch(path: String, app: tauri::AppHandle, watching: State<'_, Mutex<watch::Watching>>) -> Result<(), String> {
+    watching.lock().map_err(err)?.set(app, Path::new(&path)).map_err(err)
 }
 
 /// Open a folder, indexing it unless it was indexed this session; `reindex`
@@ -302,7 +310,18 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Mutex::new(Workspace { root, ..Default::default() }))
-        .invoke_handler(tauri::generate_handler![workspace, open_workspace, projects, forget_project, refs, compare, shortcuts, save_shortcuts])
+        .manage(Mutex::new(watch::Watching::default()))
+        .invoke_handler(tauri::generate_handler![
+            workspace,
+            open_workspace,
+            watch,
+            projects,
+            forget_project,
+            refs,
+            compare,
+            shortcuts,
+            save_shortcuts
+        ])
         .on_page_load(|webview, _| window_buttons(webview.window()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {

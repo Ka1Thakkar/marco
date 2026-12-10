@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
+import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, edited, nextRun } from "./autoindex";
 import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
@@ -254,4 +255,21 @@ it("leaves ties to later passes and pairs a machine that lost its writes", () =>
   const lost = cmp([declared("a", ["a.ts"]), declared("b", ["b.ts"])], [declared("a", [], ["gone"]), declared("b", ["b.ts"])]);
   expect(lost).toHaveLength(2);
   expect(lost.every((m) => m.diff !== "add" && m.diff !== "rem")).toBe(true);
+});
+
+describe("automatic reindex", () => {
+  it("waits for edits to pause", () => {
+    const p = edited(edited(null, 100_000), 100_400);
+    expect(p).toEqual({ first: 100_000, last: 100_400 });
+    expect(nextRun(p, 0)).toBe(100_400 + QUIET_MS);
+  });
+  it("keeps automatic runs apart", () => {
+    const p = edited(null, 100_000);
+    expect(nextRun(p, 99_000)).toBe(99_000 + MIN_GAP_MS);
+  });
+  it("still runs during edits that never pause", () => {
+    let p = edited(null, 100_000);
+    for (let t = 100_000; t < 130_000; t += 200) p = edited(p, t);
+    expect(nextRun(p, 0)).toBe(100_000 + MAX_WAIT_MS);
+  });
 });

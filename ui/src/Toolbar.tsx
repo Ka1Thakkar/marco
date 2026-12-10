@@ -266,6 +266,8 @@ export function Toolbar({
   projects: {
     show: () => void;
     reindex: () => void;
+    /** False while another load runs; an automatic update can be replaced. */
+    canReindex: boolean;
     pick: (path: string) => void;
     forget: (path: string) => void;
   };
@@ -299,7 +301,7 @@ export function Toolbar({
           data-reindex
           aria-label="Index again"
           title={"Index again to pick up edits" + keyHint("workspace.reindex", s.kover)}
-          disabled={!!s.busy || !s.dataset}
+          disabled={!projects.canReindex}
           onClick={projects.reindex}
         >
           <Icon name="refresh" />

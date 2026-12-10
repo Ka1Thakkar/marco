@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { invoke } from "./api";
 import { useAppearance } from "./appearance";
+import { edited, nextRun, type Pending } from "./autoindex";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
 import { FlowView } from "./FlowView";
@@ -39,17 +40,19 @@ export function App() {
     model?.machines.find((m) => m.name === s.machine) ??
     model?.machines.find((m) => m.lifecycle) ??
     model?.machines[0];
-  /** Show a folder's dataset; true when it is now shown. */
+  /** Show a folder's dataset; true when it is now shown. `refresh` keeps the
+   * view, for the folder already shown. */
   async function load(
     command: string,
     args?: Record<string, unknown>,
+    refresh = false,
   ): Promise<boolean> {
     const n = ++loads.current;
-    patch({ busy: "Indexing…", error: null });
+    patch({ busy: refresh ? "Updating…" : "Indexing…", error: null });
     try {
       const graph = await invoke<Graph>(command, args);
       if (n !== loads.current) return false;
-      dispatch({ type: "workspace", graph: normalize(graph) });
+      dispatch({ type: refresh ? "refresh" : "workspace", graph: normalize(graph) });
       const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
       if (n === loads.current) patch({ refs });
       void refreshProjects();
@@ -86,17 +89,73 @@ export function App() {
       patch({ error: String(e) });
     }
   }
-  /** Index the shown folder again, keeping the picked machine and Compare's sides. */
-  async function reindex() {
+  /** Index the shown folder again, keeping the view: the picked machine and
+   * selection, and Compare's sides. One the user asks for comes first: it
+   * cancels a waiting automatic run and replaces one in progress. */
+  async function reindex(auto = false) {
     // The shown dataset's own folder: the project list can lag a switch.
     const path = s.dataset?.workspace.root,
       c = s.mode === "compare" ? s.dataset?.compare : undefined,
-      picked = s.machine;
-    if (!path || s.busy) return;
-    if (!(await load("open_workspace", { path, reindex: true }))) return;
-    if (picked) patch({ machine: picked });
-    if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
+      kind = auto ? "auto" : "user";
+    if (!path || (s.busy && (auto || running.current !== "auto"))) return;
+    if (!auto) cancelAuto();
+    lastRun.current = Date.now();
+    running.current = kind;
+    try {
+      if (!(await load("open_workspace", { path, reindex: true }, true))) return;
+      if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
+    } finally {
+      if (running.current === kind) running.current = null;
+    }
   }
+  // Edits to the shown folder index it again, on the schedule in autoindex.ts.
+  // An edit during another index waits for it to finish.
+  const running = useRef<"auto" | "user" | null>(null),
+    pending = useRef<Pending | null>(null),
+    lastRun = useRef(0),
+    timer = useRef<number | undefined>(undefined),
+    latest = useRef({ reindex, busy: s.busy, root: s.dataset?.workspace.root });
+  latest.current = { reindex, busy: s.busy, root: s.dataset?.workspace.root };
+  function cancelAuto() {
+    window.clearTimeout(timer.current);
+    pending.current = null;
+  }
+  function schedule() {
+    window.clearTimeout(timer.current);
+    const p = pending.current;
+    if (!p) return;
+    timer.current = window.setTimeout(
+      () => {
+        // A busy app schedules again when it is done.
+        if (latest.current.busy) return;
+        pending.current = null;
+        void latest.current.reindex(true);
+      },
+      Math.max(0, nextRun(p, lastRun.current) - Date.now()),
+    );
+  }
+  const root = s.dataset?.workspace.root;
+  useEffect(() => {
+    cancelAuto();
+    if (root) void invoke("watch", { path: root }).catch(() => {});
+  }, [root]);
+  useEffect(() => {
+    const off = window.__TAURI__?.event?.listen<string>(
+      "workspace-changed",
+      (e) => {
+        if (e.payload !== latest.current.root) return;
+        pending.current = edited(pending.current, Date.now());
+        schedule();
+      },
+    );
+    return () => {
+      window.clearTimeout(timer.current);
+      void off?.then((f) => f());
+    };
+  }, []);
+  useEffect(() => {
+    if (!s.busy) schedule();
+  }, [s.busy]);
   async function switchTo(path: string) {
     patch({ menu: null });
     await load("open_workspace", { path });
@@ -354,6 +413,7 @@ export function App() {
         projects={{
           show: () => void showProjects(),
           reindex: () => void reindex(),
+          canReindex: !!s.dataset && (!s.busy || running.current === "auto"),
           pick: (path) => void switchTo(path),
           forget: (path) => void forget(path),
         }}

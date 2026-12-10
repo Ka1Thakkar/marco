@@ -123,6 +123,8 @@ export function initialState(): AppState {
 export type Action =
   | { type: "patch"; value: Partial<AppState> }
   | { type: "workspace"; graph: Graph }
+  /** The same folder indexed again: the view and selection stay. */
+  | { type: "refresh"; graph: Graph }
   | { type: "compare"; comparison: Comparison }
   | { type: "pick"; name: string }
   | { type: "pane"; pane: PaneName | "focus" }
@@ -147,6 +149,17 @@ export function reducer(s: AppState, a: Action): AppState {
         state: null,
         edge: null,
         file: null,
+        walk: null,
+        flowWalk: null,
+        playing: false,
+      };
+    case "refresh":
+      // Compare's sides stay until it runs again on the new index.
+      return {
+        ...s,
+        dataset: { ...a.graph, compare: s.dataset?.compare },
+        error: null,
+        busy: null,
         walk: null,
         flowWalk: null,
         playing: false,

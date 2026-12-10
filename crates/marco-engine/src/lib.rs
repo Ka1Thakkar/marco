@@ -23,6 +23,7 @@ mod rust;
 mod shape;
 pub mod snippet;
 mod source;
+pub use source::reads;
 mod sql;
 mod syntax;
 mod types;

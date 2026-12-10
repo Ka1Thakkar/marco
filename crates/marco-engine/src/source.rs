@@ -187,6 +187,25 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
     out
 }
 
+/// Whether indexing reads `rel`, a `/`-separated path under the root. A change
+/// to any other file cannot change the graph. Ignore files are not consulted.
+pub fn reads(rel: &str) -> bool {
+    if rel == "package.json" || rel.ends_with("/package.json") {
+        return !rel.contains("node_modules/");
+    }
+    let Some((_, ext)) = rel.rsplit_once('.') else { return false };
+    if is_excluded(rel) {
+        return false;
+    }
+    if matches!(ext, "prisma" | "sql") || SOURCE_EXTENSIONS.contains(&ext) {
+        return true;
+    }
+    match crate::lang::for_path(rel) {
+        Some((_, l)) => !l.skips(rel),
+        None => crate::lang::LANGUAGES.iter().any(|l| l.resource(rel) && !l.skips(rel)),
+    }
+}
+
 fn package_dependencies(text: &str) -> Vec<String> {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
     ["dependencies", "devDependencies", "peerDependencies"]

@@ -15,6 +15,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 marco-engine = { path = "../marco-engine" }
 marco-graph = { path = "../marco-graph" }
+ignore.workspace = true
+notify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
