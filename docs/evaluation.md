@@ -373,6 +373,23 @@ tree-sitter-typescript reads `await f<T>(x)` as a call of `await f`, which hid t
 
 The scored goldens are unchanged.
 
+### meilisearch: a Rust golden from source review
+
+meilisearch (`7269adc7`, MIT) is a larger Rust codebase with no hand-written rules behind it. Its golden covers the persisted task lifecycle, `Task.status` in `crates/index-scheduler`. It was written from source review before marco was run on the repository. The golden's notes list what it leaves out and why: the in-memory `Processing` overlay, the dump copy, and a response DTO that shares the enum.
+
+Two features make it hard:
+
+* **Two enums named `Status`.** The second is `network::Status`.
+* **Cross-function priors.** Batches are built from the `Enqueued` status bitmap in one function and written in others, so most priors have no local guard.
+
+Baseline:
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| meilisearch | 100.00% / 100.00% | 0.00% / 0.00% | 0.00% / 0.00% | 0.00% / 0.00% |
+
+Each creation evaluates to `*`, and most batch writes are not found.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
