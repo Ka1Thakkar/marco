@@ -77,7 +77,7 @@ pub(crate) fn graph(root: String, files: usize, recognizers: Vec<String>, domain
                     provenance: provenance(Source::Syntax, None, Confidence::High),
                 });
             let (owner_id, owner_kind) = match d.realm {
-                Realm::Convex | Realm::Prisma => (format!("table:{}", h.owner), NodeKind::Datastore),
+                Realm::Convex | Realm::Prisma | Realm::Lang("sql") => (format!("table:{}", h.owner), NodeKind::Datastore),
                 Realm::Typescript | Realm::Lang(_) => (format!("type:{}", h.owner), NodeKind::Type),
             };
             nodes.entry(owner_id.clone()).or_insert_with(|| Node {

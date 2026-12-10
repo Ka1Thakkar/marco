@@ -1,0 +1,20 @@
+repo: pgqueuer
+commit: 1258f60fdafeda155b2a35b8171763ce58203975
+notes: "Source: https://github.com/janbjorge/pgqueuer, MIT. Scope: the status column of the queue table and of the schedules table, written only in raw SQL inside Python f-strings; written from source review before marco read any raw SQL. Table names are runtime settings (`{self.qualified.queue_table}`, or a local `queue = names.queue_table`), so each machine is named after the variable that holds its table. Both columns use one Postgres enum whose labels come from a Python model, so states are the values the SQL writes or tests on that table. The queue log table only receives inserts (an event log) and is not a machine. Queue: enqueue inserts 'queued' (a creation, listed with from []); both dequeue variants claim ids their CTEs chose as 'queued' or as stale 'picked' (next_stale) and set 'picked'; log_job holds failed jobs as 'failed' with no state test; retry sets 'queued' with no state test; requeue moves 'failed' back to 'queued'. Completion deletes the row, which is not a state write. Schedules: the schedule model gives status the default 'queued' (through the schema DSL, not SQL); fetch_schedule picks rows its CTE chose as due 'queued' or stale 'picked'; set_schedule_queued sets 'queued' with no state test."
+machines:
+  - name: "queue_table.status"
+    states: ["queued", "picked", "failed"]
+    initial: ["queued"]
+    transitions:
+      - {from: [], to: ["queued"], trigger: "build_enqueue_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 339}}
+      - {from: ["picked", "queued"], to: ["picked"], trigger: "dequeue_sql", write: {file: "pgqueuer/adapters/persistence/dequeue.py", line: 138}}
+      - {from: ["picked", "queued"], to: ["picked"], trigger: "dequeue_limited_sql", write: {file: "pgqueuer/adapters/persistence/dequeue.py", line: 338}}
+      - {from: ["*"], to: ["failed"], trigger: "build_log_job_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 409}}
+      - {from: ["*"], to: ["queued"], trigger: "build_retry_job_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 540}}
+      - {from: ["failed"], to: ["queued"], trigger: "build_requeue_jobs_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 557}}
+  - name: "schedules_table.status"
+    states: ["queued", "picked"]
+    initial: ["queued"]
+    transitions:
+      - {from: ["picked", "queued"], to: ["picked"], trigger: "build_fetch_schedule_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 804}}
+      - {from: ["*"], to: ["queued"], trigger: "build_set_schedule_queued_query", write: {file: "pgqueuer/adapters/persistence/qb.py", line: 823}}

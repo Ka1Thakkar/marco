@@ -181,6 +181,50 @@ Each Python class that holds a state now carries its data shape, as Java classes
 
 When nothing else gives a receiver's class, Python flow falls back on naming: `workflow_state.cancel()` or `self.workflow_state.cancel()` calls `WorkflowState.cancel`, as a medium-confidence call. A local last bound to a literal or a builtin container (`data = {}`) is not named after a class, and an attribute counts only directly on `self` or `cls`. On wagtail this links the admin views to the workflow writes (19 calls); its routes still do not reach them, because wagtail picks the view class from a registry by name at run time. A client URL with an unknown base (`{?}/accounts/signup/`) was cut at the `?` of the placeholder when the query was stripped, so it matched no route or the root one; healthchecks' signup script now reaches its Django route. Scores do not change.
 
+Some apps keep their states only in raw SQL. Two goldens cover this, written from source review before marco read any raw SQL: pg-boss (`392a82c0`, `job.state`, a Postgres enum written from TypeScript template strings) and pgqueuer (`1258f60f`, the queue and schedule tables' `status`, written from Python f-strings). Before this change marco found neither machine.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| pg-boss | 100.00% / 100.00% | 100.00% / 50.00% | 83.33% / 83.33% | 84.62% / 84.62% |
+| pgqueuer | 100.00% / 100.00% | 100.00% / 50.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+A new module (`sql/`) reads SQL in strings in any language and in `.sql` files.
+
+**Rendering.** Each string is rendered back to SQL text, with a map from each character to where it came from. The renderer follows:
+
+* interpolation and concatenation
+* local and module bindings, constant objects (`JOB_STATES.active`) and class attributes
+* a parameter's values from the callers in the same file
+* same-file helper calls, inlined
+* `str.format`, `sql.SQL`, and `.join` over a literal list
+* CTE pieces handed side by side to a `*args` helper
+
+What it cannot follow becomes a placeholder name (`{table}`). A table named by a placeholder is the one declared table that has that column.
+
+**Variants.** A condition gives several renderings, at most 16. Each choice of each condition appears in at least one of them, and empty branches come first, so the first variant leaves out every optional clause.
+
+**Reading the SQL.** The reader takes:
+
+* `UPDATE … SET`, and `INSERT` (a creation)
+* `DELETE … RETURNING` re-inserted into the same table, read as a move
+* the prior state from the statement's `WHERE` (`=`, `IN`, `<>`, `= ANY(ARRAY[…])`, `OR`, and `<`/`>` in enum order)
+* the CTEs that pick its rows, skipping aggregate and scalar subqueries
+
+States come from the column's enum type, its `CHECK` list, and the values written and tested. A column counts when it is named like a state, typed by an enum or has a `CHECK` list. It becomes a machine only with two or more states and an update.
+
+**Combining variants.** Priors are unioned across variants. A variant that is unnarrowed only because it reads rows from a source it does not define says nothing about the prior, so it is left out.
+
+**Exclusions.** SQL in test, benchmark, example and tool paths is skipped. A column that a schema or model already declares keeps that machine.
+
+**Golden changes.** pgqueuer's enqueue insert was added as a creation, since other goldens list creations. Source review of the first run's extras added three pg-boss entries:
+
+* `sendScheduledJobs` and `insertRetryJob` creations
+* `redriveConflictSet`, an update the golden had missed
+
+**Remaining misses.** Both are values that reach the SQL as parameters or recordset fields from TypeScript callers (`'retry'`/`'failed'` in `manager.ts`, `'completed'` bridge rows), which value-level dataflow will cover. The initial misses are the same: `completed` in pg-boss, and pgqueuer's schedule default, which comes from a schema DSL.
+
+**Other goldens.** The other eleven are unchanged. Leaflogue gains unscored SQL machines from its Postgres and SQLite stores, and its `notes.origin` stays the Convex machine. Indexing time rises by under 0.1 s on each corpus repository.
+
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
 ## Baseline, 2026-12-08

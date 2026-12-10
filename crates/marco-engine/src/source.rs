@@ -55,6 +55,8 @@ pub(crate) struct Workspace {
     pub schemas: Vec<TextFile>,
     /// Rust files that may declare Tauri commands.
     pub rust: Vec<TextFile>,
+    /// SQL scripts: migrations, functions.
+    pub sql: Vec<TextFile>,
     /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
     pub langs: Vec<crate::lang::LangFiles>,
 }
@@ -67,6 +69,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut has_package_json = false;
     let mut schemas = Vec::new();
     let mut rust = Vec::new();
+    let mut sql = Vec::new();
     let mut langs = crate::lang::files();
     for entry in ignore::WalkBuilder::new(root).build() {
         let entry = entry?;
@@ -94,6 +97,14 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             continue;
         }
+        // A Java adapter may also keep migrations as resources, so this does not claim the file.
+        if ext == "sql"
+            && !is_excluded(&rel)
+            && let Ok(text) = std::fs::read_to_string(path)
+            && text.len() < 2_000_000
+        {
+            sql.push(TextFile { rel: rel.clone(), text });
+        }
         if crate::lang::add(&mut langs, &rel, || (!is_excluded(&rel)).then(|| std::fs::read_to_string(path).ok()).flatten()) {
             continue;
         }
@@ -109,11 +120,12 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     files.sort_by(|a, b| a.rel.cmp(&b.rel));
     schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     rust.sort_by(|a, b| a.rel.cmp(&b.rel));
+    sql.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut langs {
         files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
         files.resources.sort_by(|a, b| a.rel.cmp(&b.rel));
     }
-    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, langs })
+    Ok(Workspace { files, npm_dependencies, has_package_json, schemas, rust, sql, langs })
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {

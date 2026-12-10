@@ -244,6 +244,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             rust: Vec::new(),
+            sql: Vec::new(),
             langs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
@@ -275,6 +276,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             rust: Vec::new(),
+            sql: Vec::new(),
             langs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();

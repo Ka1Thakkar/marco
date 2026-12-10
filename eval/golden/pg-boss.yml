@@ -1,0 +1,21 @@
+repo: pg-boss
+commit: 392a82c09f58ddecd8453d4b2e370c1ee7a5dda2
+notes: "Source: https://github.com/timgit/pg-boss, MIT. Scope: the job table's state column, whose states live only in SQL inside TypeScript template strings (src/plans.ts); written from source review before marco read any raw SQL. The column is the enum job_state (created, retry, active, completed, cancelled, failed), declared in that order, so `state < 'active'` means created or retry and `state < 'completed'` means created, retry or active. A new job defaults to created; timekeeper also inserts scheduled bridge jobs as completed through the recordset that insertJobs reads with COALESCE(j.state, 'created'). Tables are written as `${schema}.job` or `${schema}.${table}` (the job table or a partition); both are the job table. fetchNextJob claims jobs its CTEs selected with `state < 'active'` (joined by id). completeJobsUpdate takes `state < 'completed'` or `state = 'active'` depending on a flag, so the union. The output variants and cancel/resume/retry read their state tests directly or through attemptFence/recordsetAttemptFence, which add `state = 'active'`. restoreJobs tests no state. failJobsBody deletes the jobs its caller's WHERE selects (always active, or below completed for failJobsById) and re-inserts them as retry or failed (a CASE, or failed when terminal), then inserts the rest as failed. The dead-letter copy is a new job at the default state and adds nothing beyond created. Inserts that name the state column are creations (from []): sendScheduledJobs writes COALESCE(j.state, 'created'), where the recordset carries 'completed' for bridge rows; insertRetryJob writes a parameter that manager.ts passes as 'retry' or 'failed'; inserts that leave the column out take the default. Added after the first raw SQL run, on review of the source: redriveConflictSet fails dead-letter rows in place, from redriveJobs (rows its candidates CTE chose with state < 'active') and from failRedriveConflicts (no state test), so from is unknown."
+machines:
+  - name: "job.state"
+    states: ["created", "retry", "active", "completed", "cancelled", "failed"]
+    initial: ["completed", "created"]
+    transitions:
+      - {from: ["created", "retry"], to: ["active"], trigger: "fetchNextJob", write: {file: "src/plans.ts", line: 2913}}
+      - {from: ["active", "created", "retry"], to: ["completed"], trigger: "completeJobsUpdate", write: {file: "src/plans.ts", line: 2985}}
+      - {from: ["active"], to: ["completed"], trigger: "completeJobsWithOutputs", write: {file: "src/plans.ts", line: 3053}}
+      - {from: ["active"], to: ["completed"], trigger: "completeJobsWithOutputsDistributed", write: {file: "src/plans.ts", line: 3075}}
+      - {from: ["active", "created", "retry"], to: ["cancelled"], trigger: "cancelJobs", write: {file: "src/plans.ts", line: 3090}}
+      - {from: ["cancelled"], to: ["created"], trigger: "resumeJobs", write: {file: "src/plans.ts", line: 3124}}
+      - {from: ["*"], to: ["created"], trigger: "restoreJobs", write: {file: "src/plans.ts", line: 3142}}
+      - {from: ["active", "created", "retry"], to: ["failed", "retry"], trigger: "failJobsBody", write: {file: "src/plans.ts", line: 3646}}
+      - {from: ["active", "created", "retry"], to: ["failed"], trigger: "failJobsBody", write: {file: "src/plans.ts", line: 3737}}
+      - {from: ["failed"], to: ["retry"], trigger: "retryJobs", write: {file: "src/plans.ts", line: 4439}}
+      - {from: [], to: ["completed", "created"], trigger: "sendScheduledJobs", write: {file: "src/plans.ts", line: 3403}}
+      - {from: [], to: ["failed", "retry"], trigger: "insertRetryJob", write: {file: "src/plans.ts", line: 4020}}
+      - {from: ["*"], to: ["failed"], trigger: "redriveConflictSet", write: {file: "src/plans.ts", line: 4123}}

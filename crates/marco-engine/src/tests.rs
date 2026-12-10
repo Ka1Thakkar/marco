@@ -2506,3 +2506,88 @@ urlpatterns = [path("accounts/signup/", views.signup)]
     let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
     assert!(g.edges.iter().any(|e| e.from.ends_with("signup.js:submitForm") && e.to == "endpoint:http:* /accounts/signup"), "{all:#?}");
 }
+
+#[test]
+fn raw_sql_in_typescript_templates_is_a_machine() {
+    let code = r#"
+export const STATES = Object.freeze({ created: 'created', active: 'active', done: 'done' })
+
+function createType (schema: string) {
+  return `CREATE TYPE ${schema}.job_state AS ENUM ('${STATES.created}', '${STATES.active}', '${STATES.done}')`
+}
+
+function createTable (schema: string) {
+  return `CREATE TABLE ${schema}.job (id uuid, state ${schema}.job_state not null default '${STATES.created}')`
+}
+
+export function fetchNext (schema: string, table: string, fenced: boolean) {
+  const where = ['name = $1', `state < '${STATES.active}'`].filter(Boolean).join('\n AND ')
+  return `
+    WITH next AS (SELECT id FROM ${schema}.${table} WHERE ${where} FOR UPDATE SKIP LOCKED)
+    UPDATE ${schema}.${table} j SET state = '${STATES.active}'
+    FROM next WHERE j.id = next.id ${fenced ? "AND j.state = 'active'" : ''}
+  `
+}
+
+export function finish (schema: string) {
+  return `UPDATE ${schema}.job SET state = '${STATES.done}' WHERE id = $1 AND state = '${STATES.active}'`
+}
+"#;
+    let g = index_sources(&[("plans.ts", code)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    assert_eq!(values(m), vec!["created", "active", "done"]);
+    assert_eq!(initial(m), vec!["created"]);
+    let fetch = updates(m).into_iter().find(|t| t.trigger == "fetchNext").expect("fetchNext");
+    assert_eq!(fetch.from, vec!["created"], "the CTE picks rows below active (enum order), joined by id");
+    assert_eq!(fetch.to, vec!["active"]);
+    let finish = updates(m).into_iter().find(|t| t.trigger == "finish").expect("finish");
+    assert_eq!((finish.from.clone(), finish.to.clone()), (vec!["active".to_string()], vec!["done".to_string()]));
+    assert_eq!(finish.write.line, 22);
+}
+
+#[test]
+fn raw_sql_in_python_and_sql_files() {
+    let py = r#"
+def statement(*ctes: str) -> str:
+    return "WITH\n" + ",\n".join(c for c in ctes if c) + "\nSELECT * FROM claimed"
+
+class Queries:
+    def enqueue(self) -> str:
+        return f"INSERT INTO {self.names.queue_table} (id, status) SELECT id, 'queued' FROM input"
+
+    def requeue(self) -> str:
+        queue = self.names.queue_table
+        return f"UPDATE {queue} SET status = 'queued' WHERE id = ANY($1) AND status = 'failed'"
+
+def dequeue(names) -> str:
+    queue = names.queue_table
+    return statement(
+        f"picked AS (SELECT id FROM {queue} WHERE status = 'queued' FOR UPDATE SKIP LOCKED)",
+        f"claimed AS (UPDATE {queue} SET status = 'picked' WHERE id IN (SELECT id FROM picked) RETURNING *)",
+    )
+
+def fail(names) -> str:
+    return "UPDATE {} SET status = 'failed' WHERE id = $1".format(names.queue_table)
+"#;
+    let sql = "CREATE TABLE orders (id int, stage text CHECK (stage IN ('new', 'paid', 'shipped')) DEFAULT 'new');\n\
+               CREATE FUNCTION ship(o int) RETURNS void AS $$\n\
+               BEGIN\n  UPDATE orders SET stage = 'shipped' WHERE id = o AND stage = 'paid';\nEND;\n$$ LANGUAGE plpgsql;\n";
+    let g = index_sources(&[("queue/queries.py", py), ("db/schema.sql", sql), ("tests/test_queue.py", "x = \"UPDATE q SET status = 'gone'\"")], &[])
+        .unwrap();
+    let m = machine(&g, "queue_table.status");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(pair("enqueue"), (v(&[]), v(&["queued"])));
+    assert_eq!(pair("requeue"), (v(&["failed"]), v(&["queued"])), "a local alias of the table");
+    assert_eq!(pair("dequeue"), (v(&["queued"]), v(&["picked"])), "CTEs passed side by side to a *args helper");
+    assert_eq!(pair("fail"), (v(&["*"]), v(&["failed"])), "str.format fills the table");
+    assert!(!values(m).contains(&"gone"), "SQL in tests is not the app");
+    let orders = machine(&g, "orders.stage");
+    assert_eq!(values(orders), vec!["new", "paid", "shipped"]);
+    assert_eq!(initial(orders), vec!["new"]);
+    let ship = &updates(orders)[0];
+    assert_eq!((ship.trigger.as_str(), ship.from.clone(), ship.to.clone()), ("ship", v(&["paid"]), v(&["shipped"])));
+}

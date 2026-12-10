@@ -168,6 +168,7 @@ fn machine_section(out: &mut String, g: &Graph, m: &StateMachine) {
         "convex" => "Convex validator",
         "prisma" => "Prisma enum",
         "xstate" => "XState machine",
+        "sql" => "SQL column",
         "typescript" | "" => "TypeScript union",
         other => crate::lang::by_id(other).map(|l| l.domain_label()).unwrap_or("TypeScript union"),
     };
