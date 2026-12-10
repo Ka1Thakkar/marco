@@ -299,7 +299,7 @@ export function Toolbar({
           data-reindex
           aria-label="Index again"
           title={"Index again to pick up edits" + keyHint("workspace.reindex", s.kover)}
-          disabled={!!s.busy || !s.projects?.current}
+          disabled={!!s.busy || !s.dataset}
           onClick={projects.reindex}
         >
           <Icon name="refresh" />

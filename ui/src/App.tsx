@@ -99,7 +99,8 @@ export function App() {
   }
   /** Index the shown folder again, keeping the picked machine and Compare's sides. */
   async function reindex() {
-    const path = s.projects?.current,
+    // The shown dataset's own folder: the project list can lag a switch.
+    const path = s.dataset?.workspace.root,
       c = s.mode === "compare" ? s.dataset?.compare : undefined,
       picked = s.machine;
     if (!path || s.busy) return;
@@ -123,9 +124,12 @@ export function App() {
     base = s.refs?.defaultBase ?? "HEAD",
     head = "WORKTREE",
   ) {
+    // A folder load started meanwhile makes this comparison stale.
+    const n = loads.current;
     patch({ busy: `Indexing ${base} and ${head}…`, menu: null });
     try {
       const c = await invoke<Comparison>("compare", { base, head });
+      if (n !== loads.current) return;
       dispatch({
         type: "compare",
         comparison: {
@@ -137,7 +141,7 @@ export function App() {
         },
       });
     } catch (e) {
-      patch({ busy: null, error: String(e) });
+      if (n === loads.current) patch({ busy: null, error: String(e) });
     }
   }
   async function save(next: Record<string, string | null>) {
