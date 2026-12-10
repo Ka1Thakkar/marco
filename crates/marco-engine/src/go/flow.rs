@@ -11,7 +11,7 @@ use crate::lang::{Flow, join};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
-use super::domains::{TypeRef, dir, import_reaches, imports, package_name, receiver_type};
+use super::domains::{Packages, TypeRef, bindings, declaring_function, dir, package_name, receiver_type};
 
 /// Route registrations: gin and echo (`GET`), chi (`Get`), and net/http (`HandleFunc`, `Handle`).
 const VERBS: &[&str] = &[
@@ -46,8 +46,7 @@ struct Def<'t> {
 
 struct Cx<'t> {
     files: &'t [SourceFile],
-    /// Per file: import name (alias or last path segment) → import path.
-    imports: Vec<HashMap<String, String>>,
+    packages: Packages,
     defs: Vec<Def<'t>>,
     by_name: HashMap<&'t str, Vec<usize>>,
 }
@@ -70,7 +69,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     for (i, d) in defs.iter().enumerate() {
         by_name.entry(d.name).or_default().push(i);
     }
-    let cx = Cx { files, imports: files.iter().map(imports).collect(), defs, by_name };
+    let cx = Cx { files, packages: Packages::new(files), defs, by_name };
     cx.routes(&mut flow);
     cx.jobs(&mut flow);
     cx.calls(&mut flow);
@@ -110,7 +109,7 @@ impl<'t> Cx<'t> {
 
     /// Does `q`, as file `fi` imports it, name the directory of file `target`?
     fn names_dir(&self, fi: usize, q: &str, target: usize) -> bool {
-        self.imports[fi].get(q).is_some_and(|path| import_reaches(path, dir(&self.files[target].rel)))
+        self.packages.reaches(fi, q, target)
     }
 
     /// The function an expression names: `handler`, `pkg.Handler`, or a method value `h.Get`.
@@ -119,7 +118,12 @@ impl<'t> Cx<'t> {
         let found = |name: &str| self.by_name.get(name).map(Vec::as_slice).unwrap_or_default();
         match n.kind() {
             "identifier" => {
-                let here: Vec<usize> = found(text(n, src))
+                // A local or parameter of this name is a function value, not the declaration.
+                let name = text(n, src);
+                if bindings(n, name, src).is_none_or(|b| !b.is_empty()) || declaring_function(n, name, src).is_some() {
+                    return None;
+                }
+                let here: Vec<usize> = found(name)
                     .iter()
                     .copied()
                     .filter(|&d| self.defs[d].owner.is_none() && dir(&self.files[self.defs[d].fi].rel) == dir(&self.files[fi].rel))
@@ -134,7 +138,7 @@ impl<'t> Cx<'t> {
                 let name = text(n.child_by_field_name("field")?, src);
                 let found = found(name);
                 // `pkg.Func`: a function of the imported package.
-                if operand.kind() == "identifier" && self.imports[fi].contains_key(text(operand, src)) {
+                if operand.kind() == "identifier" && self.packages.imports[fi].contains_key(text(operand, src)) {
                     let q = text(operand, src);
                     let all: Vec<usize> =
                         found.iter().copied().filter(|&d| self.defs[d].owner.is_none() && self.names_dir(fi, q, self.defs[d].fi)).collect();
@@ -201,40 +205,22 @@ impl<'t> Cx<'t> {
             }
             "identifier" => {
                 let name = text(recv, src);
-                // A router bound from a group: `api := e.Group("/api")`.
-                if let Some(f) = named_function(recv) {
-                    let mut bound = None;
-                    walk(f, &mut |n| {
-                        if n.start_byte() >= recv.start_byte() || !matches!(n.kind(), "short_var_declaration" | "assignment_statement") {
-                            return;
-                        }
-                        let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
-                        let (ls, rs) = (named_children(l), named_children(r));
-                        if ls.len() == rs.len()
-                            && let Some(i) = ls.iter().position(|x| text(*x, src) == name)
-                        {
-                            bound = Some(rs[i]);
-                        }
-                    });
-                    if let Some(v) = bound {
-                        return self.prefix(fi, v, depth + 1);
-                    }
+                // A router bound from a group, `api := e.Group("/api")`, in scope here.
+                match bindings(recv, name, src) {
+                    Some(b) if b.len() == 1 => return self.prefix(fi, b[0], depth + 1),
+                    Some(b) if b.is_empty() => {}
+                    _ => return out,
                 }
                 // chi: the router parameter of a `.Route("/api", func(r chi.Router) {..})` closure.
-                let mut cur = recv.parent();
-                while let Some(p) = cur {
-                    if p.kind() == "func_literal"
-                        && let Some(args) = p.parent().filter(|a| a.kind() == "argument_list")
-                        && let Some(call) = args.parent()
-                        && let Some(f) = call.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")
-                        && f.child_by_field_name("field").is_some_and(|x| text(x, src) == "Route")
-                        && let Some(path) = named_children(args).into_iter().next().and_then(|a| string(a, src))
-                        && let Some(base) = f.child_by_field_name("operand")
-                    {
-                        out = join(&self.prefix(fi, base, depth + 1), &path);
-                        break;
-                    }
-                    cur = p.parent();
+                if let Some(p) = declaring_function(recv, name, src).filter(|p| p.kind() == "func_literal")
+                    && let Some(args) = p.parent().filter(|a| a.kind() == "argument_list")
+                    && let Some(call) = args.parent()
+                    && let Some(f) = call.child_by_field_name("function").filter(|f| f.kind() == "selector_expression")
+                    && f.child_by_field_name("field").is_some_and(|x| text(x, src) == "Route")
+                    && let Some(path) = named_children(args).into_iter().next().and_then(|a| string(a, src))
+                    && let Some(base) = f.child_by_field_name("operand")
+                {
+                    out = join(&self.prefix(fi, base, depth + 1), &path);
                 }
             }
             _ => {}
@@ -249,7 +235,7 @@ impl<'t> Cx<'t> {
             let src = f.text.as_str();
             let framework = ["gin-gonic/gin", "labstack/echo", "go-chi/chi", "gorilla/mux", "net/http"]
                 .into_iter()
-                .find(|p| self.imports[fi].values().any(|i| i.contains(p)))
+                .find(|p| self.packages.imports[fi].values().any(|i| i.contains(p)))
                 .map(|p| package_name(p).trim_start_matches("go-"))
                 .unwrap_or("net/http");
             walk(f.tree_root(), &mut |n| {
@@ -267,7 +253,13 @@ impl<'t> Cx<'t> {
                     },
                     _ => (None, &args[..]),
                 };
-                let [path, .., handler] = rest else { return };
+                // Echo takes `(path, handler, middleware...)`; gin `(path, middleware..., handler)`.
+                let handler = match (framework, rest) {
+                    ("echo", [_, h, ..]) => h,
+                    (_, [_, .., h]) => h,
+                    _ => return,
+                };
+                let path = &rest[0];
                 let Some(path) = string(*path, src).filter(|p| p.starts_with('/') || p.contains(" /")) else { return };
                 // Go 1.22 patterns: `"POST /items/{id}"`.
                 let (method, path) = match path.split_once(' ') {
@@ -304,7 +296,7 @@ impl<'t> Cx<'t> {
     fn jobs(&self, flow: &mut Flow) {
         for (fi, f) in self.files.iter().enumerate() {
             let src = f.text.as_str();
-            if !self.imports[fi].values().any(|p| p.contains("robfig/cron")) {
+            if !self.packages.imports[fi].values().any(|p| p.contains("robfig/cron")) {
                 continue;
             }
             walk(f.tree_root(), &mut |n| {

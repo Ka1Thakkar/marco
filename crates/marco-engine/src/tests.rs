@@ -3923,3 +3923,109 @@ func Load(e *gin.Engine, mux *http.ServeMux) {
     assert!(edge("api/jobs.go:StartJob", "model/job.go:Job.Start"), "a method of the receiver's type");
     assert!(g.edges.iter().any(|e| e.from.ends_with("model/job.go:Job.Start") && format!("{:?}", e.kind) == "Writes"));
 }
+
+#[test]
+fn go_root_packages_scoped_prefixes_and_handler_positions() {
+    let root = r#"
+package demo
+
+type Status string
+
+const (
+	Ready Status = "ready"
+	Done  Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+
+func Set(j *Job, s Status) {
+	j.Status = s
+}
+
+func Local(j *Job) {
+	Set(j, Ready)
+}
+
+func (j *Job) Finish() {
+	j.Status = Done
+}
+"#;
+    let worker = r#"
+package worker
+
+import d "example.com/demo"
+
+func Run(j *d.Job) {
+	d.Set(j, d.Done)
+}
+"#;
+    let routes = r#"
+package api
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/go-chi/chi/v5"
+	d "example.com/demo"
+)
+
+func finish(c *gin.Context) {
+	var j d.Job
+	j.Finish()
+}
+
+func other(w http.ResponseWriter, r *http.Request) {
+	var j d.Job
+	j.Finish()
+}
+
+func Register(r *gin.Engine, root, side chi.Router, mux *http.ServeMux) {
+	api := r.Group("/public")
+	{
+		api := r.Group("/private")
+		_ = api
+	}
+	api.GET("/items", finish)
+	root.Route("/v1", func(sub chi.Router) {
+		side.Get("/health", other)
+		sub.Get("/ping", other)
+	})
+	finish := other
+	mux.HandleFunc("/shadow", finish)
+}
+"#;
+    let echo = r#"
+package web
+
+import (
+	"github.com/labstack/echo/v4"
+	d "example.com/demo"
+)
+
+func handler(c echo.Context) error {
+	var j d.Job
+	j.Finish()
+	return nil
+}
+
+func middleware(next echo.HandlerFunc) echo.HandlerFunc { return next }
+
+func Register(e *echo.Echo) {
+	e.GET("/items", handler, middleware)
+}
+"#;
+    let g = index_sources(&[("status.go", root), ("worker/run.go", worker), ("api/routes.go", routes), ("web/routes.go", echo)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let set = m.transitions.iter().find(|t| t.trigger == "Set").expect("Set");
+    assert_eq!(set.to, vec!["ready".to_string(), "done".to_string()], "a caller importing a root package");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    for id in ["endpoint:http:GET /public/items", "endpoint:http:GET /health", "endpoint:http:GET /v1/ping"] {
+        assert!(ids.contains(&id), "{id}: {ids:?}");
+    }
+    assert!(!ids.iter().any(|i| i.ends_with("/shadow")), "a local function value is not the declaration of its name");
+    let serves = |from: &str, to: &str| g.edges.iter().any(|e| e.from == from && e.to.ends_with(to));
+    assert!(serves("endpoint:http:GET /items", "web/routes.go:handler"), "echo's handler comes before its middleware");
+}

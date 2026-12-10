@@ -447,6 +447,14 @@ The flow slice (`go/flow.rs`) reads:
 * robfig/cron `AddFunc` jobs
 * calls to functions of the same package, to `pkg.Func` through imports, and to methods of the receiver's type
 
+A second review found five more faults, now fixed:
+
+* **Root-package callers.** Callers of a package whose import path matches no directory, such as a module rooted at the repository, are matched by package name.
+* **Route prefixes.** Prefixes follow only the binding in scope, so they ignore inner-block declarations and closure assignments.
+* **chi `Route` prefixes.** A `Route` prefix applies only to the closure's own router.
+* **echo handlers.** Echo's handler is the argument after the path, and middleware follows it.
+* **Local function values.** A local function value is not linked to the declaration of its name.
+
 On woodpecker, 101 routes are found and 18 reach writes. They include pipeline create, restart, approve, decline and cancel. The goldens are unchanged.
 
 ### woodpecker: a Go golden from source review

@@ -37,8 +37,7 @@ const CALLERS: usize = 8;
 
 struct Index<'t> {
     files: &'t [SourceFile],
-    /// Per file: import name → import path.
-    imports: Vec<HashMap<String, String>>,
+    packages: Packages,
     /// Function name → calls of it: `Name(..)` or `x.Name(..)`.
     calls: HashMap<String, Vec<(usize, Node<'t>)>>,
     types: Vec<Type>,
@@ -92,9 +91,8 @@ impl<'t> Index<'t> {
         Some(out)
     }
 
-    /// Does `q`, as file `fi` imports it, name the directory of file `target`?
     fn reaches(&self, fi: usize, q: &str, target: usize) -> bool {
-        self.imports[fi].get(q).is_some_and(|path| import_reaches(path, dir(&self.files[target].rel)))
+        self.packages.reaches(fi, q, target)
     }
 
     /// Is a name, qualified by `q` or not, seen from file `fi`, declared in file `target`?
@@ -195,7 +193,7 @@ impl<'t> Index<'t> {
 /// in a block around `at`, and every conditional one after it. Declarations in blocks that do not
 /// enclose `at` are other variables, and so are assignments that follow them there. `None` when a
 /// closure assigns the name, since it may run at any time.
-fn bindings<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Vec<Node<'t>>> {
+pub(super) fn bindings<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Vec<Node<'t>>> {
     let Some(f) = function(at) else { return Some(Vec::new()) };
     let encloses = |b: Node| b.start_byte() <= at.start_byte() && at.end_byte() <= b.end_byte();
     // (statement, value, declares)
@@ -261,7 +259,7 @@ fn bindings<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Vec<Node<'t>>> {
 
 /// The function whose parameter (or receiver) `name` is, for a use at `n`: the nearest one that
 /// declares it, closures included.
-fn declaring_function<'t>(n: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
+pub(super) fn declaring_function<'t>(n: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if matches!(p.kind(), "function_declaration" | "method_declaration" | "func_literal") {
@@ -310,14 +308,8 @@ struct Found<'t> {
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
-    let mut ix = Index {
-        files,
-        imports: files.iter().map(imports).collect(),
-        calls: HashMap::new(),
-        types: Vec::new(),
-        by_name: HashMap::new(),
-        consts: HashMap::new(),
-    };
+    let mut ix =
+        Index { files, packages: Packages::new(files), calls: HashMap::new(), types: Vec::new(), by_name: HashMap::new(), consts: HashMap::new() };
     for (fi, f) in files.iter().enumerate() {
         let src = f.text.as_str();
         walk(f.tree_root(), &mut |n| {
@@ -931,9 +923,45 @@ fn params_of(list: Node, src: &str) -> Vec<String> {
         .collect()
 }
 
+/// Which repository directory each file's imports name.
+pub(super) struct Packages {
+    /// Per file: import name → import path.
+    pub(super) imports: Vec<HashMap<String, String>>,
+    dirs: Vec<String>,
+    names: Vec<Option<String>>,
+    all: BTreeSet<String>,
+}
+
+impl Packages {
+    pub(super) fn new(files: &[SourceFile]) -> Packages {
+        let dirs: Vec<String> = files.iter().map(|f| dir(&f.rel).to_string()).collect();
+        Packages {
+            imports: files.iter().map(imports).collect(),
+            all: dirs.iter().cloned().collect(),
+            dirs,
+            names: files.iter().map(package).collect(),
+        }
+    }
+
+    /// Does `q`, as file `fi` imports it, name the directory of file `target`? A path ending in
+    /// that directory does. So does a path whose package name is the target's when no directory
+    /// matches it, as for a module rooted at the repository or in a folder of another name.
+    pub(super) fn reaches(&self, fi: usize, q: &str, target: usize) -> bool {
+        let Some(path) = self.imports[fi].get(q) else { return false };
+        import_reaches(path, &self.dirs[target])
+            || self.names[target].as_deref() == Some(package_name(path)) && !self.all.iter().any(|d| import_reaches(path, d))
+    }
+}
+
+/// The package a file declares.
+fn package(f: &SourceFile) -> Option<String> {
+    let clause = named_children(f.tree_root()).into_iter().find(|c| c.kind() == "package_clause")?;
+    named_children(clause).into_iter().next().map(|n| text(n, f.text.as_str()).to_string())
+}
+
 /// A file's imports: the name each is used by (its alias, or its last path segment without a
 /// major-version suffix) → its path.
-pub(super) fn imports(f: &SourceFile) -> HashMap<String, String> {
+fn imports(f: &SourceFile) -> HashMap<String, String> {
     let src = f.text.as_str();
     let mut out = HashMap::new();
     walk(f.tree_root(), &mut |n| {
@@ -957,7 +985,7 @@ pub(super) fn package_name(path: &str) -> &str {
 
 /// Can an import path name a repository directory? It must end with the directory, or with its
 /// trailing segments when the module sits below the repository root.
-pub(super) fn import_reaches(path: &str, dir: &str) -> bool {
+fn import_reaches(path: &str, dir: &str) -> bool {
     if dir.is_empty() {
         return false;
     }
