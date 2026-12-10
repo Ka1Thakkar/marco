@@ -243,6 +243,14 @@ it("leaves ties to later passes and pairs a machine that lost its writes", () =>
   );
   expect(tie).toHaveLength(2);
   expect(tie.find((m) => m.transitions.some((t) => t.trigger === "a"))?.base?.transitions[0].trigger).toBe("a");
+  const tied = (order: number[]) => {
+    const heads = [declared("x", ["shared.ts"]), declared("y", ["shared.ts"])];
+    return cmp([declared("a", ["shared.ts", "a.ts"]), declared("b", ["shared.ts", "b.ts"])], order.map((i) => heads[i]))
+      .filter((m) => m.base && m.head)
+      .map((m) => m.head!.transitions[0].trigger + "=" + m.base!.transitions[0].trigger);
+  };
+  expect(tied([0, 1])).toEqual([]);
+  expect(tied([1, 0])).toEqual([]);
   const lost = cmp([declared("a", ["a.ts"]), declared("b", ["b.ts"])], [declared("a", [], ["gone"]), declared("b", ["b.ts"])]);
   expect(lost).toHaveLength(2);
   expect(lost.every((m) => m.diff !== "add" && m.diff !== "rem")).toBe(true);

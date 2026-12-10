@@ -223,8 +223,9 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
         if (
           !H.has(bn) &&
           sig(bm) === sig(hm) &&
-          // Same-named machines in different files are different machines.
-          !(origin(bm) === origin(hm) && bm.where && hm.where && bm.where !== hm.where) &&
+          // Same-named machines with files were paired above or left as a tie;
+          // matching states would only pick one by order. Fileless ones still pair here.
+          !(origin(bm) === origin(hm) && bm.where && hm.where) &&
           ![...renamed.values()].includes(bn)
         ) {
           renamed.set(hn, bn);
