@@ -2591,3 +2591,80 @@ def fail(names) -> str:
     let ship = &updates(orders)[0];
     assert_eq!((ship.trigger.as_str(), ship.from.clone(), ship.to.clone()), ("ship", v(&["paid"]), v(&["shipped"])));
 }
+
+#[test]
+fn sql_parameters_take_the_values_their_runs_pass() {
+    let plans = r#"
+export function insertRetryJob (schema: string, table: string): string {
+  return `INSERT INTO ${schema}.job (id, state) VALUES ($1, $2) ON CONFLICT DO NOTHING`
+}
+export function moveJob (schema: string): string {
+  return `UPDATE ${schema}.job SET state = $3 WHERE id = $1 AND state = $2`
+}
+"#;
+    let manager = r#"
+import * as plans from './plans'
+import { STATES } from './states'
+export class Manager {
+  async fail (job, canRetry) {
+    const insertSql = plans.insertRetryJob(this.schema, table)
+    if (canRetry) {
+      await tx.executeSql(insertSql, [job.id, 'retry'])
+    } else {
+      await tx.executeSql(insertSql, [job.id, STATES.failed])
+    }
+  }
+  async start (id) { return this.move(id, STATES.created, 'active') }
+  async finish (id) { return this.move(id, 'active', STATES.done) }
+  async move (id, from, to) {
+    return this.db.query(plans.moveJob(this.schema), [id, from, to])
+  }
+}
+"#;
+    let states = "export const STATES = { created: 'created', failed: 'failed', done: 'done' }";
+    let g = index_sources(&[("src/plans.ts", plans), ("src/manager.ts", manager), ("src/states.ts", states)], &[]).unwrap();
+    let m = machine(&g, "job.state");
+    let t = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone()));
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("insertRetryJob"), Some((v(&[]), v(&["failed", "retry"]))), "{:#?}", m.transitions);
+    assert_eq!(t("moveJob"), Some((v(&["active", "created"]), v(&["active", "done"]))), "a caller's arguments, through a parameter");
+}
+
+#[test]
+fn sql_parameters_follow_prepared_statements_and_stop_where_unknown() {
+    let jobs = r#"
+export function finish(db) { db.prepare("UPDATE jobs SET status = ? WHERE id = ?").run('done', 1) }
+export function start(db) {
+  const stmt = db.prepare("UPDATE jobs SET status = ? WHERE id = ? AND status = 'ready'")
+  stmt.run('active', 2)
+}
+export function fail(db, prefix) {
+  const to = 'failed'
+  db.run("UPDATE jobs SET status = ? WHERE status = 'active'", ...prefix, to)
+}
+export function ship(db) {
+  let sql = "UPDATE jobs SET status = $1 WHERE status = 'done'"
+  sql = "UPDATE orders SET status = $1 WHERE status = 'paid'"
+  db.query(sql, ['shipped'])
+}
+export function archive(db, from) { db.query("UPDATE jobs SET status = 'archived' WHERE status <> $1", [from]) }
+export function archiveReady(db) { archive(db, 'ready') }
+export function archiveActive(db) { archive(db, 'active') }
+"#;
+    let g = index_sources(&[("src/jobs.ts", jobs)], &[]).unwrap();
+    let m = machine(&g, "jobs.status");
+    let t = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone()));
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t("finish").map(|t| t.1), Some(v(&["done"])), "prepare(...).run binds: {:#?}", m.transitions);
+    assert_eq!(t("start"), Some((v(&["ready"]), v(&["active"]))), "a prepared statement kept in a variable");
+    assert!(
+        t("fail").is_some_and(|(_, to)| to.contains(&"*".to_string())),
+        "a spread leaves later positions unknown: {:?}",
+        m.transitions.iter().map(|t| (&t.trigger, &t.from, &t.to)).collect::<Vec<_>>()
+    );
+    assert!(t("ship").is_none_or(|(_, to)| !to.contains(&"shipped".to_string())), "a reassigned variable no longer runs the jobs update");
+    assert!(
+        t("archive").is_some_and(|(from, _)| from.contains(&"ready".to_string()) || from == v(&["*"])),
+        "<> $1 bound to two values excludes neither"
+    );
+}

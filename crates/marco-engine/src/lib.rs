@@ -119,11 +119,12 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     defaults::apply(&ws.files, &facts, &mut domains);
     domains.extend(lang_domains);
+    lap("writes");
     // A column a schema or model already declares keeps that machine; its raw SQL is not a second one.
     let sql_domains = sql::domains(&ws.files, &facts, &ws.langs, &ws.sql);
     let named: BTreeSet<String> = domains.iter().map(|d| d.name.to_ascii_lowercase()).collect();
     domains.extend(sql_domains.into_iter().filter(|d| !named.contains(&d.name.to_ascii_lowercase())));
-    lap("writes");
+    lap("sql");
     shape::attach_shapes(&ws.files, &mut domains);
     lap("shapes");
     domains.extend(explicit::explicit_machines(&ws.files, &facts));

@@ -7,6 +7,7 @@
 mod parse;
 mod render;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marco_graph::{Confidence, FromSource, Location, WriteKind};
@@ -19,7 +20,7 @@ use crate::recognize::Facts;
 use crate::source::{SourceFile, TextFile};
 use crate::syntax::{one_line, text, walk};
 use parse::{Prior, base_name, is_placeholder};
-use render::{Renderer, Text, is_string};
+use render::{Consts, Renderer, Text, enclosing_function, function_name, is_arguments, is_list, is_string, params, positional};
 
 /// What a column's writes in one place add up to, across the ways the statement is built.
 struct Site {
@@ -32,8 +33,13 @@ struct Site {
     column: String,
     kind: parse::WriteKind,
     literals: BTreeSet<String>,
+    /// Values bound to written parameters by the code that runs the statement.
+    bound: BTreeSet<String>,
     dynamic: bool,
-    priors: Vec<Prior>,
+    /// Parameters written, with the statement root that binds them.
+    params: Vec<(usize, String)>,
+    /// What the rows were before, with the root whose parameters bind them.
+    priors: Vec<(usize, Prior)>,
 }
 
 /// One file's text and how to name the code at a byte.
@@ -53,25 +59,223 @@ fn sql_like(s: &str) -> bool {
         || (words.contains(&"update") && words.contains(&"set"))
 }
 
-/// The rendered SQL strings in a parsed source file.
-fn strings(file: &SourceFile) -> Vec<Text> {
-    let src = file.text.as_str();
-    if !sql_like(src) {
+/// The outermost expressions that build SQL strings in a file.
+fn tops<'a>(r: &Renderer<'a>) -> Vec<Node<'a>> {
+    if !sql_like(r.src) {
         return Vec::new();
     }
-    let root = file.tree_root();
-    let r = Renderer::new(root, src);
     let mut tops: BTreeMap<(usize, usize), Node> = BTreeMap::new();
-    walk(root, &mut |n| {
-        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, src)) {
+    walk(r.root, &mut |n| {
+        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, r.src)) {
             let top = r.top(n);
             tops.insert((top.start_byte(), top.end_byte()), top);
         }
     });
     // A top inside another top is rendered as part of it.
     let ranges: Vec<(usize, usize)> = tops.keys().copied().collect();
-    tops.into_iter().filter(|((s, e), _)| !ranges.iter().any(|(a, b)| a <= s && e <= b && (a, b) != (s, e))).flat_map(|(_, n)| r.render(n)).collect()
+    tops.into_iter().filter(|((s, e), _)| !ranges.iter().any(|(a, b)| a <= s && e <= b && (a, b) != (s, e))).map(|(_, n)| n).collect()
 }
+
+/// A parsed code file with its renderer.
+struct Unit<'a> {
+    file: &'a SourceFile,
+    r: Renderer<'a>,
+    /// Entry names, for TypeScript files.
+    entries: Option<BTreeMap<(usize, usize), String>>,
+}
+
+/// Calls across the workspace by callee name: (unit, call).
+type Calls<'a> = HashMap<&'a str, Vec<(usize, Node<'a>)>>;
+
+/// A name called from more places than this is too common to follow by name alone.
+const CALLERS: usize = 24;
+
+/// A call that runs a statement: its arguments after `after` bind the parameters.
+struct Run<'a> {
+    unit: usize,
+    call: Node<'a>,
+    after: usize,
+}
+
+/// The calls that run the statement `n` builds: it is passed to one (`db.query(sql, [...])`,
+/// `prepare(sql).run(...)`), kept in a variable that is, or returned by a function whose
+/// callers do the same.
+fn runs<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth: usize, out: &mut Vec<Run<'a>>) {
+    if depth > 3 || out.len() > 64 {
+        return;
+    }
+    let r = &units[ui].r;
+    // Widen the statement's own string to the whole expression; a later node (a variable's
+    // use, a call) is already what runs or holds it.
+    let mut n = if depth == 0 { r.top(n) } else { n };
+    let mut parent = n.parent();
+    while let Some(p) = parent.filter(|p| {
+        matches!(p.kind(), "parenthesized_expression" | "await_expression" | "as_expression" | "non_null_expression" | "satisfies_expression")
+    }) {
+        n = p;
+        parent = p.parent();
+    }
+    let Some(p) = parent else { return };
+    match p.kind() {
+        k if is_arguments(k) => {
+            if let Some(call) = p.parent() {
+                // `db.prepare(sql)` builds a statement: what runs it is what the result reaches.
+                if callee(call, r.src).is_some_and(|c| PREPARE.contains(&c)) {
+                    let method = call
+                        .parent()
+                        .filter(|m| matches!(m.kind(), "member_expression" | "attribute") && m.child_by_field_name("object") == Some(call));
+                    match method.and_then(|m| m.parent()).filter(|c| matches!(c.kind(), "call_expression" | "call")) {
+                        Some(run) => out.push(Run { unit: ui, call: run, after: 0 }),
+                        None => runs(units, calls, ui, call, depth + 1, out),
+                    }
+                    return;
+                }
+                let args: Vec<Node> = named_args(call);
+                let at = args.iter().position(|a| *a == n).map_or(0, |i| i + 1);
+                out.push(Run { unit: ui, call, after: at });
+            }
+        }
+        "member_expression" | "attribute" if p.child_by_field_name("object") == Some(n) => {
+            if let Some(call) = p.parent().filter(|c| matches!(c.kind(), "call_expression" | "call")) {
+                out.push(Run { unit: ui, call, after: 0 });
+            }
+        }
+        "variable_declarator" | "assignment" | "assignment_expression" => {
+            let Some(name) = p.child_by_field_name("name").or_else(|| p.child_by_field_name("left")).filter(|x| x.kind() == "identifier") else {
+                return;
+            };
+            let name = text(name, r.src);
+            let scope = enclosing_function(p).unwrap_or(r.root);
+            // The variable holds this statement until it is assigned again.
+            let mut until = usize::MAX;
+            walk(scope, &mut |x| {
+                if matches!(x.kind(), "assignment" | "assignment_expression")
+                    && x.start_byte() >= p.end_byte()
+                    && x.child_by_field_name("left").is_some_and(|l| text(l, r.src) == name)
+                {
+                    until = until.min(x.start_byte());
+                }
+            });
+            let mut uses = Vec::new();
+            walk(scope, &mut |x| {
+                if x.kind() == "identifier" && x.start_byte() >= p.end_byte() && x.start_byte() < until && text(x, r.src) == name {
+                    uses.push(x);
+                }
+            });
+            for u in uses {
+                runs(units, calls, ui, u, depth + 1, out);
+            }
+        }
+        "return_statement" | "arrow_function" => {
+            let Some(name) = enclosing_function(n).and_then(|f| function_name(f, r.src)) else { return };
+            let callers = calls.get(name).map(Vec::as_slice).unwrap_or_default();
+            if callers.len() <= CALLERS {
+                for &(uj, call) in callers {
+                    runs(units, calls, uj, call, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Calls that build a prepared statement rather than run it.
+const PREPARE: &[&str] = &["prepare", "prepareStatement", "prepare_cached"];
+
+/// The name a call calls: `f` in `f(...)`, `m` in `x.m(...)`.
+fn callee<'a>(call: Node, src: &'a str) -> Option<&'a str> {
+    let f = call.child_by_field_name("function")?;
+    let name = match f.kind() {
+        "member_expression" => f.child_by_field_name("property")?,
+        "attribute" => f.child_by_field_name("attribute")?,
+        _ => f,
+    };
+    Some(text(name, src))
+}
+
+fn named_args(call: Node) -> Vec<Node> {
+    call.child_by_field_name("arguments")
+        .map(crate::syntax::named_children)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.kind() != "comment")
+        .collect()
+}
+
+/// The parameter each argument of a run binds: a list binds `1`, `2`, ...; an object or dict
+/// binds by key; plain arguments bind by position and keyword.
+fn arguments<'a>(run: &Run<'a>, src: &str) -> Vec<(String, Node<'a>)> {
+    let args = named_args(run.call);
+    let rest = &args[run.after.min(args.len())..];
+    match rest.first() {
+        Some(list) if is_list(list.kind()) => crate::syntax::named_children(*list)
+            .into_iter()
+            .filter(|c| c.kind() != "comment")
+            .enumerate()
+            .map(|(i, e)| ((i + 1).to_string(), e))
+            .collect(),
+        Some(object) if matches!(object.kind(), "object" | "dictionary") => crate::syntax::named_children(*object)
+            .into_iter()
+            .filter_map(|p| match p.kind() {
+                "pair" => Some((
+                    text(p.child_by_field_name("key")?, src).trim_matches(|c| c == '"' || c == '\'').to_string(),
+                    p.child_by_field_name("value")?,
+                )),
+                "shorthand_property_identifier" => Some((text(p, src).to_string(), p)),
+                _ => None,
+            })
+            .collect(),
+        _ => {
+            // After a spread the positions are unknown, so later plain arguments bind nothing.
+            let mut position = Some(0);
+            rest.iter()
+                .filter_map(|a| match a.kind() {
+                    "keyword_argument" => Some((text(a.child_by_field_name("name")?, src).to_string(), a.child_by_field_name("value")?)),
+                    "list_splat" | "dictionary_splat" | "spread_element" => {
+                        position = None;
+                        None
+                    }
+                    _ => {
+                        let at = position.as_mut()?;
+                        *at += 1;
+                        Some((at.to_string(), *a))
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+/// The literal values an expression may take: rendered in its file, or, for a parameter of the
+/// enclosing function, what that function's callers pass. `None` when some value is unknown.
+fn values<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth: usize) -> Option<BTreeSet<String>> {
+    let r = &units[ui].r;
+    let texts = if n.kind() == "shorthand_property_identifier" { Vec::new() } else { r.render(n) };
+    // A state is a short word: anything else is not a value we read.
+    let word = |s: &str| !s.is_empty() && s.len() <= 64 && !s.contains(['{', ' ', '\n', '\t']);
+    if !texts.is_empty() && texts.iter().all(|t| word(&t.s)) {
+        return Some(texts.into_iter().map(|t| t.s).collect());
+    }
+    if depth >= 2 || !matches!(n.kind(), "identifier" | "shorthand_property_identifier") {
+        return None;
+    }
+    let f = enclosing_function(n)?;
+    let index = params(f, r.src).iter().position(|p| *p == text(n, r.src))?;
+    let callers = calls.get(function_name(f, r.src)?)?;
+    if callers.is_empty() || callers.len() > CALLERS {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    for &(uj, call) in callers {
+        out.extend(values(units, calls, uj, positional(call, index)?, depth + 1)?);
+    }
+    Some(out)
+}
+
+/// What each run of a statement binds its parameters to.
+type Binding = HashMap<String, Option<BTreeSet<String>>>;
+/// A statement root: its source, the code node it was rendered from (unit, node), and its texts.
+type Root<'a> = (usize, Option<(usize, Node<'a>)>, Vec<Text>);
 
 /// The 1-based line and column of a byte.
 fn location(rel: &str, text: &str, byte: usize) -> Location {
@@ -154,31 +358,63 @@ fn state_like(column: &str) -> bool {
 }
 
 pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], sql: &[TextFile]) -> Vec<Domain> {
-    // Each source with its rendered statements.
-    let mut sources: Vec<(Source, Vec<Text>)> = Vec::new();
-    for (fi, f) in files.iter().enumerate().filter(|(_, f)| !skipped(&f.rel)) {
-        let texts = strings(f);
-        if !texts.is_empty() {
-            sources.push((Source { rel: &f.rel, text: &f.text, trigger: code_trigger(f, Some(facts.entries_for(fi))) }, texts));
+    let code: Vec<(&SourceFile, Option<usize>)> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f, Some(i)))
+        .chain(langs.iter().flat_map(|l| &l.sources).map(|f| (f, None)))
+        .filter(|(f, _)| !skipped(&f.rel))
+        .collect();
+    // Constants any file may name; a name two files give different values is left out.
+    let consts: OnceCell<Consts> = OnceCell::new();
+    let units: Vec<Unit> = code
+        .iter()
+        .map(|&(f, fi)| Unit { file: f, r: Renderer::new(f.tree_root(), &f.text, &consts), entries: fi.map(|i| facts.entries_for(i)) })
+        .collect();
+    let mut all: HashMap<String, Option<String>> = HashMap::new();
+    for u in &units {
+        for (k, v) in u.r.constants() {
+            all.entry(k)
+                .and_modify(|old| {
+                    if old.as_ref() != Some(&v) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(v));
         }
     }
-    for f in langs.iter().flat_map(|l| &l.sources).filter(|f| !skipped(&f.rel)) {
-        let texts = strings(f);
-        if !texts.is_empty() {
-            sources.push((Source { rel: &f.rel, text: &f.text, trigger: code_trigger(f, None) }, texts));
+    let _ = consts.set(all.into_iter().filter_map(|(k, v)| Some((k, v?))).collect());
+    let mut calls: Calls = HashMap::new();
+    for (ui, u) in units.iter().enumerate() {
+        for (name, list) in &u.r.calls {
+            calls.entry(name).or_default().extend(list.iter().map(|c| (ui, *c)));
         }
     }
-    for f in sql.iter().filter(|f| !skipped(&f.rel)) {
-        if sql_like(&f.text) {
-            sources.push((Source { rel: &f.rel, text: &f.text, trigger: sql_trigger(f) }, vec![Text { s: f.text.clone(), spans: vec![(0, 0)] }]));
+
+    // Each source with its rendered statements, and the code each statement root is.
+    let mut sources: Vec<Source> = Vec::new();
+    let mut roots: Vec<Root> = Vec::new();
+    for (ui, u) in units.iter().enumerate() {
+        let tops = tops(&u.r);
+        if tops.is_empty() {
+            continue;
         }
+        sources.push(Source { rel: &u.file.rel, text: &u.file.text, trigger: code_trigger(u.file, u.entries.clone()) });
+        for top in tops {
+            roots.push((sources.len() - 1, Some((ui, top)), u.r.render(top)));
+        }
+    }
+    for f in sql.iter().filter(|f| !skipped(&f.rel) && sql_like(&f.text)) {
+        sources.push(Source { rel: &f.rel, text: &f.text, trigger: sql_trigger(f) });
+        roots.push((sources.len() - 1, None, vec![Text { s: f.text.clone(), spans: vec![(0, 0)] }]));
     }
 
     let mut sites: BTreeMap<(String, usize, String), Site> = BTreeMap::new();
     let mut enums: HashMap<String, (Vec<String>, Location)> = HashMap::new();
     // (table as written, column) → definitions.
     let mut columns: BTreeMap<(String, String), Vec<(parse::Column, Location)>> = BTreeMap::new();
-    for (source, texts) in &sources {
+    for (ri, (si, _, texts)) in roots.iter().enumerate() {
+        let source = &sources[*si];
         for t in texts {
             let read = parse::read(&t.s);
             for (name, labels, at) in read.ddl.enums {
@@ -204,7 +440,9 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     column: w.column.clone(),
                     kind: w.kind.clone(),
                     literals: BTreeSet::new(),
+                    bound: BTreeSet::new(),
                     dynamic: false,
+                    params: Vec::new(),
                     priors: Vec::new(),
                 });
                 if w.kind == parse::WriteKind::Update {
@@ -212,14 +450,54 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 }
                 site.literals.extend(w.value.literals);
                 site.dynamic |= w.value.dynamic;
+                site.params.extend(w.value.params.into_iter().map(|p| (ri, p)));
                 // Rows picked from a source this text does not define (a CTE from branches that
                 // never go together, a helper that could not be followed) may well be narrowed: an
                 // unnarrowed prior there says nothing. With no prior left, the write is from `*`.
                 if !(w.prior == Prior::Any && w.reads.iter().any(|n| base_name(n) != base_name(&w.table))) {
-                    site.priors.push(w.prior);
+                    site.priors.push((ri, w.prior));
                 }
             }
         }
+    }
+
+    // Parameters take the values the code that runs the statement passes.
+    let mut bindings: HashMap<usize, Vec<Binding>> = HashMap::new();
+    for site in sites.values() {
+        for &ri in site.params.iter().map(|(r, _)| r).chain(site.priors.iter().filter(|(_, p)| parse::has_param(p)).map(|(r, _)| r)) {
+            bindings.entry(ri).or_insert_with(|| {
+                let Some((ui, top)) = roots[ri].1 else { return Vec::new() };
+                let mut found = Vec::new();
+                runs(&units, &calls, ui, top, 0, &mut found);
+                found
+                    .iter()
+                    .map(|run| arguments(run, units[run.unit].r.src).into_iter().map(|(k, n)| (k, values(&units, &calls, run.unit, n, 0))).collect())
+                    .collect()
+            });
+        }
+    }
+    let none: Vec<Binding> = Vec::new();
+    for site in sites.values_mut() {
+        for (ri, key) in std::mem::take(&mut site.params) {
+            let runs = bindings.get(&ri).unwrap_or(&none);
+            site.dynamic |= runs.is_empty();
+            for b in runs {
+                match b.get(&key) {
+                    Some(Some(v)) => site.bound.extend(v.iter().cloned()),
+                    _ => site.dynamic = true,
+                }
+            }
+        }
+        site.priors = std::mem::take(&mut site.priors)
+            .into_iter()
+            .flat_map(|(ri, p)| {
+                let runs = bindings.get(&ri).filter(|b| !b.is_empty() && parse::has_param(&p));
+                match runs {
+                    None => vec![(ri, parse::bind(&p, &|_| None))],
+                    Some(runs) => runs.iter().map(|b| (ri, parse::bind(&p, &|k| b.get(k).cloned().flatten()))).collect(),
+                }
+            })
+            .collect();
     }
 
     // A table named by a placeholder (`{schema}.{table}`) is the one declared table with that column.
@@ -271,8 +549,8 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
         let defaults: Vec<String> = defs.iter().filter_map(|(d, _)| d.default.clone()).collect();
         found.extend(defaults.iter().cloned());
         for s in &sites {
-            found.extend(s.literals.iter().cloned());
-            s.priors.iter().for_each(|p| parse::tested(p, &mut found));
+            found.extend(s.literals.iter().chain(&s.bound).cloned());
+            s.priors.iter().for_each(|(_, p)| parse::tested(p, &mut found));
         }
         for v in &found {
             add(v, &mut values);
@@ -289,18 +567,20 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
         sites.sort_by(|a, b| (&a.file, a.byte).cmp(&(&b.file, b.byte)));
         for s in &sites {
             // `*`: some branch writes a value that is not a literal (a parameter, another column).
-            let mut to: Vec<String> = s.literals.iter().cloned().collect();
+            let mut to: Vec<String> = s.literals.union(&s.bound).cloned().collect();
             if s.dynamic || to.is_empty() {
                 to.push("*".into());
             }
             let creates = s.kind == parse::WriteKind::Insert;
+            // A new record starts at a literal the statement writes. A value the caller binds on
+            // insert usually carries an existing record's state over (a restore, a re-insert).
             if creates {
                 initial.extend(s.literals.iter().cloned());
             }
             let allowed: Option<BTreeSet<String>> = if creates {
                 Some(BTreeSet::new())
             } else {
-                s.priors.iter().map(|p| parse::allowed(p, &values, ordered)).try_fold(BTreeSet::new(), |mut acc, a| {
+                s.priors.iter().map(|(_, p)| parse::allowed(p, &values, ordered)).try_fold(BTreeSet::new(), |mut acc, a| {
                     acc.extend(a?);
                     Some(acc)
                 })
@@ -345,7 +625,10 @@ mod tests {
     use super::*;
 
     fn rendered(rel: &str, src: &str) -> Vec<String> {
-        strings(&SourceFile::parse(rel, src.to_string())).into_iter().map(|t| t.s).collect()
+        let file = SourceFile::parse(rel, src.to_string());
+        let consts = OnceCell::new();
+        let r = Renderer::new(file.tree_root(), &file.text, &consts);
+        tops(&r).into_iter().flat_map(|n| r.render(n)).map(|t| t.s).collect()
     }
 
     #[test]

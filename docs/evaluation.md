@@ -227,6 +227,21 @@ States come from the column's enum type, its `CHECK` list, and the values writte
 
 The TypeScript type tier (`--types`) does not change these scores: the golden machines are attributed correctly without it.
 
+**Parameters.** A statement's bind parameters (`$1`, `?`, `%s`, `:name`, `%(name)s`) now take the values that the calls running it pass. marco follows the statement to those calls through four routes:
+
+* passed as an argument (`executeSql(sql, [...])`)
+* the receiver of a method, or the statement a `prepare(sql)` builds (`prepare(sql).run(...)`)
+* stored in a variable that a later call uses, until the variable is assigned again
+* returned from a function, which leads to that function's callers, up to three levels and 24 callers
+
+A list argument binds `$1…$n` or `?`/`%s` in order. An object or dict binds by key. Other calls bind positional and keyword arguments; after a spread (`...rest`, `*args`) positions are unknown. A `<> $1` test whose callers pass several values excludes none of them.
+
+A value counts when it renders to one word: a literal, or a module, class or enum string constant from anywhere in the project (constants that disagree are dropped). A value that is a parameter of the enclosing function is taken from that function's callers, one level up.
+
+A bound value joins the written states. A `WHERE` test on a parameter becomes a prior state, bound separately for each call. A parameter left unresolved makes the write dynamic. Initial states still come only from literals, since an insert's bound value usually carries an existing record's state over.
+
+pg-boss transitions rise from 83.33% / 83.33% to 91.67% / 91.67%, and triggers from 84.62% to 92.31%. `insertRetryJob` now writes `retry` or `failed`, and `moveJob` moves `active` and `created` to the states its callers pass. The remaining miss is `sendScheduledJobs`'s `completed`, which arrives inside a `json_to_recordset` payload. The other twelve goldens are unchanged. On medusa the SQL pass takes about 0.4 s.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

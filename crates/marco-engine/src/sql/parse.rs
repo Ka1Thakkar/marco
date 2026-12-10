@@ -43,6 +43,8 @@ pub(super) fn lex(s: &str) -> Vec<Tok> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    // `?` and `%s` are numbered by position, as `$n` is.
+    let mut ordinal = 0;
     let push = |out: &mut Vec<Tok>, kind, text: String, at| out.push(Tok { kind, text, at });
     while i < b.len() {
         let c = b[i];
@@ -113,7 +115,7 @@ pub(super) fn lex(s: &str) -> Vec<Tok> {
                     j += 1;
                 }
                 if j > i + 1 {
-                    push(&mut out, K::Param, s[i..j].to_string(), at);
+                    push(&mut out, K::Param, s[i + 1..j].to_string(), at);
                     i = j;
                     continue;
                 }
@@ -134,11 +136,19 @@ pub(super) fn lex(s: &str) -> Vec<Tok> {
                     j += 1;
                 }
                 j += 1;
-                push(&mut out, K::Param, s[i..j.min(b.len())].to_string(), at);
+                let key = match s.get(i + 2..j.min(b.len()).saturating_sub(2)) {
+                    Some(name) if b[i + 1] == b'(' => name.to_string(),
+                    _ => {
+                        ordinal += 1;
+                        ordinal.to_string()
+                    }
+                };
+                push(&mut out, K::Param, key, at);
                 i = j;
             }
             b'?' => {
-                push(&mut out, K::Param, "?".into(), i);
+                ordinal += 1;
+                push(&mut out, K::Param, ordinal.to_string(), i);
                 i += 1;
             }
             b':' if b.get(i + 1) == Some(&b':') => {
@@ -151,7 +161,7 @@ pub(super) fn lex(s: &str) -> Vec<Tok> {
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
                     j += 1;
                 }
-                push(&mut out, K::Param, s[i..j].to_string(), at);
+                push(&mut out, K::Param, s[i + 1..j].to_string(), at);
                 i = j;
             }
             b'(' | b'[' => {
@@ -207,8 +217,10 @@ pub(super) fn lex(s: &str) -> Vec<Tok> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Value {
     pub literals: BTreeSet<String>,
-    /// Some branch is not a literal (a parameter, another column).
+    /// Some branch is neither a literal nor a parameter (another column, an expression).
     pub dynamic: bool,
+    /// The statement parameters some branch writes (`$2` → `2`, `:status` → `status`).
+    pub params: BTreeSet<String>,
 }
 
 /// A test on the state column in a `WHERE`.
@@ -218,6 +230,8 @@ pub(super) enum Test {
     NotIn(BTreeSet<String>),
     /// `state < 'active'`: an order comparison, meaningful for an enum.
     Order(String, String),
+    /// `state = $2` (or `<>` when negated): a parameter the caller binds.
+    Param(String, bool),
 }
 
 /// What a query says about the prior state: tests that must all hold, or a
@@ -421,6 +435,19 @@ fn literal(t: &[Tok], a: usize, b: usize) -> Option<String> {
     Some(x.text.clone())
 }
 
+/// A statement parameter with any casts: `$2::job_state`.
+fn param(t: &[Tok], a: usize, b: usize) -> Option<String> {
+    let x = t.get(a).filter(|x| x.kind == K::Param)?;
+    let mut i = a + 1;
+    while i < b {
+        if !t[i].op("::") {
+            return None;
+        }
+        i = name_at(t, i + 1)?.1;
+    }
+    Some(x.text.clone())
+}
+
 impl Reader<'_> {
     fn new(t: &[Tok]) -> Reader<'_> {
         let mut ctes = HashMap::new();
@@ -588,6 +615,13 @@ impl Reader<'_> {
                 _ => None,
             };
         }
+        if let Some(p) = param(t, rhs, e) {
+            return match op {
+                "=" => Some(Test::Param(p, false)),
+                "<>" | "!=" => Some(Test::Param(p, true)),
+                _ => None,
+            };
+        }
         let value = literal(t, rhs, e)?;
         Some(match op {
             "=" => Test::In(BTreeSet::from([value])),
@@ -619,7 +653,10 @@ impl Reader<'_> {
         // `'x' AS state` in a select list
         let b = (a..b).find(|&i| t[i].is("as") && split(t, a, i, |_| false).len() == 1 && depth_at(t, a, i) == 0).unwrap_or(b);
         if let Some(v) = literal(t, a, b) {
-            return Value { literals: BTreeSet::from([v]), dynamic: false };
+            return Value { literals: BTreeSet::from([v]), ..Value::default() };
+        }
+        if let Some(p) = param(t, a, b) {
+            return Value { params: BTreeSet::from([p]), ..Value::default() };
         }
         let Some(head) = t.get(a) else { return Value { dynamic: true, ..Value::default() } };
         if head.is("case") {
@@ -632,6 +669,7 @@ impl Reader<'_> {
                         (i + 1..end).find(|&j| depth_at(t, i + 1, j) == 0 && (t[j].is("when") || t[j].is("else") || t[j].is("end"))).unwrap_or(end);
                     let v = self.value(i + 1, stop);
                     out.literals.extend(v.literals);
+                    out.params.extend(v.params);
                     out.dynamic |= v.dynamic;
                     i = stop;
                 } else {
@@ -651,8 +689,9 @@ impl Reader<'_> {
             for (s, e) in split(t, a + 2, close, |x| x.kind == K::Comma) {
                 let v = self.value(s, e);
                 out.literals.extend(v.literals);
+                out.params.extend(v.params);
             }
-            out.dynamic = out.literals.is_empty();
+            out.dynamic = out.literals.is_empty() && out.params.is_empty();
             return out;
         }
         Value { dynamic: true, ..Value::default() }
@@ -879,6 +918,7 @@ impl Reader<'_> {
                 if let Some(&(s, e)) = row.get(ci) {
                     let v = self.value(s, e);
                     value.literals.extend(v.literals);
+                    value.params.extend(v.params);
                     value.dynamic |= v.dynamic;
                 }
             }
@@ -1139,6 +1179,7 @@ pub(super) fn allowed(prior: &Prior, states: &[String], ordered: bool) -> Option
                 let these: BTreeSet<String> = match test {
                     Test::In(v) => v.clone(),
                     Test::NotIn(v) => states.iter().filter(|s| !v.contains(*s)).cloned().collect(),
+                    Test::Param(..) => continue,
                     Test::Order(op, v) => {
                         if !ordered {
                             continue;
@@ -1174,6 +1215,39 @@ pub(super) fn allowed(prior: &Prior, states: &[String], ordered: bool) -> Option
     }
 }
 
+/// The prior with its parameter tests bound: to the values a caller passes,
+/// or dropped (they narrow nothing) when the value is not known.
+pub(super) fn bind(prior: &Prior, value: &dyn Fn(&str) -> Option<BTreeSet<String>>) -> Prior {
+    match prior {
+        Prior::Any => Prior::Any,
+        Prior::AnyOf(xs) => any_of(xs.iter().map(|x| bind(x, value)).collect()),
+        Prior::All(tests) => {
+            let tests: Vec<Test> = tests
+                .iter()
+                .filter_map(|t| match t {
+                    // Each run tests one value: `<> $1` bound to several leaves every state possible.
+                    Test::Param(p, negated) => value(p).and_then(|v| match negated {
+                        false => Some(Test::In(v)),
+                        true if v.len() == 1 => Some(Test::NotIn(v)),
+                        true => None,
+                    }),
+                    t => Some(t.clone()),
+                })
+                .collect();
+            if tests.is_empty() { Prior::Any } else { Prior::All(tests) }
+        }
+    }
+}
+
+/// Does the prior test a parameter?
+pub(super) fn has_param(prior: &Prior) -> bool {
+    match prior {
+        Prior::Any => false,
+        Prior::All(tests) => tests.iter().any(|t| matches!(t, Test::Param(..))),
+        Prior::AnyOf(xs) => xs.iter().any(has_param),
+    }
+}
+
 /// Every literal a prior tests, for the column's states.
 pub(super) fn tested(prior: &Prior, out: &mut BTreeSet<String>) {
     match prior {
@@ -1185,6 +1259,7 @@ pub(super) fn tested(prior: &Prior, out: &mut BTreeSet<String>) {
                     Test::Order(_, v) => {
                         out.insert(v.clone());
                     }
+                    Test::Param(..) => {}
                 }
             }
         }
@@ -1262,6 +1337,25 @@ mod tests {
     }
 
     #[test]
+    fn parameters_are_keyed() {
+        let w = read("UPDATE jobs SET status = $3::job_state WHERE id = $1 AND status <> $2").writes;
+        assert_eq!(w[0].value.params, BTreeSet::from(["3".to_string()]));
+        assert_eq!(w[0].prior, Prior::All(vec![Test::Param("2".into(), true)]));
+        let w = read("UPDATE jobs SET status = ? WHERE id = ? AND status = ?").writes;
+        assert_eq!(
+            (w[0].value.params.clone(), w[0].prior.clone()),
+            (BTreeSet::from(["1".to_string()]), Prior::All(vec![Test::Param("3".into(), false)]))
+        );
+        let w = read("UPDATE jobs SET status = %(next)s WHERE status = :prev").writes;
+        assert_eq!(
+            (w[0].value.params.clone(), w[0].prior.clone()),
+            (BTreeSet::from(["next".to_string()]), Prior::All(vec![Test::Param("prev".into(), false)]))
+        );
+        let bound = bind(&w[0].prior, &|k| (k == "prev").then(|| BTreeSet::from(["a".to_string()])));
+        assert_eq!(allowed(&bound, &[], false), Some(BTreeSet::from(["a".to_string()])));
+    }
+
+    #[test]
     fn or_binds_looser_than_and() {
         let w = read("UPDATE jobs SET status = 'done' WHERE status = 'ready' AND priority = 1 OR force = true").writes;
         assert_eq!(allowed(&w[0].prior, &[], false), None);
@@ -1291,7 +1385,7 @@ mod tests {
         let w = read("SELECT * FROM job WHERE state = 'a' FOR UPDATE SKIP LOCKED").writes;
         assert!(w.is_empty());
         let w = read("UPDATE job SET status = %s WHERE status != 'done' AND (status = 'a' OR status = 'b')").writes;
-        assert!(w[0].value.dynamic);
+        assert_eq!(w[0].value.params, BTreeSet::from(["1".to_string()]));
         assert_eq!(allowed(&w[0].prior, &["a", "b", "done"].map(String::from), false), Some(set(&["a", "b"])));
     }
 }

@@ -5,6 +5,7 @@
 //! What cannot be followed becomes a placeholder the SQL reader treats as a
 //! name: `{table}` for an unknown variable or property, `{?}` for anything else.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use tree_sitter::Node;
@@ -110,11 +111,11 @@ fn is_function(kind: &str) -> bool {
     )
 }
 
-fn is_arguments(kind: &str) -> bool {
+pub(super) fn is_arguments(kind: &str) -> bool {
     matches!(kind, "arguments" | "argument_list")
 }
 
-fn is_list(kind: &str) -> bool {
+pub(super) fn is_list(kind: &str) -> bool {
     matches!(kind, "array" | "list" | "tuple" | "array_initializer")
 }
 
@@ -144,7 +145,7 @@ pub(super) fn function_name<'s>(f: Node, src: &'s str) -> Option<&'s str> {
 }
 
 /// The names of a function's parameters, in order, without `self`/`cls`.
-fn params<'s>(f: Node, src: &'s str) -> Vec<&'s str> {
+pub(super) fn params<'s>(f: Node, src: &'s str) -> Vec<&'s str> {
     let Some(list) = f.child_by_field_name("parameters").or_else(|| f.child_by_field_name("parameter")) else { return vec![] };
     let mut out = Vec::new();
     let one = |p: Node| -> Option<&'s str> {
@@ -174,13 +175,20 @@ fn params<'s>(f: Node, src: &'s str) -> Vec<&'s str> {
     out
 }
 
+/// Constants every file can name, by qualified name (`JOB_STATES.active`,
+/// `Status.DONE`, `DEFAULT_STATE`), with their string values.
+pub(super) type Consts = HashMap<String, String>;
+
 pub(super) struct Renderer<'a> {
     pub src: &'a str,
     pub root: Node<'a>,
+    /// Constants of the whole workspace, for names this file imports: filled once every
+    /// file has given its own.
+    consts: &'a OnceCell<Consts>,
     /// Functions in the file by name.
     functions: HashMap<&'a str, Vec<Node<'a>>>,
     /// Calls in the file by callee name.
-    calls: HashMap<&'a str, Vec<Node<'a>>>,
+    pub calls: HashMap<&'a str, Vec<Node<'a>>>,
     /// Bindings outside any function by name (module constants, class attributes, static fields).
     globals: HashMap<&'a str, Node<'a>>,
 }
@@ -189,8 +197,8 @@ pub(super) struct Renderer<'a> {
 type Env<'a> = HashMap<&'a str, Vec<Text>>;
 
 impl<'a> Renderer<'a> {
-    pub fn new(root: Node<'a>, src: &'a str) -> Renderer<'a> {
-        let mut r = Renderer { src, root, functions: HashMap::new(), calls: HashMap::new(), globals: HashMap::new() };
+    pub fn new(root: Node<'a>, src: &'a str, consts: &'a OnceCell<Consts>) -> Renderer<'a> {
+        let mut r = Renderer { src, root, consts, functions: HashMap::new(), calls: HashMap::new(), globals: HashMap::new() };
         let mut stack = vec![(root, false)];
         while let Some((n, in_fn)) = stack.pop() {
             let kind = n.kind();
@@ -417,7 +425,10 @@ impl<'a> Renderer<'a> {
         }
         match self.globals.get(name) {
             Some(&value) if value.start_byte() != at => self.expr(value, env, depth + 1),
-            _ => self.placeholder(name, at),
+            _ => match self.consts.get().and_then(|c| c.get(name)) {
+                Some(v) => vec![Text::literal(v, at)],
+                None => self.placeholder(name, at),
+            },
         }
     }
 
@@ -459,7 +470,77 @@ impl<'a> Renderer<'a> {
                 return self.expr(v, env, depth + 1);
             }
         }
+        // A constant another file declares: `JOB_STATES.active`, `models.Status.DONE.value`.
+        if let Some(v) = self.constant(n) {
+            return vec![Text::literal(v, at)];
+        }
         self.placeholder(prop, at)
+    }
+
+    /// The workspace constant a member expression names, by its last two parts.
+    fn constant(&self, n: Node) -> Option<&'a String> {
+        let path: String = text(n, self.src).chars().filter(|c| !c.is_whitespace() && *c != '?' && *c != '!').collect();
+        let path = path.strip_suffix(".value").unwrap_or(&path);
+        let parts: Vec<&str> = path.rsplit('.').take(2).collect();
+        let key = parts.iter().rev().copied().collect::<Vec<_>>().join(".");
+        self.consts.get()?.get(&key)
+    }
+
+    /// The string constants this file declares, for other files: module-level strings, the string
+    /// properties of module-level objects, enum members and class attributes.
+    pub fn constants(&self) -> Vec<(String, String)> {
+        let src = self.src;
+        let single = |n: Node<'a>| -> Option<String> {
+            if !is_string(n.kind()) {
+                return None;
+            }
+            let t = self.render(n);
+            (t.len() == 1 && !t[0].s.contains('{')).then(|| t[0].s.clone())
+        };
+        let mut out = Vec::new();
+        for (name, &value) in &self.globals {
+            let value = unwrap(value, src);
+            if let Some(v) = single(value) {
+                out.push((name.to_string(), v));
+            } else if matches!(value.kind(), "object" | "dictionary") {
+                for pair in named_children(value).into_iter().filter(|p| p.kind() == "pair") {
+                    if let (Some(k), Some(v)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value").and_then(single)) {
+                        out.push((format!("{name}.{}", text(k, src).trim_matches(|c| c == '"' || c == '\'')), v));
+                    }
+                }
+            }
+        }
+        let mut stack = vec![self.root];
+        while let Some(n) = stack.pop() {
+            if matches!(n.kind(), "class_definition" | "class_declaration" | "enum_declaration")
+                && let Some(class) = n.child_by_field_name("name").map(|x| text(x, src))
+                && let Some(body) = n.child_by_field_name("body")
+            {
+                let mut members = named_children(body);
+                while let Some(m) = members.pop() {
+                    match m.kind() {
+                        "expression_statement" | "field_declaration" | "enum_body_declarations" => members.extend(named_children(m)),
+                        // Python `DONE = "done"`, Java `static final String DONE = "done"`, TS `Done = 'done'`
+                        "assignment" | "variable_declarator" | "enum_assignment" => {
+                            let name = m.child_by_field_name("left").or_else(|| m.child_by_field_name("name"));
+                            let value = m.child_by_field_name("right").or_else(|| m.child_by_field_name("value"));
+                            if let (Some(k), Some(v)) = (name, value.and_then(single)) {
+                                out.push((format!("{class}.{}", text(k, src)), v));
+                            }
+                        }
+                        // A Java enum constant is its own name.
+                        "enum_constant" => {
+                            if let Some(k) = m.child_by_field_name("name") {
+                                out.push((format!("{class}.{}", text(k, src)), text(k, src).to_string()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            stack.extend(named_children(n).into_iter().filter(|c| !is_function(c.kind())));
+        }
+        out
     }
 
     fn class(&self, name: &str) -> Option<Node<'a>> {
@@ -636,7 +717,7 @@ pub(super) fn callee_name<'s>(call: Node, src: &'s str) -> Option<&'s str> {
 }
 
 /// The `i`th positional argument of a call.
-fn positional(call: Node, i: usize) -> Option<Node> {
+pub(super) fn positional(call: Node, i: usize) -> Option<Node> {
     let args = call.child_by_field_name("arguments")?;
     named_children(args).into_iter().filter(|a| !matches!(a.kind(), "comment" | "keyword_argument")).nth(i)
 }
