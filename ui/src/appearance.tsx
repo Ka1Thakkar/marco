@@ -164,7 +164,7 @@ export function AppearancePanel() {
             }}
           />
         </label>
-        <button data-themeexport onClick={exportTheme}>
+        <button className="btn line" data-themeexport onClick={exportTheme}>
           <Icon name="download" />Export {theme.name}
         </button>
       </div>

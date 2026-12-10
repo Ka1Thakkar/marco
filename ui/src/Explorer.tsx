@@ -17,6 +17,8 @@ export function Explorer({
   walk: (t: WalkStep[]) => void;
 }) {
   const { s, dispatch } = useStore();
+  // Changes exist only in Compare; back in Explore that tab shows the machines.
+  const tab = s.leftTab === "changes" && s.mode !== "compare" ? "machines" : s.leftTab;
   const files = [
     ...new Set(
       model.machines.flatMap((m) => m.transitions.map((t) => t.write.file)),
@@ -31,7 +33,7 @@ export function Explorer({
             <button
               key={t}
               data-ltab={t}
-              className={s.leftTab === t ? "on" : ""}
+              className={tab === t ? "on" : ""}
               onClick={() => dispatch({ type: "patch", value: { leftTab: t } })}
             >
               {t}
@@ -40,11 +42,11 @@ export function Explorer({
         <span className="sp" /><button className="x" data-toggle="left" aria-label="Hide left panel" title={"Hide left panel" + keyHint("panes.left", s.kover)} onClick={() => dispatch({ type: "pane", pane: "left" })}><Icon name="close" /></button>
       </div>
       <div className="pbody">
-        {s.leftTab === "machines"
+        {tab === "machines"
           ? model.machines.map((m) => (
               <button
                 className={"row" + (m.name === machine.name ? " on" : "")}
-                key={m.name}
+                key={m.id}
                 data-pick={m.name}
                 onClick={() => pick(m.name)}
               >
@@ -53,12 +55,13 @@ export function Explorer({
                 <small>{m.states.length}</small>
               </button>
             ))
-          : s.leftTab === "files"
+          : tab === "files"
             ? files.map((f) => (
                 <button
-                  className="row"
+                  className={"row frow" + (s.file === f ? " on" : "")}
                   data-file={f}
                   key={f}
+                  title={f}
                   onClick={() =>
                     dispatch({
                       type: "patch",
@@ -77,10 +80,19 @@ export function Explorer({
                     })
                   }
                 >
-                  {f}
+                  <span className="n">
+                    {f.slice(f.lastIndexOf("/") + 1)}
+                    <span className="dir">{f.slice(0, f.lastIndexOf("/") + 1)}</span>
+                  </span>
+                  <small>
+                    {model.machines.reduce(
+                      (n, m) => n + m.transitions.filter((t) => t.write.file === f).length,
+                      0,
+                    )}
+                  </small>
                 </button>
               ))
-            : s.leftTab === "changes"
+            : tab === "changes"
               ? model.changes.map((c, i) => (
                   <button
                     className="row"
@@ -94,7 +106,7 @@ export function Explorer({
                 ))
               : scenarios(machine).map((sc, i) => (
                   <button
-                    className="row"
+                    className="row scn-row"
                     data-scenario={i}
                     key={i}
                     onClick={() => walk(sc.steps)}

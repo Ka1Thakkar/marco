@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
-import { buildModel, schemaDiff, lineDiff } from "./model";
+import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
   it("requires canonical modifiers and rejects reserved/system chords", () => {
@@ -149,4 +149,23 @@ it("marks a write as changed when only the code that makes it was edited", () =>
   expect(edited.edited).toBe(true);
   expect(model("1", "2").changes[0].text).toContain("create edited");
   expect(model("1", "1").machines[0].transitions[0].diff).toBeFalsy();
+});
+it("gives machines that share a name their file, so each stays pickable", () => {
+  const m = (file: string | null) => ({
+    id: "machine:ts:Fetch.state",
+    name: "Fetch.state",
+    transitions: file ? [{ kind: "update", write: { file, line: 1 } }] : [],
+  });
+  const g = normalize({
+    stateMachines: [m("src/A.tsx"), m("src/B.tsx"), m(null), m(null)],
+  } as unknown as Graph);
+  expect(g.stateMachines.map((x) => x.name)).toEqual([
+    "Fetch.state · A",
+    "Fetch.state · B",
+    "Fetch.state",
+    "Fetch.state #2",
+  ]);
+  expect(new Set(g.stateMachines.map((x) => x.id)).size).toBe(4);
+  const single = normalize({ stateMachines: [m("src/A.tsx")] } as unknown as Graph);
+  expect(single.stateMachines[0].name).toBe("Fetch.state");
 });

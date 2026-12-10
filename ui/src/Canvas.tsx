@@ -27,6 +27,8 @@ export const Canvas = forwardRef<
   const { s, dispatch } = useStore();
   const { svg, world, moved, zoom, fitBox, handlers } = useCamera(".st,.ed");
   const clusters = useMemo(() => packClusters(machines), [machines]);
+  // One app names nothing; its frames say how big each machine is instead.
+  const oneApp = new Set(machines.map((m) => m.app)).size <= 1;
   function fit(name?: string) {
     const cs = name ? clusters.filter((c) => c.m.name === name) : clusters;
     if (!cs.length) return;
@@ -130,7 +132,9 @@ export const Canvas = forwardRef<
                 {c.m.name}
               </text>
               <text className="sub" x="22" y="48">
-                {c.m.app}
+                {oneApp
+                  ? `${c.m.states.length} states · ${c.m.transitions.length} transitions`
+                  : c.m.app}
                 {s.mode === "compare" && c.m.diff && <tspan className={c.m.diff}> · {DIFF_WORDS[c.m.diff]}</tspan>}
               </text>
               <line className="div" x2={c.w} y1="60" y2="60" />

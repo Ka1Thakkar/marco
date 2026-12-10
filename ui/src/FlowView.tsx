@@ -154,6 +154,17 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
   const focusName = focus ? all.nodes.find((n) => n.id === focus)?.name : null;
   const clearFocus = () => dispatch({ type: "patch", value: { flowFocus: null, flowWalk: null, playing: false } });
   const fit = () => fitBox({ x: 0, y: 0, w: L.width, h: L.height + 20 });
+  /** Frame some nodes with a margin; false when none of them is placed. */
+  const frame = (ids: Iterable<string>) => {
+    const boxes = [...ids].map((id) => L.placed.get(id)).filter((p) => p !== undefined);
+    if (!boxes.length) return false;
+    const x0 = Math.min(...boxes.map((b) => b.x)),
+      y0 = Math.min(...boxes.map((b) => b.y)),
+      x1 = Math.max(...boxes.map((b) => b.x + b.w)),
+      y1 = Math.max(...boxes.map((b) => b.y + FLOW_NODE_H));
+    fitBox({ x: x0 - 60, y: y0 - 50, w: x1 - x0 + 120, h: y1 - y0 + 100 });
+    return true;
+  };
 
   // Walks: paths from where the flow starts down to the state.
   const routes = useMemo(() => flowRoutes(flow, focus), [flow, focus]);
@@ -184,14 +195,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
   const startWalk = (r: number) => {
     goTo(r, 0);
     // Frame the whole route, so every step stays in view.
-    const boxes = routes[r].ids.map((id) => L.placed.get(id)).filter((p) => p !== undefined);
-    if (boxes.length) {
-      const x0 = Math.min(...boxes.map((b) => b.x)),
-        y0 = Math.min(...boxes.map((b) => b.y)),
-        x1 = Math.max(...boxes.map((b) => b.x + b.w)),
-        y1 = Math.max(...boxes.map((b) => b.y + FLOW_NODE_H));
-      fitBox({ x: x0 - 60, y: y0 - 50, w: x1 - x0 + 120, h: y1 - y0 + 100 });
-    }
+    frame(routes[r].ids);
   };
   const stepBy = (d: 1 | -1) => (walk ? goTo(walk.route, walk.i + d) : routes.length && startWalk(0));
   const latest = useRef({ stepBy, walk, routes, s, startWalk });
@@ -206,7 +210,8 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
       dispatch({ type: "patch", value: { playing: !s.playing } });
     },
   }));
-  useEffect(fit, [L]);
+  // Arriving with a focus frames its path, readable, rather than the whole flow.
+  useEffect(() => void ((lit && frame(lit)) || fit()), [L, lit]);
   useEffect(() => {
     if (!s.playing) return;
     const timer = setInterval(() => latest.current.stepBy(1), stepDelay(s.speed));

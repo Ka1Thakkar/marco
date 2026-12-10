@@ -458,3 +458,37 @@ export {
   typeText,
   lineDiff,
 };
+
+/**
+ * Prepare a graph from the engine for the page: creations become initial
+ * transitions, and machines that share a name (two local types of the same
+ * name in different files) get the file they live in added, so each can be
+ * picked, keyed and compared on its own.
+ */
+export function normalize(g: Graph): Graph {
+  const count = new Map<string, number>();
+  for (const m of g.stateMachines) count.set(m.name, (count.get(m.name) ?? 0) + 1);
+  const taken = new Set<string>();
+  const stem = (f?: string) => f?.split("/").pop()?.replace(/\.[^.]+$/, "");
+  return {
+    ...g,
+    stateMachines: g.stateMachines.map((m) => {
+      let name = m.name;
+      if ((count.get(name) ?? 0) > 1) {
+        const where = stem(m.shapes?.[0]?.location.file ?? m.transitions[0]?.write.file),
+          first = where ? `${m.name} · ${where}` : m.name;
+        name = first;
+        for (let i = 2; taken.has(name); i++) name = `${first} #${i}`;
+      }
+      taken.add(name);
+      return {
+        ...m,
+        id: name === m.name ? m.id : `${m.id}#${name}`,
+        name,
+        transitions: m.transitions.map((t) =>
+          t.kind === "produce" ? { ...t, initial: true, from: [] } : t,
+        ),
+      };
+    }),
+  };
+}

@@ -7,7 +7,7 @@ import { FlowView } from "./FlowView";
 import { Inspector } from "./Inspector";
 import { ShortcutSheet, useKeyboard } from "./keyboard";
 import { layout } from "./layout";
-import { buildModel } from "./model";
+import { buildModel, normalize } from "./model";
 import { Handle, Pane } from "./Pane";
 import { BootScreen, BusyToast, ErrorScreen } from "./Screens";
 import { SHORTCUTS } from "./shortcuts";
@@ -24,17 +24,6 @@ import {
   type WalkStep,
 } from "./walk";
 import { WalkBar, stepDelay } from "./WalkBar";
-function normalize(g: Graph): Graph {
-  return {
-    ...g,
-    stateMachines: g.stateMachines.map((m) => ({
-      ...m,
-      transitions: m.transitions.map((t) =>
-        t.kind === "produce" ? { ...t, initial: true, from: [] } : t,
-      ),
-    })),
-  };
-}
 export function App() {
   const { s, dispatch } = useStore(),
     canvas = useRef<CanvasAPI>(null),

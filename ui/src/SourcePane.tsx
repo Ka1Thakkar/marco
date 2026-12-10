@@ -41,6 +41,7 @@ export function SourcePane({ machine }: { machine: Machine }) {
           <button
             key={tab}
             data-btab={tab}
+            className={s.bottomTab === tab ? "on" : ""}
             onClick={() =>
               dispatch({ type: "patch", value: { bottomTab: tab } })
             }
@@ -82,16 +83,21 @@ export function SourcePane({ machine }: { machine: Machine }) {
         )}
 
         <span className="sp" />
-        {(["diff", "file"] as const).map((v) => (
-          <button
-            key={v}
-            data-srcview={v}
-            onClick={() => dispatch({ type: "patch", value: { srcView: v } })}
-          >
-            {v}
-          </button>
-        ))}
-        <span className="sp" /><button className="x" data-toggle="bottom" aria-label="Hide bottom panel" title={"Hide bottom panel" + keyHint("panes.bottom", s.kover)} onClick={() => dispatch({ type: "pane", pane: "bottom" })}><Icon name="close" /></button>
+        {s.mode === "compare" && s.bottomTab === "code" && (
+          <span className="seg2 srcview">
+            {(["diff", "file"] as const).map((v) => (
+              <button
+                key={v}
+                data-srcview={v}
+                className={s.srcView === v ? "on" : ""}
+                onClick={() => dispatch({ type: "patch", value: { srcView: v } })}
+              >
+                {v === "diff" ? "Diff" : "File"}
+              </button>
+            ))}
+          </span>
+        )}
+        <button className="x" data-toggle="bottom" aria-label="Hide bottom panel" title={"Hide bottom panel" + keyHint("panes.bottom", s.kover)} onClick={() => dispatch({ type: "pane", pane: "bottom" })}><Icon name="close" /></button>
       </div>
       {s.bottomTab === "schema" ? (
         <div className="pbody">
