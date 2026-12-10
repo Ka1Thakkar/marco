@@ -261,6 +261,39 @@ Three SQL rules came with it, and they apply to every language:
 
 The insert rule found four pg-boss creations the golden lacked, all inserts into `job` that name no state: the dead-letter copy in `failJobsBody`, `insertDeadLetterJob`, and the two redrive inserts. Each was checked in the source and added to the golden. It also matched two inserts that were not creations: a clock-table insert, whose table was a placeholder, and the flow insert, which names the state. Both stopped matching once inserts were located at their own keyword and placeholder tables were skipped. The other goldens are unchanged.
 
+### Rust: enums, fields and writes
+
+The second slice reads Rust code itself (`rust/domains.rs`).
+
+* **Machines.** An enum with two or more variants is a candidate machine, named after the enum.
+* **Holders.** A struct field holds the enum when its type names it (`state: State`, `Option<State>`). An integer column holds it when it is written with a variant (`self.status = Status::Done as i32`). The owner comes from `self` in an `impl`, a parameter's type, or the type a `let` builds (`Type { .. }`, `Type::find(..).await?`).
+* **Writes.** An assignment to the field is an update. A struct literal that sets the field is a creation.
+* **Values.** A written value is followed through:
+  * casts, `Some(..)`, `if` and `match` arms
+  * the last `let` and any later reassignment
+  * a parameter's callers, matched as `Type::name` for an associated function and by name for a method (at most 24 callers)
+* **Prior state.** It comes from:
+  * the `if` and `match` around the write, read per state as true, false or unknown, with `==`, `!=`, `&&`, `||`, `!` and `matches!`
+  * an earlier `if` whose block exits through `return`, `continue`, `break` or a macro that does not return (`err!`, `bail!`, `panic!`)
+  * a Diesel `.filter(table::field.eq(x))` in the same function
+* **Exclusions.** Test modules and `#[test]` functions are skipped.
+
+The golden vaultwarden (`fa328d04`, AGPL-3.0) covers `EmergencyAccessStatus`, an `i32` column. Its creation value reaches `EmergencyAccess::new` through a parameter. Its guards exit through `err!`. The timeout job's move is bound through `update_access_status_and_save(from, to)` and a Diesel filter.
+
+| Golden | Transitions P / R | Triggers P / R |
+| --- | --- | --- |
+| vaultwarden | 100.00% / 100.00% | 100.00% / 100.00% |
+
+These rules were built with the golden's patterns in view, so the score is not an independent test of them.
+
+The unscored `MembershipStatus` machine was reviewed by hand against the source:
+
+* accept, reinvite and confirm match their `err!` guards.
+* `send_invite` writes `Invited` or `Accepted`. The second value comes from a branch that reassigns `member_status`, which is why reassignments are followed.
+* Revoke and restore are not found. They encode the state by subtracting an offset from the integer.
+
+Kind fields that are later changed (`TwoFactorType`, `DeviceType`) show as lifecycles, as Java and Python enums do. The other goldens are unchanged. Indexing vaultwarden takes about 2.5 s.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

@@ -75,7 +75,7 @@ fn tops<'a>(r: &Renderer<'a>) -> Vec<Node<'a>> {
     }
     let mut tops: BTreeMap<(usize, usize), Node> = BTreeMap::new();
     walk(r.root, &mut |n| {
-        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, r.src)) && !in_rust_test(n, r.src) {
+        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, r.src)) && !crate::rust::in_test(n, r.src) {
             let top = r.top(n);
             tops.insert((top.start_byte(), top.end_byte()), top);
         }
@@ -83,25 +83,6 @@ fn tops<'a>(r: &Renderer<'a>) -> Vec<Node<'a>> {
     // A top inside another top is rendered as part of it.
     let ranges: Vec<(usize, usize)> = tops.keys().copied().collect();
     tops.into_iter().filter(|((s, e), _)| !ranges.iter().any(|(a, b)| a <= s && e <= b && (a, b) != (s, e))).map(|(_, n)| n).collect()
-}
-
-/// Is the node inside a Rust `#[cfg(test)]` module or a `#[test]` function?
-fn in_rust_test(n: Node, src: &str) -> bool {
-    let mut cur = n.parent();
-    while let Some(p) = cur {
-        if matches!(p.kind(), "mod_item" | "function_item") {
-            let mut prev = p.prev_named_sibling();
-            while let Some(a) = prev.filter(|a| matches!(a.kind(), "attribute_item" | "line_comment" | "block_comment")) {
-                let t = text(a, src);
-                if t.contains("cfg(test)") || t.ends_with("test]") {
-                    return true;
-                }
-                prev = a.prev_named_sibling();
-            }
-        }
-        cur = p.parent();
-    }
-    false
 }
 
 /// A parsed code file with its renderer.
@@ -313,36 +294,11 @@ fn macro_value(r: &Renderer, first: Node) -> Option<Option<BTreeSet<String>>> {
         [.., ty, "::", variant] => {
             let consts = r.consts();
             let key = |ty: &str| consts.and_then(|c| c.get(&format!("{ty}.{variant}")));
-            let value = key(ty).or_else(|| key(rust_alias(first, r.src, ty)?));
+            let value = key(ty).or_else(|| key(crate::rust::alias(first, r.src, ty)?));
             Some(value.map(|v| BTreeSet::from([v.clone()])))
         }
         _ => None,
     }
-}
-
-/// The name `use path::Name as alias;` gives `alias` where `at` is: the nearest enclosing block,
-/// module or file that has such a `use`.
-fn rust_alias<'s>(at: Node, src: &'s str, alias: &str) -> Option<&'s str> {
-    let mut scope = at.parent();
-    while let Some(sc) = scope {
-        for u in crate::syntax::named_children(sc).into_iter().filter(|c| c.kind() == "use_declaration") {
-            let mut found = None;
-            walk(u, &mut |n| {
-                if found.is_none()
-                    && n.kind() == "use_as_clause"
-                    && n.child_by_field_name("alias").is_some_and(|a| text(a, src) == alias)
-                    && let Some(path) = n.child_by_field_name("path")
-                {
-                    found = Some(path.child_by_field_name("name").map_or_else(|| text(path, src), |x| text(x, src)));
-                }
-            });
-            if found.is_some() {
-                return found;
-            }
-        }
-        scope = sc.parent();
-    }
-    None
 }
 
 /// The literal values an expression may take: rendered in its file, or, for a parameter of the

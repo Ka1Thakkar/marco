@@ -2731,3 +2731,96 @@ mod tests {
     assert_eq!(t("cancel"), vec![(v(&["paused", "pending", "running"]), v(&["failed"]))], "`< $2` bound to a variant, in enum order");
     assert!(t("reset").is_empty(), "test modules are skipped");
 }
+
+#[test]
+fn rust_enums_fields_writes_and_guards() {
+    let models = r#"
+pub enum OrderState { Draft, Placed, Shipped, Cancelled }
+pub enum PayStatus { Pending = 0, Paid = 1, Refunded = 2 }
+
+pub struct Order { pub id: u64, pub state: OrderState }
+pub struct Payment { pub id: u64, pub status: i32 }
+
+impl Order {
+    pub fn new(id: u64) -> Self { Self { id, state: OrderState::Draft } }
+    pub fn place(&mut self) -> Result<()> {
+        if self.state != OrderState::Draft {
+            bail!("not a draft");
+        }
+        self.state = OrderState::Placed;
+        Ok(())
+    }
+    pub fn ship(&mut self) {
+        match self.state {
+            OrderState::Placed => self.state = OrderState::Shipped,
+            _ => {}
+        }
+    }
+    pub fn cancel(&mut self) {
+        if matches!(self.state, OrderState::Draft | OrderState::Placed) {
+            self.state = OrderState::Cancelled;
+        }
+    }
+}
+
+impl Payment {
+    pub fn new(id: u64, status: i32) -> Self { Payment { id, status } }
+    pub fn move_to(&mut self, from: i32, to: i32, conn: &Conn) {
+        diesel::update(payments::table.filter(payments::status.eq(from))).set(payments::status.eq(to)).execute(conn);
+        self.status = to;
+    }
+}
+"#;
+    let api = r#"
+use crate::models::{Order, Payment, PayStatus};
+
+pub async fn open(id: u64) -> Payment {
+    let status = PayStatus::Pending as i32;
+    Payment::new(id, status)
+}
+
+pub async fn refund(payment: &mut Payment, conn: &Conn) {
+    let from = PayStatus::Paid as i32;
+    payment.move_to(from, PayStatus::Refunded as i32, conn);
+}
+
+pub async fn settle(id: u64, conn: &Conn) -> Result<()> {
+    let mut payment = Payment::find(id, conn).await?;
+    if payment.status != PayStatus::Pending as i32 {
+        err!("already settled");
+    }
+    payment.status = PayStatus::Paid as i32;
+    Ok(())
+}
+
+pub async fn reopen(id: u64, paid: bool, conn: &Conn) {
+    let mut payment = Payment::find(id, conn).await.unwrap();
+    let mut next = PayStatus::Pending as i32;
+    if paid {
+        next = PayStatus::Paid as i32;
+    }
+    payment.status = next;
+}
+
+#[cfg(test)]
+mod tests {
+    fn reset(p: &mut Payment) { p.status = PayStatus::Pending as i32; }
+}
+"#;
+    let g = index_sources(&[("src/models.rs", models), ("src/api.rs", api)], &[]).unwrap();
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let order = machine(&g, "OrderState");
+    let t = |m: &StateMachine, trigger: &str| {
+        m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(t(order, "new"), vec![(v(&[]), v(&["Draft"]))], "{:#?}", order.transitions);
+    assert_eq!(t(order, "place"), vec![(v(&["Draft"]), v(&["Placed"]))], "an early exit with bail!");
+    assert_eq!(t(order, "ship"), vec![(v(&["Placed"]), v(&["Shipped"]))], "a match arm");
+    assert_eq!(t(order, "cancel"), vec![(v(&["Draft", "Placed"]), v(&["Cancelled"]))], "matches!");
+    let pay = machine(&g, "PayStatus");
+    assert_eq!(t(pay, "new"), vec![(v(&[]), v(&["Pending"]))], "a creation's value from the caller of Payment::new: {:#?}", pay.transitions);
+    assert_eq!(t(pay, "move_to"), vec![(v(&["Paid"]), v(&["Refunded"]))], "a Diesel filter and the caller's arguments");
+    assert_eq!(t(pay, "settle"), vec![(v(&["Pending"]), v(&["Paid"]))], "an integer field written with `as i32`, guarded by err!");
+    assert_eq!(t(pay, "reopen"), vec![(v(&["*"]), v(&["Pending", "Paid"]))], "a `let mut` assigned again in a branch");
+    assert!(t(pay, "reset").is_empty(), "test modules are skipped");
+}
