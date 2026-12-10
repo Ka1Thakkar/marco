@@ -206,6 +206,7 @@ try {
   await page.locator('.flowview [data-view="states"]').click();
   await page.locator(".cl").first().waitFor();
   await page.locator('[data-pane="left"]').screenshot({ path: resolve(screenshots, "explorer.png") });
+  await page.locator('[data-pane="right"]').screenshot({ path: resolve(screenshots, "inspector.png") });
   await page.locator("#q").fill("BOOK");
   await page.locator(".results button").first().click();
   assert.equal(await page.locator("#q").inputValue(), "");

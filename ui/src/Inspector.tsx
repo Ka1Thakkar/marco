@@ -16,6 +16,19 @@ import {
 } from "./transitionFilter";
 
 const CONFIDENCES: Confidence[] = ["high", "medium", "low"];
+/** States as small pills; `*` (any state) reads as "any". */
+function States({ values }: { values: string[] }) {
+  return (
+    <>
+      {values.map((v) => (
+        <span key={v} className={"sp-state" + (v === "*" ? " any" : "")}>
+          {v === "*" ? "any" : v}
+        </span>
+      ))}
+    </>
+  );
+}
+const base = (file: string) => file.slice(file.lastIndexOf("/") + 1);
 const KINDS: [Kind, string][] = [
   ["starts", "Starts"],
   ["moves", "Moves"],
@@ -45,18 +58,34 @@ export function Inspector({ machine }: { machine: Machine }) {
       </div>
       <div className="pbody ins">
         <div className="head">
+          {(edge || s.state) && <div className="kicker">{machine.name}</div>}
           <h2>
-            {edge ? edge.from + " → " + edge.to : (s.state ?? machine.name)}
+            {edge ? (
+              <>
+                {edge.from === "*" ? "any" : edge.from} <span className="arrow">→</span> {edge.to}
+              </>
+            ) : (
+              (s.state ?? machine.name)
+            )}
           </h2>
-          <p>
-            {machine.provenance.confidence} confidence:{" "}
-            {machine.provenance.reason}
-          </p>
+          <div className="facts">
+            <span className={"badge " + machine.provenance.confidence}>
+              <i className={"cdot " + machine.provenance.confidence} />
+              {machine.provenance.confidence} confidence
+            </span>
+            <span>{machine.states.length} states</span>
+            <span>{machine.transitions.length} transitions</span>
+          </div>
+          {machine.provenance.reason && (
+            <p className="reason">{machine.provenance.reason}</p>
+          )}
         </div>
+        <h4>States</h4>
         <div className="statelist">
           {machine.states.map((v) => (
             <button
               key={v.value}
+              className={s.state === v.value ? "on" : ""}
               onClick={() =>
                 dispatch({
                   type: "patch",
@@ -77,7 +106,7 @@ export function Inspector({ machine }: { machine: Machine }) {
               .map((e) => (
                 <button
                   key={e.key}
-                  className="it"
+                  className="it leave"
                   onClick={() =>
                     dispatch({
                       type: "transition",
@@ -87,12 +116,16 @@ export function Inspector({ machine }: { machine: Machine }) {
                     })
                   }
                 >
-                  {e.to} via {[...e.labels].join(", ")}
+                  <span className="sp-state">{e.to}</span>
+                  <small>via {[...e.labels].join(", ")}</small>
                 </button>
               ))}
-            <h4>Arrives from</h4>
           </>
         )}
+        <h4>
+          {s.state ? "Arrives from" : edge ? "On this edge" : "Transitions"}
+          <span className="n">{ts.length}</span>
+        </h4>
         <div className="tfilter">
           <input
             type="search"
@@ -109,6 +142,7 @@ export function Inspector({ machine }: { machine: Machine }) {
                 aria-pressed={filter.confidence.has(c)}
                 onClick={() => setFilter({ ...filter, confidence: toggle(filter.confidence, c) })}
               >
+                <i className={"cdot " + c} />
                 {c}
               </button>
             ))}
@@ -146,9 +180,32 @@ export function Inspector({ machine }: { machine: Machine }) {
           <div className="none">No transitions match.</div>
         )}
         {shown.map((t, i) => (
-          <div key={i} className={"it " + (t.diff ?? "")}>
-            <b>{label(t)}</b> {t.initial ? "starts it" : t.from.join(", ")} →{" "}
-            {t.to.join(", ")}
+          <div
+            key={i}
+            className={
+              "it tr " +
+              (t.diff ?? "") +
+              (s.file === t.write.file && s.line === t.write.line ? " on" : "")
+            }
+          >
+            <div className="tr-top">
+              <span className="trig" title={label(t)}>
+                {label(t)}
+              </span>
+              <i
+                className={"cdot " + t.provenance.confidence}
+                title={t.provenance.confidence + " confidence"}
+              />
+            </div>
+            <div className="tr-move">
+              {t.initial ? (
+                <span className="starts">starts</span>
+              ) : (
+                <States values={t.from} />
+              )}
+              <span className="arrow">→</span>
+              <States values={t.to} />
+            </div>
             {guardsOf(t).length > 0 && (
               <div className="g">if {guardsOf(t).join("; ")}</div>
             )}
@@ -160,6 +217,7 @@ export function Inspector({ machine }: { machine: Machine }) {
             <div className="meta">
               <button
                 className="loc"
+                title={`${t.write.file}:${t.write.line} (${t.provenance.confidence} confidence)`}
                 onClick={() =>
                   dispatch({
                     type: "transition",
@@ -168,11 +226,8 @@ export function Inspector({ machine }: { machine: Machine }) {
                   })
                 }
               >
-                {t.write.file}:{t.write.line}
+                {base(t.write.file)}:{t.write.line}
               </button>
-              <span className={"conf " + t.provenance.confidence}>
-                {t.provenance.confidence} confidence
-              </span>
               {machine.kind === "inferred" && (
                 <button
                   className="loc flowlink"
@@ -190,7 +245,7 @@ export function Inspector({ machine }: { machine: Machine }) {
                     })
                   }
                 >
-                  Show flow
+                  Flow ›
                 </button>
               )}
             </div>
