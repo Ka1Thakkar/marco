@@ -449,15 +449,17 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .diffkey button:hover { color: var(--ink); background: var(--hover); }
 .diffkey button.on { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); }
 /* The arrow key in the flow view. */
-.crumb.keybtn { margin-left: 10px; border: 1px solid var(--line); border-radius: var(--r); padding: 1px 8px; font: 11.5px var(--ui); color: var(--muted); background: var(--panel); }
+.crumb.keybtn { margin-left: 10px; border: 1px solid var(--line); border-radius: var(--r); padding: 2px 10px; font: 12.5px var(--ui); color: var(--muted); background: var(--panel); }
 .crumb.keybtn:hover { color: var(--ink); background: var(--hover); }
 .crumb.keybtn.on { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); }
-.flowkey { position: absolute; z-index: 3; top: 36px; right: 10px; width: min(340px, calc(100% - 20px)); max-height: calc(100% - 90px); overflow: auto; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); font: 12px var(--ui); color: var(--muted); box-shadow: 0 4px 14px rgb(0 0 0 / .08); }
-.flowkey dl { margin: 0; display: grid; gap: 7px; }
-.flowkey dt { display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 500; }
-.flowkey dd { margin: 1px 0 0 38px; line-height: 1.35; }
-.flowkey .sample { width: 30px; height: 10px; flex: none; overflow: visible; }
-.flowkey .boxes { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
-.flowkey .boxes span { display: inline-flex; align-items: center; gap: 6px; }
-.flowkey .boxes .sample { width: 18px; height: 12px; }
+/* Sits in the crumbs bar, which is only a line tall: size it by the viewport, not by its parent. */
+.flowkey { position: absolute; z-index: 3; top: 40px; left: 10px; width: min(400px, calc(100% - 80px)); max-height: min(70vh, 560px); overflow: auto; padding: 14px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); font: 13px/1.4 var(--ui); color: var(--muted); box-shadow: 0 6px 20px rgb(0 0 0 / .14); }
+.flowkey dl { margin: 0; display: grid; gap: 10px; }
+.flowkey dt { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 500; font-size: 13.5px; }
+.flowkey dd { margin: 2px 0 0 50px; }
+.flowkey .sample { width: 40px; height: 12px; flex: none; overflow: visible; }
+.flowkey .fe path { stroke-width: 1.6; } .flowkey .fe.writes path { stroke-width: 2.4; } .flowkey .fe.on path { stroke-width: 2.6; }
+.flowkey .boxes { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.flowkey .boxes span { display: inline-flex; align-items: center; gap: 8px; }
+.flowkey .boxes .sample { width: 24px; height: 16px; }
 .flowkey .fn.endpoint rect { stroke-dasharray: 3 2; }

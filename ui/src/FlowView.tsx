@@ -48,9 +48,9 @@ export function FlowKey({ flow }: { flow: Flow }) {
   const kinds = new Set(flow.edges.map((e) => e.kind));
   const low = flow.edges.some((e) => e.confidence === "low");
   const sample = (cls: string) => (
-    <svg className="sample" viewBox="0 0 30 10" aria-hidden="true">
+    <svg className="sample" viewBox="0 0 40 12" aria-hidden="true">
       <g className={`fe ${cls}`}>
-        <path d="M 1 5 H 29" />
+        <path d="M 1 6 H 39" />
       </g>
     </svg>
   );
@@ -91,9 +91,9 @@ export function FlowKey({ flow }: { flow: Flow }) {
           <div className="boxes">
             {BOXES.map(([layer, name]) => (
               <span key={layer}>
-                <svg className="sample" viewBox="0 0 18 12" aria-hidden="true">
+                <svg className="sample" viewBox="0 0 24 16" aria-hidden="true">
                   <g className={`fn ${layer}`}>
-                    <rect x="1" y="1" width="16" height="10" rx="2" />
+                    <rect x="1" y="1" width="22" height="14" rx="3" />
                   </g>
                 </svg>
                 {name}
