@@ -2668,3 +2668,66 @@ export function archiveActive(db) { archive(db, 'active') }
         "<> $1 bound to two values excludes neither"
     );
 }
+
+#[test]
+fn rust_sqlx_macros_bind_enum_variants() {
+    let create = "create type app.job_state as enum ('pending', 'running', 'done', 'failed');\n\
+                  create table app.job (id uuid primary key, state app.job_state not null default 'pending');";
+    let alter = "alter type app.job_state add value if not exists 'paused' after 'running';";
+    let state = r#"
+#[derive(sqlx::Type)]
+#[sqlx(type_name = "app.job_state", rename_all = "snake_case")]
+pub enum State { Pending, Running, Paused, Done, Failed }
+"#;
+    let queue = r##"
+use crate::state::State as JobState;
+
+pub async fn enqueue(db: &Pool) -> Result {
+    sqlx::query!(r#"insert into app.job (id) values ($1)"#, id).execute(db).await?;
+    Ok(())
+}
+
+pub async fn claim(db: &Pool) -> Result {
+    sqlx::query!(
+        r#"update app.job set state = $2 where id = $1 and state = $3"#,
+        id,
+        JobState::Running as JobState,
+        JobState::Pending as JobState,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn cancel(db: &Pool) -> Result {
+    sqlx::query!("update app.job set state = 'failed' where id = $1 and state < $2", id, JobState::Done as _)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    async fn reset(db: &Pool) {
+        sqlx::query!("update app.job set state = 'done' where id = $1", id).execute(db).await.unwrap();
+    }
+}
+"##;
+    let g = index_sources(
+        &[("migrations/0_init.sql", create), ("migrations/1_paused.sql", alter), ("src/state.rs", state), ("src/queue.rs", queue)],
+        &[],
+    )
+    .unwrap();
+    let m = machine(&g, "job.state");
+    let t = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).map(|t| (t.from.clone(), t.to.clone())).collect::<Vec<_>>();
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        m.states.iter().map(|s| s.value.clone()).collect::<Vec<_>>(),
+        v(&["pending", "running", "paused", "done", "failed"]),
+        "ADD VALUE ... AFTER in a later migration"
+    );
+    assert_eq!(t("enqueue"), vec![(v(&[]), v(&["pending"]))], "an insert that leaves the state out: {:#?}", m.transitions);
+    assert_eq!(t("claim"), vec![(v(&["pending"]), v(&["running"]))], "enum variants through a `use ... as` alias");
+    assert_eq!(t("cancel"), vec![(v(&["paused", "pending", "running"]), v(&["failed"]))], "`< $2` bound to a variant, in enum order");
+    assert!(t("reset").is_empty(), "test modules are skipped");
+}

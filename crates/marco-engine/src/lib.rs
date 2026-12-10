@@ -18,6 +18,7 @@ mod model;
 mod prisma;
 mod python;
 mod recognize;
+mod rust;
 mod shape;
 pub mod snippet;
 mod source;

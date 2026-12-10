@@ -1,0 +1,27 @@
+repo: underway
+commit: f00ebb182b7aae0351835ec6fc6faef72fa2f2ba
+notes: "Source: https://github.com/maxcountryman/underway, MIT OR Apache-2.0. Scope: underway.task.state and underway.activity_call.state, Postgres enums written from sqlx::query! macros in Rust. Bind parameters ($n) take Rust TaskState variants mapped to the enum's snake_case labels by `#[sqlx(rename_all = \"snake_case\")]`. task_state gains 'waiting' after 'in_progress' by ALTER TYPE, so `state < 'succeeded'` in mark_cancelled is pending, in_progress or waiting. A task row's prior state comes from its own WHERE or the CTE that selects its rows. Inserts that name no state take the column default ('pending'). task_attempt and activity_call_attempt are left out: their upserts reset any prior attempt row. Test modules are excluded. move_task_to_dlq changes the queue, not the state."
+machines:
+  - name: "task.state"
+    states: ["pending", "in_progress", "waiting", "succeeded", "cancelled", "failed"]
+    initial: ["pending"]
+    transitions:
+      - {from: [], to: ["pending"], trigger: "enqueue_with_delay", write: {file: "src/queue.rs", line: 551}}
+      - {from: [], to: ["pending"], trigger: "enqueue_many_with_chunk_size", write: {file: "src/queue.rs", line: 719}}
+      - {from: ["in_progress"], to: ["failed"], trigger: "fail_stale_exhausted_tasks", write: {file: "src/queue.rs", line: 909}}
+      - {from: ["pending", "in_progress"], to: ["in_progress"], trigger: "dequeue_in_tx", write: {file: "src/queue.rs", line: 1079}}
+      - {from: ["in_progress"], to: ["succeeded"], trigger: "mark_succeeded", write: {file: "src/queue.rs", line: 1494}}
+      - {from: ["in_progress"], to: ["waiting"], trigger: "mark_waiting", write: {file: "src/queue.rs", line: 1548}}
+      - {from: ["pending", "in_progress", "waiting"], to: ["cancelled"], trigger: "mark_cancelled", write: {file: "src/queue.rs", line: 1600}}
+      - {from: ["in_progress"], to: ["pending"], trigger: "retry_after", write: {file: "src/queue.rs", line: 1662}}
+      - {from: ["in_progress"], to: ["failed"], trigger: "mark_failed", write: {file: "src/queue.rs", line: 1775}}
+      - {from: ["waiting"], to: ["pending"], trigger: "wake_waiting_task", write: {file: "src/activity_worker.rs", line: 535}}
+  - name: "activity_call.state"
+    states: ["pending", "in_progress", "succeeded", "failed"]
+    initial: ["pending"]
+    transitions:
+      - {from: [], to: ["pending"], trigger: "persist_activity_call_commands", write: {file: "src/workflow.rs", line: 1649}}
+      - {from: ["pending", "in_progress"], to: ["in_progress"], trigger: "claim_next_call", write: {file: "src/activity_worker.rs", line: 298}}
+      - {from: ["in_progress"], to: ["succeeded"], trigger: "mark_succeeded", write: {file: "src/activity_worker.rs", line: 375}}
+      - {from: ["in_progress"], to: ["pending"], trigger: "mark_failed", write: {file: "src/activity_worker.rs", line: 431}}
+      - {from: ["in_progress"], to: ["failed"], trigger: "mark_failed_terminal", write: {file: "src/activity_worker.rs", line: 488}}

@@ -89,13 +89,15 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             continue;
         }
-        if ext == "rs" && !is_excluded(&rel) && !rel.starts_with("target/") && !rel.contains("/target/") {
-            if let Ok(text) = std::fs::read_to_string(path)
-                && text.contains("command")
-            {
-                rust.push(TextFile { rel, text });
-            }
-            continue;
+        // Tauri commands are read as text; the Rust adapter also parses the file below.
+        if ext == "rs"
+            && !is_excluded(&rel)
+            && !rel.starts_with("target/")
+            && !rel.contains("/target/")
+            && let Ok(text) = std::fs::read_to_string(path)
+            && text.contains("command")
+        {
+            rust.push(TextFile { rel: rel.clone(), text });
         }
         // A Java adapter may also keep migrations as resources, so this does not claim the file.
         if ext == "sql"

@@ -242,6 +242,25 @@ A bound value joins the written states. A `WHERE` test on a parameter becomes a 
 
 pg-boss transitions rise from 83.33% / 83.33% to 91.67% / 91.67%, and triggers from 84.62% to 92.31%. `insertRetryJob` now writes `retry` or `failed`, and `moveJob` moves `active` and `created` to the states its callers pass. The remaining miss is `sendScheduledJobs`'s `completed`, which arrives inside a `json_to_recordset` payload. The other twelve goldens are unchanged. On medusa the SQL pass takes about 0.4 s.
 
+### Rust: SQL in `sqlx` macros
+
+Rust is the third adapter (`crates/marco-engine/src/rust/`). Its first slice reads SQL kept in Rust: string and raw string literals, and `sqlx::query!`-style macros, whose arguments are split at top-level commas. An argument like `TaskState::Failed as TaskState` binds the enum variant under the enum's `#[sqlx(rename_all = ...)]` (or `serde`) rule, through a `use ... as` alias when there is one. `#[cfg(test)]` modules and `#[test]` functions are skipped, as are `tests/`, `benches/`, `examples/` and `target/`.
+
+The golden underway (`f00ebb18`, MIT/Apache-2.0) was written from source review before marco read any Rust. It has two machines, `task.state` and `activity_call.state`, both Postgres enums written from `sqlx::query!`. Before this change, marco found neither.
+
+Three SQL rules came with it, and they apply to every language:
+
+* A bind parameter in an order test (`state < $3`) binds as `=` and `<>` already did.
+* `ALTER TYPE ... ADD VALUE 'x' AFTER 'y'` in a later migration places the value in the enum's order.
+* An `INSERT` that leaves a state column out creates the row at the column default. It is located at its `INSERT` keyword, and is skipped when the table name could not be rendered.
+
+| Golden | Transitions P / R | Triggers P / R |
+| --- | --- | --- |
+| underway | 100.00% / 100.00% | 100.00% / 100.00% |
+| pg-boss | 100.00% / 92.31% | 94.12% / 94.12% |
+
+The insert rule found four pg-boss creations the golden lacked, all inserts into `job` that name no state: the dead-letter copy in `failJobsBody`, `insertDeadLetterJob`, and the two redrive inserts. Each was checked in the source and added to the golden. It also matched two inserts that were not creations: a clock-table insert, whose table was a placeholder, and the flow insert, which names the state. Both stopped matching once inserts were located at their own keyword and placeholder tables were skipped. The other goldens are unchanged.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

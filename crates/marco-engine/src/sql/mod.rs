@@ -20,7 +20,7 @@ use crate::recognize::Facts;
 use crate::source::{SourceFile, TextFile};
 use crate::syntax::{one_line, text, walk};
 use parse::{Prior, base_name, is_placeholder};
-use render::{Consts, Renderer, Text, enclosing_function, function_name, is_arguments, is_list, is_string, params, positional};
+use render::{Consts, Renderer, Text, callee_name, enclosing_function, function_name, is_arguments, is_list, is_string, params, positional};
 
 /// What a column's writes in one place add up to, across the ways the statement is built.
 struct Site {
@@ -40,6 +40,15 @@ struct Site {
     params: Vec<(usize, String)>,
     /// What the rows were before, with the root whose parameters bind them.
     priors: Vec<(usize, Prior)>,
+}
+
+/// An `INSERT` that creates rows: the table as written and the columns it names.
+struct Create {
+    table: String,
+    named: BTreeSet<String>,
+    location: Location,
+    code: String,
+    trigger: String,
 }
 
 /// One file's text and how to name the code at a byte.
@@ -66,7 +75,7 @@ fn tops<'a>(r: &Renderer<'a>) -> Vec<Node<'a>> {
     }
     let mut tops: BTreeMap<(usize, usize), Node> = BTreeMap::new();
     walk(r.root, &mut |n| {
-        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, r.src)) {
+        if is_string(n.kind()) && !n.parent().is_some_and(|p| is_string(p.kind())) && sql_like(text(n, r.src)) && !in_rust_test(n, r.src) {
             let top = r.top(n);
             tops.insert((top.start_byte(), top.end_byte()), top);
         }
@@ -74,6 +83,25 @@ fn tops<'a>(r: &Renderer<'a>) -> Vec<Node<'a>> {
     // A top inside another top is rendered as part of it.
     let ranges: Vec<(usize, usize)> = tops.keys().copied().collect();
     tops.into_iter().filter(|((s, e), _)| !ranges.iter().any(|(a, b)| a <= s && e <= b && (a, b) != (s, e))).map(|(_, n)| n).collect()
+}
+
+/// Is the node inside a Rust `#[cfg(test)]` module or a `#[test]` function?
+fn in_rust_test(n: Node, src: &str) -> bool {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if matches!(p.kind(), "mod_item" | "function_item") {
+            let mut prev = p.prev_named_sibling();
+            while let Some(a) = prev.filter(|a| matches!(a.kind(), "attribute_item" | "line_comment" | "block_comment")) {
+                let t = text(a, src);
+                if t.contains("cfg(test)") || t.ends_with("test]") {
+                    return true;
+                }
+                prev = a.prev_named_sibling();
+            }
+        }
+        cur = p.parent();
+    }
+    false
 }
 
 /// A parsed code file with its renderer.
@@ -120,7 +148,7 @@ fn runs<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth
         k if is_arguments(k) => {
             if let Some(call) = p.parent() {
                 // `db.prepare(sql)` builds a statement: what runs it is what the result reaches.
-                if callee(call, r.src).is_some_and(|c| PREPARE.contains(&c)) {
+                if callee_name(call, r.src).is_some_and(|c| PREPARE.contains(&c)) {
                     let method = call
                         .parent()
                         .filter(|m| matches!(m.kind(), "member_expression" | "attribute") && m.child_by_field_name("object") == Some(call));
@@ -134,6 +162,12 @@ fn runs<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth
                 let at = args.iter().position(|a| *a == n).map_or(0, |i| i + 1);
                 out.push(Run { unit: ui, call, after: at });
             }
+        }
+        // Rust `sqlx::query!(sql, args...)`: the macro's tokens are its arguments.
+        "token_tree" if p.parent().is_some_and(|m| m.kind() == "macro_invocation") => {
+            let call = p.parent().unwrap();
+            let at = named_args(call).iter().position(|a| *a == n).map_or(0, |i| i + 1);
+            out.push(Run { unit: ui, call, after: at });
         }
         "member_expression" | "attribute" if p.child_by_field_name("object") == Some(n) => {
             if let Some(call) = p.parent().filter(|c| matches!(c.kind(), "call_expression" | "call")) {
@@ -182,18 +216,10 @@ fn runs<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth
 /// Calls that build a prepared statement rather than run it.
 const PREPARE: &[&str] = &["prepare", "prepareStatement", "prepare_cached"];
 
-/// The name a call calls: `f` in `f(...)`, `m` in `x.m(...)`.
-fn callee<'a>(call: Node, src: &'a str) -> Option<&'a str> {
-    let f = call.child_by_field_name("function")?;
-    let name = match f.kind() {
-        "member_expression" => f.child_by_field_name("property")?,
-        "attribute" => f.child_by_field_name("attribute")?,
-        _ => f,
-    };
-    Some(text(name, src))
-}
-
 fn named_args(call: Node) -> Vec<Node> {
+    if call.kind() == "macro_invocation" {
+        return macro_args(call).into_iter().filter_map(|g| g.first().copied()).collect();
+    }
     call.child_by_field_name("arguments")
         .map(crate::syntax::named_children)
         .unwrap_or_default()
@@ -246,10 +272,67 @@ fn arguments<'a>(run: &Run<'a>, src: &str) -> Vec<(String, Node<'a>)> {
     }
 }
 
+/// A Rust macro's arguments: its tokens split at top-level commas.
+fn macro_args(call: Node) -> Vec<Vec<Node>> {
+    let Some(tt) = crate::syntax::named_children(call).into_iter().find(|c| c.kind() == "token_tree") else { return Vec::new() };
+    let mut out = vec![Vec::new()];
+    let mut cursor = tt.walk();
+    let tokens: Vec<Node> = tt.children(&mut cursor).collect();
+    for t in tokens.iter().skip(1).take(tokens.len().saturating_sub(2)) {
+        match t.kind() {
+            "," => out.push(Vec::new()),
+            "line_comment" | "block_comment" => {}
+            _ => out.last_mut().unwrap().push(*t),
+        }
+    }
+    out.retain(|g| !g.is_empty());
+    out
+}
+
+/// The value of one Rust macro argument, given its first token: a string, an enum variant
+/// (`TaskState::Failed as TaskState`, through a `use ... as` alias) or a plain name.
+/// `None` for a plain name, read like any other expression, or for anything else.
+fn macro_value(r: &Renderer, first: Node) -> Option<Option<BTreeSet<String>>> {
+    let call = first.parent()?.parent()?;
+    let group = macro_args(call).into_iter().find(|g| g.first() == Some(&first))?;
+    let words: Vec<&str> = group.iter().map(|t| text(*t, r.src)).collect();
+    let words = &words[..words.iter().position(|w| *w == "as").unwrap_or(words.len())];
+    match words {
+        [.., ty, "::", variant] => {
+            let consts = r.consts();
+            let key = |ty: &str| consts.and_then(|c| c.get(&format!("{ty}.{variant}")));
+            let value = key(ty).or_else(|| key(rust_alias(r.root, r.src, ty)?));
+            Some(value.map(|v| BTreeSet::from([v.clone()])))
+        }
+        _ => None,
+    }
+}
+
+/// The name a `use path::Name as alias;` in the file gives `alias`.
+fn rust_alias<'s>(root: Node, src: &'s str, alias: &str) -> Option<&'s str> {
+    let mut found = None;
+    walk(root, &mut |n| {
+        if found.is_none()
+            && n.kind() == "use_as_clause"
+            && n.child_by_field_name("alias").is_some_and(|a| text(a, src) == alias)
+            && let Some(path) = n.child_by_field_name("path")
+        {
+            found = Some(path.child_by_field_name("name").map_or_else(|| text(path, src), |x| text(x, src)));
+        }
+    });
+    found
+}
+
 /// The literal values an expression may take: rendered in its file, or, for a parameter of the
 /// enclosing function, what that function's callers pass. `None` when some value is unknown.
 fn values<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth: usize) -> Option<BTreeSet<String>> {
     let r = &units[ui].r;
+    if n.parent().is_some_and(|p| p.kind() == "token_tree")
+        && !matches!(n.kind(), "string_literal" | "raw_string_literal")
+        && let Some(v) = macro_value(r, n)
+    {
+        return v;
+    }
     let texts = if n.kind() == "shorthand_property_identifier" { Vec::new() } else { r.render(n) };
     // A state is a short word: anything else is not a value we read.
     let word = |s: &str| !s.is_empty() && s.len() <= 64 && !s.contains(['{', ' ', '\n', '\t']);
@@ -410,9 +493,12 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
     }
 
     let mut sites: BTreeMap<(String, usize, String), Site> = BTreeMap::new();
+    // Inserts by where they are: the table as written, the columns they name, and the site.
+    let mut creates: BTreeMap<(String, usize), Create> = BTreeMap::new();
     let mut enums: HashMap<String, (Vec<String>, Location)> = HashMap::new();
     // (table as written, column) → definitions.
     let mut columns: BTreeMap<(String, String), Vec<(parse::Column, Location)>> = BTreeMap::new();
+    let mut added: Vec<parse::Added> = Vec::new();
     for (ri, (si, _, texts)) in roots.iter().enumerate() {
         let source = &sources[*si];
         for t in texts {
@@ -421,9 +507,20 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 let byte = t.origin(at).unwrap_or(0);
                 enums.entry(name).or_insert_with(|| (labels, location(source.rel, source.text, byte)));
             }
+            added.extend(read.ddl.added);
             for (table, column, def) in read.ddl.tables {
                 let byte = t.origin(def.at).unwrap_or(0);
                 columns.entry((table, column)).or_default().push((def, location(source.rel, source.text, byte)));
+            }
+            for (table, named, at) in read.inserts {
+                let Some(byte) = t.origin(at) else { continue };
+                creates.entry((source.rel.to_string(), byte)).or_insert_with(|| Create {
+                    table,
+                    named,
+                    location: location(source.rel, source.text, byte),
+                    code: line_at(source.text, byte),
+                    trigger: (source.trigger)(byte),
+                });
             }
             for w in read.writes {
                 if w.column.starts_with('{') {
@@ -458,6 +555,13 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     site.priors.push((ri, w.prior));
                 }
             }
+        }
+    }
+
+    // Values a later migration adds to an enum another one creates.
+    for (name, value, place) in &added {
+        if let Some((labels, _)) = enums.get_mut(name) {
+            parse::add_label(labels, value, place.as_ref());
         }
     }
 
@@ -546,7 +650,12 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
             add(v, &mut values);
         }
         let mut found: BTreeSet<String> = check.clone();
-        let defaults: Vec<String> = defs.iter().filter_map(|(d, _)| d.default.clone()).collect();
+        let defaults: Vec<String> = defs.iter().filter_map(|(d, _)| d.default.clone()).fold(Vec::new(), |mut v, d| {
+            if !v.contains(&d) {
+                v.push(d);
+            }
+            v
+        });
         found.extend(defaults.iter().cloned());
         for s in &sites {
             found.extend(s.literals.iter().chain(&s.bound).cloned());
@@ -611,6 +720,30 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 reason: Some(reason),
                 rule: Some("sql".into()),
             });
+        }
+        // An insert that leaves the column out creates the row at its default.
+        if !defaults.is_empty() {
+            for c in creates.values() {
+                if resolve(&c.table, &column) != table || c.named.iter().any(|n| n.eq_ignore_ascii_case(&column)) {
+                    continue;
+                }
+                d.transitions.push(Transition {
+                    from: vec![],
+                    to: defaults.clone(),
+                    initial: true,
+                    trigger: c.trigger.clone(),
+                    kind: WriteKind::Create,
+                    from_source: FromSource::None,
+                    guards: Vec::new(),
+                    excludes_self_loop: false,
+                    event: None,
+                    write: c.location.clone(),
+                    code: c.code.clone(),
+                    confidence: Confidence::High,
+                    reason: Some(format!("an INSERT leaves `{column}` to its default")),
+                    rule: Some("sql".into()),
+                });
+            }
         }
         initial.sort();
         initial.dedup();

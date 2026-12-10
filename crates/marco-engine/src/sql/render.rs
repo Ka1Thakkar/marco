@@ -91,7 +91,7 @@ fn branches(a: Vec<Text>, b: Vec<Text>) -> Vec<Text> {
 }
 
 pub(super) fn is_string(kind: &str) -> bool {
-    matches!(kind, "string" | "template_string" | "string_literal" | "text_block" | "concatenated_string")
+    matches!(kind, "string" | "template_string" | "string_literal" | "raw_string_literal" | "text_block" | "concatenated_string")
 }
 
 fn is_function(kind: &str) -> bool {
@@ -108,6 +108,8 @@ fn is_function(kind: &str) -> bool {
             | "constructor_declaration"
             | "lambda_expression"
             | "lambda"
+            | "function_item"
+            | "closure_expression"
     )
 }
 
@@ -164,6 +166,10 @@ pub(super) fn params<'s>(f: Node, src: &'s str) -> Vec<&'s str> {
     }
     for p in named_children(list) {
         if p.kind() == "comment" {
+            continue;
+        }
+        // Rust `&self` is not passed by position.
+        if p.kind() == "self_parameter" {
             continue;
         }
         // A destructured parameter binds nothing by position.
@@ -227,6 +233,8 @@ impl<'a> Renderer<'a> {
         let (name, value) = match n.kind() {
             "variable_declarator" => (n.child_by_field_name("name")?, n.child_by_field_name("value")?),
             "assignment" | "assignment_expression" => (n.child_by_field_name("left")?, n.child_by_field_name("right")?),
+            "let_declaration" => (n.child_by_field_name("pattern")?, n.child_by_field_name("value")?),
+            "const_item" | "static_item" => (n.child_by_field_name("name")?, n.child_by_field_name("value")?),
             _ => return None,
         };
         (name.kind() == "identifier").then(|| (text(name, self.src), value))
@@ -377,6 +385,8 @@ impl<'a> Renderer<'a> {
         let delimiter = |c: &Node| !c.is_named() || matches!(c.kind(), "string_start" | "string_end");
         let (start, end) = match (all.first(), all.last()) {
             (Some(f), Some(l)) if all.len() >= 2 && delimiter(f) && delimiter(l) => (f.end_byte(), l.start_byte()),
+            // A Rust raw string `r#"..."#` keeps only its content as a child.
+            _ if n.kind() == "raw_string_literal" && all.len() == 1 => (all[0].start_byte(), all[0].end_byte()),
             _ => {
                 // A single token: strip the quotes by hand.
                 let raw = text(n, self.src);
@@ -538,9 +548,27 @@ impl<'a> Renderer<'a> {
                     }
                 }
             }
+            // A Rust enum's variants, as sqlx stores them (`#[sqlx(rename_all = "snake_case")]`).
+            if n.kind() == "enum_item"
+                && let Some(name) = n.child_by_field_name("name").map(|x| text(x, src))
+                && let Some(body) = n.child_by_field_name("body")
+            {
+                let all = rust_rename(n, "rename_all", src);
+                for v in named_children(body).into_iter().filter(|v| v.kind() == "enum_variant") {
+                    if let Some(k) = v.child_by_field_name("name").map(|x| text(x, src)) {
+                        let value = rust_rename(v, "rename", src).unwrap_or_else(|| renamed(k, all.as_deref()));
+                        out.push((format!("{name}.{k}"), value));
+                    }
+                }
+            }
             stack.extend(named_children(n).into_iter().filter(|c| !is_function(c.kind())));
         }
         out
+    }
+
+    /// The workspace's constants, once every file has given its own.
+    pub fn consts(&self) -> Option<&'a Consts> {
+        self.consts.get()
     }
 
     fn class(&self, name: &str) -> Option<Node<'a>> {
@@ -712,6 +740,9 @@ pub(super) fn callee_name<'s>(call: Node, src: &'s str) -> Option<&'s str> {
         "identifier" => Some(text(f, src)),
         "member_expression" => f.child_by_field_name("property").map(|n| text(n, src)),
         "attribute" => f.child_by_field_name("attribute").map(|n| text(n, src)),
+        // Rust `x.f()`, `Type::f()`
+        "field_expression" => f.child_by_field_name("field").map(|n| text(n, src)),
+        "scoped_identifier" => f.child_by_field_name("name").map(|n| text(n, src)),
         _ => None,
     }
 }
@@ -807,4 +838,54 @@ fn class_member<'t>(class: Node<'t>, prop: &str, src: &str) -> Option<Node<'t>> 
         }
     }
     None
+}
+
+/// The `key = "value"` a Rust item's `#[sqlx(...)]` attribute gives (`rename_all`,
+/// `rename`), or else its `#[serde(...)]` one.
+fn rust_rename(item: Node, key: &str, src: &str) -> Option<String> {
+    let mut attrs = Vec::new();
+    let mut prev = item.prev_named_sibling();
+    while let Some(a) = prev.filter(|a| matches!(a.kind(), "attribute_item" | "line_comment" | "block_comment")) {
+        if a.kind() == "attribute_item" {
+            attrs.push(text(a, src));
+        }
+        prev = a.prev_named_sibling();
+    }
+    let find = |tool: &str| {
+        attrs.iter().filter(|a| a.trim_start_matches("#[").starts_with(tool)).find_map(|a| {
+            let at = a.find(key)?;
+            let rest = a[at + key.len()..].trim_start();
+            // `rename` must not match the start of `rename_all`.
+            let rest = rest.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+            Some(rest[..rest.find('"')?].to_string())
+        })
+    };
+    find("sqlx").or_else(|| find("serde"))
+}
+
+/// A Rust variant name under a `rename_all` rule.
+fn renamed(name: &str, rule: Option<&str>) -> String {
+    let words = || {
+        let mut out: Vec<String> = Vec::new();
+        for (i, c) in name.char_indices() {
+            if c.is_uppercase() && i > 0 || out.is_empty() {
+                out.push(String::new());
+            }
+            out.last_mut().unwrap().push(c);
+        }
+        out
+    };
+    match rule {
+        Some("lowercase") => name.to_lowercase(),
+        Some("UPPERCASE") => name.to_uppercase(),
+        Some("snake_case") => words().join("_").to_lowercase(),
+        Some("SCREAMING_SNAKE_CASE") => words().join("_").to_uppercase(),
+        Some("kebab-case") => words().join("-").to_lowercase(),
+        Some("SCREAMING-KEBAB-CASE") => words().join("-").to_uppercase(),
+        Some("camelCase") => {
+            let mut c = name.chars();
+            c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+        }
+        _ => name.to_string(),
+    }
 }

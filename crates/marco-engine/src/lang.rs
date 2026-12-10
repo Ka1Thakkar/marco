@@ -47,7 +47,7 @@ pub(crate) trait Language: Sync {
 }
 
 /// Every language besides TypeScript, in the order their files are kept.
-pub(crate) const LANGUAGES: &[&dyn Language] = &[&crate::java::Java, &crate::python::Python];
+pub(crate) const LANGUAGES: &[&dyn Language] = &[&crate::java::Java, &crate::python::Python, &crate::rust::Rust];
 
 /// One language's files: parsed sources and the resources it asked for.
 #[derive(Default)]

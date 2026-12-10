@@ -230,8 +230,8 @@ pub(super) enum Test {
     NotIn(BTreeSet<String>),
     /// `state < 'active'`: an order comparison, meaningful for an enum.
     Order(String, String),
-    /// `state = $2` (or `<>` when negated): a parameter the caller binds.
-    Param(String, bool),
+    /// `state = $2` (`<>`, `<`, ...): the operator and a parameter the caller binds.
+    Param(String, String),
 }
 
 /// What a query says about the prior state: tests that must all hold, or a
@@ -279,6 +279,24 @@ pub(super) struct Ddl {
     pub enums: Vec<(String, Vec<String>, usize)>,
     /// Table as written, column, definition.
     pub tables: Vec<(String, String, Column)>,
+    /// `ALTER TYPE e ADD VALUE 'x' [BEFORE | AFTER 'y']` on an enum another text creates:
+    /// the enum, the value, and the label it goes before (`false`) or after (`true`).
+    pub added: Vec<Added>,
+}
+
+/// An `INSERT` that creates rows: the table as written, the columns it names, and where it starts.
+pub(super) type Inserted = (String, BTreeSet<String>, usize);
+
+/// An enum, a value added to it, and the label it goes before (`false`) or after (`true`).
+pub(super) type Added = (String, String, Option<(bool, String)>);
+
+/// Add a value to an enum's labels where `ALTER TYPE ... ADD VALUE` puts it.
+pub(super) fn add_label(labels: &mut Vec<String>, value: &str, place: Option<&(bool, String)>) {
+    if labels.iter().any(|l| l == value) {
+        return;
+    }
+    let at = place.and_then(|(after, anchor)| labels.iter().position(|l| l == anchor).map(|p| p + usize::from(*after))).unwrap_or(labels.len());
+    labels.insert(at, value.to_string());
 }
 
 /// The last part of a qualified name, without placeholder braces: `{schema}.{table}` → `table`.
@@ -617,8 +635,8 @@ impl Reader<'_> {
         }
         if let Some(p) = param(t, rhs, e) {
             return match op {
-                "=" => Some(Test::Param(p, false)),
-                "<>" | "!=" => Some(Test::Param(p, true)),
+                "=" | "<>" | "<" | "<=" | ">" | ">=" => Some(Test::Param(p, op.to_string())),
+                "!=" => Some(Test::Param(p, "<>".to_string())),
                 _ => None,
             };
         }
@@ -857,18 +875,21 @@ impl Reader<'_> {
         out
     }
 
-    fn insert(&self, i: usize) -> Vec<Write> {
+    /// The writes of an `INSERT`, and the insert itself when it creates rows.
+    fn insert(&self, i: usize) -> (Vec<Write>, Option<Inserted>) {
         let t = self.t;
         if t.get(i + 1).is_none_or(|x| !x.is("into")) {
-            return vec![];
+            return (vec![], None);
         }
-        let Some((name, after)) = name_at(t, i + 2) else { return vec![] };
+        let Some((name, after)) = name_at(t, i + 2) else { return (vec![], None) };
+        // The `INSERT` keyword is where the statement's own text is, even when the table is not.
+        let name_at_byte = t[i].at;
         let (_, after) = match t.get(after) {
             Some(x) if x.is("as") => alias_at(t, after),
             _ => (None, after),
         };
         if t.get(after).is_none_or(|x| x.kind != K::Open) {
-            return vec![];
+            return (vec![], None);
         }
         let close = close_of(t, after);
         let columns: Vec<(String, usize)> = split(t, after + 1, close, |x| x.kind == K::Comma)
@@ -899,7 +920,7 @@ impl Reader<'_> {
             rows.push(split(t, s, from, |x| x.kind == K::Comma));
             source = Some((from, end));
         } else {
-            return vec![];
+            return (vec![], None);
         }
         // `INSERT ... SELECT ... FROM deleted`, where `deleted` deletes from the same table: a move.
         let moved = source.and_then(|(s, e)| {
@@ -935,7 +956,9 @@ impl Reader<'_> {
             let reads = source.map(|(s, e)| self.reads(s, e)).unwrap_or_default();
             out.push(Write { kind, table: name.clone(), column: column.clone(), at: *at, value, prior, reads });
         }
-        out
+        let created = (moved.is_none() && !is_placeholder(&name))
+            .then(|| (name.clone(), columns.iter().map(|(c, _)| c.to_ascii_lowercase()).collect(), name_at_byte));
+        (out, created)
     }
 
     fn ddl(&self, ddl: &mut Ddl) {
@@ -959,12 +982,17 @@ impl Reader<'_> {
                     }
                 }
                 ("alter", Some("type")) => {
-                    // `ALTER TYPE s ADD VALUE [IF NOT EXISTS] 'x'`
+                    // `ALTER TYPE s ADD VALUE [IF NOT EXISTS] 'x' [BEFORE | AFTER 'y']`
                     let Some((name, after)) = name_at(t, j + 1) else { continue };
                     if let Some(v) = (after..(after + 6).min(t.len())).find(|&k| t[k].kind == K::Str) {
                         let base = base_name(&name);
-                        if let Some(e) = ddl.enums.iter_mut().find(|e| e.0 == base) {
-                            e.1.push(t[v].text.clone());
+                        let place = match (t.get(v + 1), t.get(v + 2).filter(|x| x.kind == K::Str)) {
+                            (Some(w), Some(y)) if w.is("before") || w.is("after") => Some((w.is("after"), y.text.clone())),
+                            _ => None,
+                        };
+                        match ddl.enums.iter_mut().find(|e| e.0 == base) {
+                            Some(e) => add_label(&mut e.1, &t[v].text, place.as_ref()),
+                            None => ddl.added.push((base, t[v].text.clone(), place)),
                         }
                     }
                 }
@@ -1147,6 +1175,9 @@ pub(super) fn and(a: Prior, b: Prior) -> Prior {
 /// What one SQL text holds.
 pub(super) struct Read {
     pub writes: Vec<Write>,
+    /// Every `INSERT` that creates rows in a named table: the table as written, the columns
+    /// it names, and where the statement starts. A state column it leaves out takes its default.
+    pub inserts: Vec<Inserted>,
     pub ddl: Ddl,
 }
 
@@ -1155,17 +1186,20 @@ pub(super) fn read(text: &str) -> Read {
     let t = lex(text);
     let r = Reader::new(&t);
     let mut writes = Vec::new();
+    let mut inserts = Vec::new();
     for i in 0..t.len() {
         let prev = i.checked_sub(1).map(|p| t[p].text.as_str());
         if t[i].is("update") && !matches!(prev, Some("for") | Some("do") | Some("on") | Some("key")) {
             writes.extend(r.update(i));
         } else if t[i].is("insert") {
-            writes.extend(r.insert(i));
+            let (w, created) = r.insert(i);
+            writes.extend(w);
+            inserts.extend(created);
         }
     }
     let mut ddl = Ddl::default();
     r.ddl(&mut ddl);
-    Read { writes, ddl }
+    Read { writes, inserts, ddl }
 }
 
 /// The states a prior allows, given the column's known states in declared
@@ -1226,10 +1260,12 @@ pub(super) fn bind(prior: &Prior, value: &dyn Fn(&str) -> Option<BTreeSet<String
                 .iter()
                 .filter_map(|t| match t {
                     // Each run tests one value: `<> $1` bound to several leaves every state possible.
-                    Test::Param(p, negated) => value(p).and_then(|v| match negated {
-                        false => Some(Test::In(v)),
-                        true if v.len() == 1 => Some(Test::NotIn(v)),
-                        true => None,
+                    // Each run tests one value: `<> $1` or `< $1` bound to several says nothing.
+                    Test::Param(p, op) => value(p).and_then(|v| match op.as_str() {
+                        "=" => Some(Test::In(v)),
+                        _ if v.len() != 1 => None,
+                        "<>" => Some(Test::NotIn(v)),
+                        _ => Some(Test::Order(op.clone(), v.into_iter().next()?)),
                     }),
                     t => Some(t.clone()),
                 })
@@ -1340,16 +1376,16 @@ mod tests {
     fn parameters_are_keyed() {
         let w = read("UPDATE jobs SET status = $3::job_state WHERE id = $1 AND status <> $2").writes;
         assert_eq!(w[0].value.params, BTreeSet::from(["3".to_string()]));
-        assert_eq!(w[0].prior, Prior::All(vec![Test::Param("2".into(), true)]));
+        assert_eq!(w[0].prior, Prior::All(vec![Test::Param("2".into(), "<>".into())]));
         let w = read("UPDATE jobs SET status = ? WHERE id = ? AND status = ?").writes;
         assert_eq!(
             (w[0].value.params.clone(), w[0].prior.clone()),
-            (BTreeSet::from(["1".to_string()]), Prior::All(vec![Test::Param("3".into(), false)]))
+            (BTreeSet::from(["1".to_string()]), Prior::All(vec![Test::Param("3".into(), "=".into())]))
         );
         let w = read("UPDATE jobs SET status = %(next)s WHERE status = :prev").writes;
         assert_eq!(
             (w[0].value.params.clone(), w[0].prior.clone()),
-            (BTreeSet::from(["next".to_string()]), Prior::All(vec![Test::Param("prev".into(), false)]))
+            (BTreeSet::from(["next".to_string()]), Prior::All(vec![Test::Param("prev".into(), "=".into())]))
         );
         let bound = bind(&w[0].prior, &|k| (k == "prev").then(|| BTreeSet::from(["a".to_string()])));
         assert_eq!(allowed(&bound, &[], false), Some(BTreeSet::from(["a".to_string()])));
