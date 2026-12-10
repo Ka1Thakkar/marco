@@ -3,11 +3,14 @@
 //! `sqlx::query!` macros is read by the shared `sql` module.
 
 mod domains;
+mod flow;
 
 use ast_grep_language::SupportLang;
 use tree_sitter::Node;
 
-use crate::lang::{LangFiles, Language};
+use marco_graph::Graph;
+
+use crate::lang::{Flow, LangFiles, Language};
 use crate::model::Domain;
 use crate::syntax::{named_children, text, walk};
 
@@ -37,6 +40,9 @@ impl Language for Rust {
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
         domains::domains(&files.sources)
+    }
+    fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
+        flow::flow(&files.sources, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         n.kind() == "function_item"

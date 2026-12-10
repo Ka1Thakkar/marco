@@ -2733,6 +2733,110 @@ mod tests {
 }
 
 #[test]
+fn rust_flow_from_routes_and_jobs_to_writes() {
+    let models = r#"
+pub enum OrderState { Draft, Placed, Shipped, Cancelled }
+pub struct Order { pub id: u64, pub state: OrderState }
+impl Order {
+    pub fn place(&mut self) { self.state = OrderState::Placed; }
+    pub fn ship(&mut self) { self.state = OrderState::Shipped; }
+    pub fn cancel(&mut self) { self.state = OrderState::Cancelled; }
+}
+pub fn find(id: u64) -> Order { Order { id, state: OrderState::Draft } }
+pub fn unrelated() {}
+"#;
+    let rocket_api = r#"
+use rocket::{post, routes, Route};
+use crate::models::{find, Order};
+
+pub fn routes() -> Vec<Route> {
+    let mut r = routes![place_order];
+    r.append(&mut admin::routes());
+    r
+}
+
+#[post("/orders/<id>/place?<force>")]
+fn place_order(id: u64, force: bool) {
+    let mut order = find(id);
+    order.place();
+}
+"#;
+    let rocket_admin = r#"
+use rocket::{post, routes, Route};
+pub fn routes() -> Vec<Route> { routes![cancel_order] }
+
+#[post("/orders/<id>/cancel")]
+fn cancel_order(id: u64) {
+    let mut order: Order = crate::models::find(id);
+    order.cancel();
+}
+"#;
+    let rocket_main = r#"
+use api::routes as core_routes;
+fn launch(base: &str) {
+    rocket::build().mount([base, "/api"].concat(), core_routes());
+    let mut sched = JobScheduler::new();
+    sched.add(Job::new(CONFIG.ship_schedule().parse().unwrap(), || { ship_all(); }));
+}
+fn ship_all() {
+    let mut order = models::find(1);
+    order.ship();
+}
+"#;
+    let axum = r#"
+use axum::{routing::{get, post}, Router};
+pub fn router() -> Router {
+    Router::new().nest("/v2", Router::new().route("/orders/:id/ship", post(ship_handler).get(show)))
+}
+async fn ship_handler() { super::ship_all(); }
+async fn show() { crate::models::unrelated(); }
+fn app() -> Router { Router::new().nest("/svc", router()) }
+"#;
+    let actix = r#"
+use actix_web::web;
+fn config(cfg: &mut web::ServiceConfig) {
+    cfg.service(web::scope("/act").service(web::resource("/orders/{id}/place").route(web::post().to(place_it))));
+}
+async fn place_it() { let mut o = crate::models::find(2); o.place(); }
+"#;
+    let g = index_sources(
+        &[
+            ("src/models.rs", models),
+            ("src/api/mod.rs", rocket_api),
+            ("src/api/admin.rs", rocket_admin),
+            ("src/main.rs", rocket_main),
+            ("src/web/axum_routes.rs", axum),
+            ("src/web/actix_routes.rs", actix),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(
+        edge("serves", "endpoint:http:POST /api/orders/:id/place", "src/api/mod.rs:place_order"),
+        "a mount through a re-exported helper, query dropped: {all:#?}"
+    );
+    assert!(
+        edge("serves", "endpoint:http:POST /api/orders/:id/cancel", "src/api/admin.rs:cancel_order"),
+        "routes appended from another module's helper"
+    );
+    assert!(edge("calls", "src/api/mod.rs:place_order", "src/models.rs:place"), "a method on a local's type");
+    assert!(edge("calls", "src/api/admin.rs:cancel_order", "src/models.rs:cancel"), "an annotated local");
+    assert!(edge("serves", "endpoint:schedule:ship_all", "src/main.rs:ship_all"), "a scheduled job's closure");
+    assert!(
+        edge("serves", "endpoint:http:POST /svc/v2/orders/:id/ship", "axum_routes.rs:ship_handler"),
+        "axum nest around a route and around the router function: {all:#?}"
+    );
+    assert!(edge("calls", "axum_routes.rs:ship_handler", "src/main.rs:ship_all"));
+    assert!(edge("serves", "endpoint:http:POST /act/orders/:id/place", "actix_routes.rs:place_it"), "actix scope and resource");
+    assert!(edge("serves", "endpoint:http:GET /svc/v2/orders/:id/ship", "axum_routes.rs:show"), "a chained method router");
+    assert!(!g.nodes.iter().any(|n| n.id.ends_with("models.rs:unrelated")), "calls that reach no state are dropped");
+}
+
+#[test]
 fn rust_enums_fields_writes_and_guards() {
     let models = r#"
 pub enum OrderState { Draft, Placed, Shipped, Cancelled }

@@ -294,6 +294,33 @@ The unscored `MembershipStatus` machine was reviewed by hand against the source:
 
 Kind fields that are later changed (`TwoFactorType`, `DeviceType`) show as lifecycles, as Java and Python enums do. The other goldens are unchanged. Indexing vaultwarden takes about 2.5 s.
 
+### Rust: routes, jobs and calls
+
+The third slice (`rust/flow.rs`) links what starts a write to the function that makes it.
+
+* **Routes.**
+  * Rocket and Actix attribute routes (`#[post("/x/<id>")]`). The query part (`?<q>`) is dropped.
+  * Rocket mounts: `.mount(prefix, ..)` gathers the handlers in `routes![..]`, following helper functions such as `api::routes()` and `routes.append(&mut x::routes())`, and `use .. as` re-exports. A prefix built as `[base, "/api"].concat()` keeps only its literal parts.
+  * Axum `.route("/x", post(a).get(b))` under `.nest(..)`. This includes a nest around the function that builds the router.
+  * Actix `web::scope`, `web::resource(..).route(web::post().to(h))` and `.route("/x", web::get().to(h))`.
+* **Jobs.** `Job::new(schedule, || ..)` (job_scheduler, tokio-cron-scheduler) is a schedule endpoint for each function its closure calls.
+* **Calls.** Calls are resolved in this order:
+  * a name in the same file
+  * `module::name` by module path
+  * `Type::name` and `Self::name` by `impl`
+  * a method by its receiver's type (`self`, typed parameters, `let` bindings)
+  * otherwise, the only function or method of that name, at medium confidence
+
+  Calls that reach no write are pruned.
+
+On vaultwarden, 9 entry points reach the `EmergencyAccessStatus` writes:
+
+* 7 routes under `/api/emergency-access`, through the mount in `main.rs`
+* the registration route
+* the request-timeout job
+
+The scored goldens are unchanged, since flow does not affect transitions.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

@@ -64,7 +64,7 @@ impl Vals {
     }
 }
 
-struct Index<'t> {
+pub(super) struct Index<'t> {
     files: &'t [SourceFile],
     enums: Vec<Enum<'t>>,
     by_name: HashMap<String, Vec<usize>>,
@@ -75,7 +75,7 @@ struct Index<'t> {
 }
 
 impl<'t> Index<'t> {
-    fn new(files: &'t [SourceFile]) -> Self {
+    pub(super) fn new(files: &'t [SourceFile]) -> Self {
         let mut ix = Index { files, enums: Vec::new(), by_name: HashMap::new(), calls: HashMap::new(), names: RefCell::new(HashMap::new()) };
         for (fi, f) in files.iter().enumerate() {
             let src = f.text.as_str();
@@ -284,7 +284,7 @@ impl<'t> Index<'t> {
 
     /// The type a receiver is: `self` in an impl, a parameter's annotation, or the type a `let`
     /// builds it from (`Type { .. }`, `Type::find(..)`).
-    fn receiver_type(&self, fi: usize, recv: Node<'t>) -> Option<String> {
+    pub(super) fn receiver_type(&self, fi: usize, recv: Node<'t>) -> Option<String> {
         let src = self.src(fi);
         match recv.kind() {
             "self" => impl_type(recv, src),
@@ -775,7 +775,7 @@ fn last_expression(block: Node) -> Option<Node> {
 }
 
 /// The function a node is in, through closures.
-fn function(n: Node) -> Option<Node> {
+pub(super) fn function(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if p.kind() == "function_item" {
@@ -879,12 +879,12 @@ fn params<'s>(f: Node, src: &'s str) -> Vec<&'s str> {
         .collect()
 }
 
-fn has_self(f: Node) -> bool {
+pub(super) fn has_self(f: Node) -> bool {
     f.child_by_field_name("parameters").is_some_and(|l| named_children(l).iter().any(|p| p.kind() == "self_parameter"))
 }
 
 /// The type of the `impl` a node is in.
-fn impl_type(n: Node, src: &str) -> Option<String> {
+pub(super) fn impl_type(n: Node, src: &str) -> Option<String> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if p.kind() == "impl_item" {
@@ -911,7 +911,7 @@ fn type_path(t: &str) -> String {
     t.split('<').next().unwrap_or(t).trim().to_string()
 }
 
-fn last_segment(path: &str) -> &str {
+pub(super) fn last_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path).trim()
 }
 
