@@ -261,6 +261,20 @@ Three SQL rules came with it, and they apply to every language:
 
 The insert rule found four pg-boss creations the golden lacked, all inserts into `job` that name no state: the dead-letter copy in `failJobsBody`, `insertDeadLetterJob`, and the two redrive inserts. Each was checked in the source and added to the golden. It also matched two inserts that were not creations: a clock-table insert, whose table was a placeholder, and the flow insert, which names the state. Both stopped matching once inserts were located at their own keyword and placeholder tables were skipped. The other goldens are unchanged.
 
+### SQL: recordset fields and tables declared in code
+
+Two remaining misses closed:
+
+* **Recordset fields.** pg-boss's `sendScheduledJobs` runs `insertJobs` with `{ text, values: [JSON.stringify(jobs)] }`, and the statement reads `json_to_recordset($1) AS j (state job_state, ...)`. A column of the recordset now binds to the field the caller's objects set: from an array literal, or pushed onto an array in the same function. A query config object runs the statement it carries, with `values` taken by position. A field the objects never set keeps the statement's own fallback (`COALESCE(j.state, 'created')`). Values the caller sets on the records it builds also count as initial states. A plain parameter bound on insert still does not count, since it usually carries an existing record's state over.
+* **Tables declared in code.** pgqueuer declares its tables with a schema DSL, `Table(name=TableName(settings.schedules_table), columns=(column("status", status, default=f"'queued'::{status}"), ...))`. A `Table(..)` call (this DSL, SQLAlchemy Core) now declares its columns and their defaults, under the last part of its name. Every column counts, not just those with defaults. Otherwise the one table with a defaulted `status` would take every write whose table is a placeholder.
+
+| Golden | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- |
+| pg-boss | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| pgqueuer | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+The other goldens are unchanged.
+
 ### Rust: enums, fields and writes
 
 The second slice reads Rust code itself (`rust/domains.rs`).

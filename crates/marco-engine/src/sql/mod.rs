@@ -36,6 +36,9 @@ struct Site {
     literals: BTreeSet<String>,
     /// Values bound to written parameters by the code that runs the statement.
     bound: BTreeSet<String>,
+    /// The subset bound to fields of the records a caller builds (`json_to_recordset($1)` over
+    /// `[{ state: 'completed' }]`): new rows, so an insert of them starts there.
+    built: BTreeSet<String>,
     dynamic: bool,
     /// Parameters written, with the statement root that binds them.
     params: Vec<(usize, String)>,
@@ -184,6 +187,16 @@ fn runs<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, depth
                 runs(units, calls, ui, u, depth + 1, out);
             }
         }
+        // node-postgres's query config, `{ text: sql, values: [..] }` (and `sql`/`query` keys): the
+        // object runs the statement with its own parameter list.
+        "pair"
+            if p.child_by_field_name("value") == Some(n)
+                && p.child_by_field_name("key").is_some_and(|k| matches!(text(k, r.src).trim_matches(['"', '\'']), "text" | "sql" | "query")) =>
+        {
+            if let Some(object) = p.parent().filter(|o| matches!(o.kind(), "object" | "dictionary")) {
+                out.push(Run { unit: ui, call: object, after: 0 });
+            }
+        }
         "return_statement" | "arrow_function" => {
             let Some(name) = enclosing_function(n).and_then(|f| function_name(f, r.src)) else { return };
             let callers = calls.get(name).map(Vec::as_slice).unwrap_or_default();
@@ -215,6 +228,24 @@ fn named_args(call: Node) -> Vec<Node> {
 /// The parameter each argument of a run binds: a list binds `1`, `2`, ...; an object or dict
 /// binds by key; plain arguments bind by position and keyword.
 fn arguments<'a>(run: &Run<'a>, src: &str) -> Vec<(String, Node<'a>)> {
+    // A query config object: its `values` (or `params`) list, by position.
+    if matches!(run.call.kind(), "object" | "dictionary") {
+        let list = crate::syntax::named_children(run.call).into_iter().filter(|p| p.kind() == "pair").find_map(|p| {
+            let key = text(p.child_by_field_name("key")?, src).trim_matches(['"', '\'']);
+            matches!(key, "values" | "params" | "parameters").then(|| p.child_by_field_name("value")).flatten()
+        });
+        return list
+            .filter(|l| is_list(l.kind()))
+            .map(|l| {
+                crate::syntax::named_children(l)
+                    .into_iter()
+                    .filter(|c| c.kind() != "comment")
+                    .enumerate()
+                    .map(|(i, e)| ((i + 1).to_string(), e))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
     let args = named_args(run.call);
     let rest = &args[run.after.min(args.len())..];
     match rest.first() {
@@ -338,6 +369,123 @@ fn values<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>, dep
 
 /// What each run of a statement binds its parameters to.
 type Binding = HashMap<String, Option<BTreeSet<String>>>;
+
+/// The columns a table declared in code has, with their defaults: a `Table(..)` call (a schema
+/// DSL, SQLAlchemy Core) named by its first argument or `name=`, holding
+/// `column("status", .., default="'queued'")` or `Column("status", server_default="queued")`.
+/// Every column counts, so a placeholder table that names one resolves among all that have it. The table is the name's last part
+/// (`TableName(settings.schedules_table)` → `schedules_table`), as statements that interpolate it
+/// name it. Each is (table, column, default, offset).
+fn dsl_columns(file: &SourceFile) -> Vec<(String, String, Option<String>, usize)> {
+    let src = file.text.as_str();
+    let mut out = Vec::new();
+    // A keyword argument's value, and the first positional argument.
+    fn kwarg<'t>(call: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
+        crate::syntax::named_children(call.child_by_field_name("arguments")?)
+            .into_iter()
+            .find(|a| a.kind() == "keyword_argument" && a.child_by_field_name("name").is_some_and(|n| text(n, src) == name))
+            .and_then(|a| a.child_by_field_name("value"))
+    }
+    fn first(call: Node<'_>) -> Option<Node<'_>> {
+        named_args(call).into_iter().find(|a| a.kind() != "keyword_argument")
+    }
+    // `'queued'::status_type` or `"queued"`: the first quoted word.
+    let literal = |n: Node| {
+        let t = text(n, src);
+        let t = t.trim_start_matches(['f', 'r', 'b', 'F', 'R', 'B']);
+        let q = t.chars().next()?;
+        let inner = t.strip_prefix(q)?.strip_suffix(q)?;
+        let word = match inner.split_once('\'') {
+            Some((_, rest)) => rest.split('\'').next().unwrap_or(""),
+            None => inner,
+        };
+        (!word.is_empty() && word.len() <= 64 && word.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')).then(|| word.to_string())
+    };
+    walk(file.tree_root(), &mut |n| {
+        if !matches!(n.kind(), "call" | "call_expression") || !matches!(callee_name(n, src), Some("Table" | "table")) {
+            return;
+        }
+        let Some(name) = kwarg(n, "name", src).or_else(|| first(n)) else { return };
+        let table = match literal(name) {
+            Some(t) if is_string(name.kind()) => t,
+            _ => {
+                let mut last = None;
+                walk(name, &mut |x| {
+                    if matches!(x.kind(), "identifier" | "property_identifier") {
+                        last = Some(text(x, src));
+                    }
+                });
+                match last {
+                    Some(l) => l.to_string(),
+                    None => return,
+                }
+            }
+        };
+        walk(n, &mut |c| {
+            if !matches!(c.kind(), "call" | "call_expression") || !matches!(callee_name(c, src), Some("column" | "Column")) {
+                return;
+            }
+            let Some(col) = first(c).filter(|f| is_string(f.kind())).and_then(literal) else { return };
+            let default = kwarg(c, "default", src).or_else(|| kwarg(c, "server_default", src)).and_then(literal);
+            out.push((table.clone(), col, default, c.start_byte()));
+        });
+    });
+    out
+}
+
+/// The values each property takes in the objects an argument serializes, for a statement that
+/// reads them back with `json_to_recordset`: `JSON.stringify(jobs)` (or `json.dumps`), where
+/// `jobs` is an array literal or is filled by `jobs.push({..})` in the same function.
+fn fields<'a>(units: &[Unit<'a>], calls: &Calls<'a>, ui: usize, n: Node<'a>) -> HashMap<String, BTreeSet<String>> {
+    let src = units[ui].r.src;
+    let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut n = n;
+    if n.kind() == "call" || n.kind() == "call_expression" {
+        if !matches!(callee_name(n, src), Some("stringify" | "dumps")) {
+            return out;
+        }
+        let Some(&first) = named_args(n).first() else { return out };
+        n = first;
+    }
+    let mut objects = Vec::new();
+    let elements = |list: Node<'a>, objects: &mut Vec<Node<'a>>| {
+        objects.extend(crate::syntax::named_children(list).into_iter().filter(|e| matches!(e.kind(), "object" | "dictionary")));
+    };
+    if is_list(n.kind()) {
+        elements(n, &mut objects);
+    } else if n.kind() == "identifier" {
+        let name = text(n, src);
+        let Some(f) = enclosing_function(n) else { return out };
+        crate::syntax::walk(f, &mut |x| match x.kind() {
+            "variable_declarator" | "assignment"
+                if x.child_by_field_name("name").or_else(|| x.child_by_field_name("left")).is_some_and(|v| text(v, src) == name) =>
+            {
+                if let Some(v) = x.child_by_field_name("value").or_else(|| x.child_by_field_name("right")).filter(|v| is_list(v.kind())) {
+                    elements(v, &mut objects);
+                }
+            }
+            "call_expression" | "call" => {
+                let Some(f) = x.child_by_field_name("function") else { return };
+                let target = f.child_by_field_name("object").or_else(|| f.child_by_field_name("value"));
+                let method = f.child_by_field_name("property").or_else(|| f.child_by_field_name("attribute"));
+                if target.is_some_and(|t| text(t, src) == name) && method.is_some_and(|m| matches!(text(m, src), "push" | "append")) {
+                    objects.extend(named_args(x).into_iter().filter(|e| matches!(e.kind(), "object" | "dictionary")));
+                }
+            }
+            _ => {}
+        });
+    }
+    for o in objects {
+        for p in crate::syntax::named_children(o).into_iter().filter(|p| p.kind() == "pair") {
+            let (Some(k), Some(v)) = (p.child_by_field_name("key"), p.child_by_field_name("value")) else { continue };
+            let key = text(k, src).trim_matches(['"', '\'']);
+            if let Some(vals) = values(units, calls, ui, v, 0) {
+                out.entry(key.to_string()).or_default().extend(vals);
+            }
+        }
+    }
+    out
+}
 /// A statement root: its source, the code node it was rendered from (unit, node), and its texts.
 type Root<'a> = (usize, Option<(usize, Node<'a>)>, Vec<Text>);
 
@@ -496,13 +644,9 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
             }
             for (table, named, at) in read.inserts {
                 let Some(byte) = t.origin(at) else { continue };
-                creates.entry((source.rel.to_string(), byte)).or_insert_with(|| Create {
-                    table,
-                    named,
-                    location: location(source.rel, source.text, byte),
-                    code: line_at(source.text, byte),
-                    trigger: (source.trigger)(byte).0,
-                    owner: (source.trigger)(byte).1,
+                creates.entry((source.rel.to_string(), byte)).or_insert_with(|| {
+                    let (trigger, owner) = (source.trigger)(byte);
+                    Create { table, named, location: location(source.rel, source.text, byte), code: line_at(source.text, byte), trigger, owner }
                 });
             }
             for w in read.writes {
@@ -510,21 +654,25 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     continue;
                 }
                 let Some(byte) = t.origin(w.at) else { continue };
-                let site = sites.entry((source.rel.to_string(), byte, w.column.clone())).or_insert_with(|| Site {
-                    file: source.rel.to_string(),
-                    byte,
-                    location: location(source.rel, source.text, byte),
-                    code: line_at(source.text, byte),
-                    trigger: (source.trigger)(byte).0,
-                    owner: (source.trigger)(byte).1,
-                    table: w.table.clone(),
-                    column: w.column.clone(),
-                    kind: w.kind.clone(),
-                    literals: BTreeSet::new(),
-                    bound: BTreeSet::new(),
-                    dynamic: false,
-                    params: Vec::new(),
-                    priors: Vec::new(),
+                let site = sites.entry((source.rel.to_string(), byte, w.column.clone())).or_insert_with(|| {
+                    let (trigger, owner) = (source.trigger)(byte);
+                    Site {
+                        file: source.rel.to_string(),
+                        byte,
+                        location: location(source.rel, source.text, byte),
+                        code: line_at(source.text, byte),
+                        trigger,
+                        owner,
+                        table: w.table.clone(),
+                        column: w.column.clone(),
+                        kind: w.kind.clone(),
+                        literals: BTreeSet::new(),
+                        bound: BTreeSet::new(),
+                        built: BTreeSet::new(),
+                        dynamic: false,
+                        params: Vec::new(),
+                        priors: Vec::new(),
+                    }
                 });
                 if w.kind == parse::WriteKind::Update {
                     site.kind = parse::WriteKind::Update;
@@ -539,6 +687,14 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                     site.priors.push((ri, w.prior));
                 }
             }
+        }
+    }
+
+    // Tables declared in code: a schema DSL or SQLAlchemy Core, `Table(name, Column("status", default=...))`.
+    for u in &units {
+        for (table, column, default, at) in dsl_columns(u.file) {
+            let def = parse::Column { kind: String::new(), default, check: BTreeSet::new(), at };
+            columns.entry((table, column)).or_default().push((def, location(&u.file.rel, &u.file.text, at)));
         }
     }
 
@@ -559,7 +715,16 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 runs(&units, &calls, ui, top, 0, &mut found);
                 found
                     .iter()
-                    .map(|run| arguments(run, units[run.unit].r.src).into_iter().map(|(k, n)| (k, values(&units, &calls, run.unit, n, 0))).collect())
+                    .map(|run| {
+                        let mut b: Binding = HashMap::new();
+                        for (k, n) in arguments(run, units[run.unit].r.src) {
+                            for (field, v) in fields(&units, &calls, run.unit, n) {
+                                b.insert(format!("{k}.{field}"), Some(v));
+                            }
+                            b.insert(k, values(&units, &calls, run.unit, n, 0));
+                        }
+                        b
+                    })
                     .collect()
             });
         }
@@ -568,10 +733,20 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
     for site in sites.values_mut() {
         for (ri, key) in std::mem::take(&mut site.params) {
             let runs = bindings.get(&ri).unwrap_or(&none);
-            site.dynamic |= runs.is_empty();
+            // A recordset field (`2.state`) nothing binds keeps the statement's own fallback
+            // (`COALESCE(x.state, 'created')`); a plain parameter is unknown.
+            site.dynamic |= runs.is_empty() && !key.contains('.');
             for b in runs {
                 match b.get(&key) {
-                    Some(Some(v)) => site.bound.extend(v.iter().cloned()),
+                    Some(Some(v)) => {
+                        site.bound.extend(v.iter().cloned());
+                        if key.contains('.') {
+                            site.built.extend(v.iter().cloned());
+                        }
+                    }
+                    // A recordset field (`2.state`) the elements do not set keeps the statement's
+                    // own fallback (`COALESCE(x.state, 'created')`).
+                    _ if key.contains('.') => {}
                     _ => site.dynamic = true,
                 }
             }
@@ -665,10 +840,11 @@ pub(crate) fn domains(files: &[SourceFile], facts: &Facts, langs: &[LangFiles], 
                 to.push("*".into());
             }
             let creates = s.kind == parse::WriteKind::Insert;
-            // A new record starts at a literal the statement writes. A value the caller binds on
-            // insert usually carries an existing record's state over (a restore, a re-insert).
+            // A new record starts at a literal the statement writes, or one the caller sets on the
+            // records it builds. A plain parameter bound on insert usually carries an existing
+            // record's state over (a restore, a re-insert).
             if creates {
-                initial.extend(s.literals.iter().cloned());
+                initial.extend(s.literals.iter().chain(&s.built).cloned());
             }
             let allowed: Option<BTreeSet<String>> = if creates {
                 Some(BTreeSet::new())

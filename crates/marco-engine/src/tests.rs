@@ -2599,6 +2599,38 @@ def fail(names) -> str:
 }
 
 #[test]
+fn tables_declared_in_code_give_defaults_and_keep_placeholders_apart() {
+    let schema = r#"
+def queue_table(settings):
+    return Table(name=TableName(settings.queue_table), columns=(column("id", "bigint"), column("status", settings.status_type, not_null=True)))
+
+def schedules_table(settings):
+    status = settings.status_type
+    return Table(name=TableName(settings.schedules_table), columns=(column("status", status, default=f"'queued'::{status}"),))
+"#;
+    let queries = r#"
+def requeue(s) -> str:
+    return f"UPDATE {s.queue_table} SET status = 'queued' WHERE status = 'failed'"
+
+def fail(s) -> str:
+    return f"UPDATE {s.queue_table} SET status = 'failed' WHERE status = 'picked'"
+
+def pick(s) -> str:
+    return f"UPDATE {s.schedules_table} SET status = 'picked' WHERE status = 'queued'"
+
+def reset(s) -> str:
+    return f"UPDATE {s.schedules_table} SET status = 'queued' WHERE status = 'picked'"
+"#;
+    let g = index_sources(&[("app/schema.py", schema), ("app/queries.py", queries)], &[]).unwrap();
+    let schedules = machine(&g, "schedules_table.status");
+    assert_eq!(initial(schedules), vec!["queued"], "the f-string default's quoted word");
+    assert!(schedules.transitions.iter().all(|t| ["pick", "reset"].contains(&t.trigger.as_str())), "{:?}", schedules.transitions);
+    let queue = machine(&g, "queue_table.status");
+    assert!(initial(queue).is_empty(), "a column without a default gives no initial state");
+    assert!(queue.transitions.iter().any(|t| t.trigger == "fail"), "both tables declare status, so neither takes the other's writes");
+}
+
+#[test]
 fn sql_parameters_take_the_values_their_runs_pass() {
     let plans = r#"
 export function insertRetryJob (schema: string, table: string): string {
@@ -3114,4 +3146,39 @@ pub fn close_order(o: &mut Order) { o.close(); }
             .iter()
             .any(|e| e.kind == marco_graph::EdgeKind::Calls && e.from == "fn:src/model.rs:close_order" && e.to == "fn:src/model.rs:Order.close")
     );
+}
+
+#[test]
+fn recordset_columns_take_the_fields_the_caller_serializes() {
+    let schema = "CREATE TYPE job_state AS ENUM ('created', 'active', 'completed');\nCREATE TABLE job (id int, name text, state job_state NOT NULL DEFAULT 'created');\n";
+    let plans = r#"
+export function insertJobs(schema: string) {
+  return `INSERT INTO job (name, state)
+    SELECT j.name, COALESCE(j.state, 'created')
+    FROM json_to_recordset($1::json) AS j (name text, state text)`
+}
+export function start() { return "UPDATE job SET state = 'active' WHERE state = 'created'" }
+export function finish() { return "UPDATE job SET state = 'completed' WHERE state = 'active'" }
+"#;
+    let caller = r#"
+import * as plans from './plans'
+export function build(schema: string, bridge: boolean) {
+  const jobs: unknown[] = []
+  jobs.push({ name: 'a' })
+  if (bridge) jobs.push({ name: 'b', state: 'completed' })
+  return { text: plans.insertJobs(schema), values: [JSON.stringify(jobs)] }
+}
+"#;
+    let g = index_sources(&[("migrations/1.sql", schema), ("src/plans.ts", plans), ("src/caller.ts", caller)], &[]).unwrap();
+    let names: Vec<_> = g
+        .state_machines
+        .iter()
+        .map(|m| (m.name.clone(), m.transitions.iter().map(|t| (t.trigger.clone(), t.to.clone())).collect::<Vec<_>>()))
+        .collect();
+    let m = g.state_machines.iter().find(|m| m.name == "job.state").unwrap_or_else(|| panic!("{names:?}"));
+    let insert = m.transitions.iter().find(|t| t.trigger == "insertJobs").expect("the insert");
+    let mut to = insert.to.clone();
+    to.sort();
+    assert_eq!(to, vec!["completed", "created"], "the caller's `state` fields, and COALESCE's fallback");
+    assert!(initial(m).contains(&"completed"), "fields of records the caller builds are where new rows start");
 }

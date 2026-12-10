@@ -676,6 +676,12 @@ impl Reader<'_> {
         if let Some(p) = param(t, a, b) {
             return Value { params: BTreeSet::from([p]), ..Value::default() };
         }
+        // `x.state` or `state`, a column of `json_to_recordset($2) AS x (state text, ...)`: the
+        // `state` of each element the code serializes into `$2`.
+        let column = (b == a + 1 || (b == a + 3 && t[a + 1].kind == K::Dot)) && t[a].kind == K::Word && t[b - 1].kind == K::Word;
+        if column && let Some(p) = self.recordset(&t[b - 1].text) {
+            return Value { params: BTreeSet::from([format!("{p}.{}", t[b - 1].text)]), ..Value::default() };
+        }
         let Some(head) = t.get(a) else { return Value { dynamic: true, ..Value::default() } };
         if head.is("case") {
             let mut out = Value::default();
@@ -713,6 +719,30 @@ impl Reader<'_> {
             return out;
         }
         Value { dynamic: true, ..Value::default() }
+    }
+
+    /// The parameter whose JSON elements define `column`:
+    /// `json_to_recordset($2::json) AS x (name text, state text)` gives `2` for `state`.
+    fn recordset(&self, column: &str) -> Option<String> {
+        let t = self.t;
+        (0..t.len()).find_map(|i| {
+            if !(t[i].is("json_to_recordset") || t[i].is("jsonb_to_recordset")) || !t.get(i + 1).is_some_and(|x| x.kind == K::Open) {
+                return None;
+            }
+            let close = close_of(t, i + 1);
+            let p = t.get(i + 2).filter(|x| x.kind == K::Param)?.text.clone();
+            // `AS alias (` or `alias (`, then the column definitions.
+            let mut j = close + 1;
+            if t.get(j).is_some_and(|x| x.is("as")) {
+                j += 1;
+            }
+            let open = j + 1;
+            if !t.get(open).is_some_and(|x| x.kind == K::Open) {
+                return None;
+            }
+            let end = close_of(t, open);
+            split(t, open + 1, end, |x| x.kind == K::Comma).into_iter().any(|(s, _)| t.get(s).is_some_and(|x| x.text == column)).then_some(p)
+        })
     }
 
     /// The prior-state tests of the rows a query region selects from `table`:
