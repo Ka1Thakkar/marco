@@ -105,7 +105,10 @@ export function App() {
       if (!(await load("open_workspace", { path, reindex: true }, true))) return;
       if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
     } finally {
-      if (running.current === kind) running.current = null;
+      if (running.current === kind) {
+        running.current = null;
+        schedule();
+      }
     }
   }
   // Edits to the shown folder index it again, on the schedule in autoindex.ts.
@@ -126,8 +129,8 @@ export function App() {
     if (!p) return;
     timer.current = window.setTimeout(
       () => {
-        // A busy app schedules again when it is done.
-        if (latest.current.busy) return;
+        // A busy app, or a reindex still running Compare, schedules again when done.
+        if (latest.current.busy || running.current) return;
         pending.current = null;
         void latest.current.reindex(true);
       },

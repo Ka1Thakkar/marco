@@ -21,12 +21,13 @@ export function useCamera(skip: string, start = { x: 30, y: 30, k: 0.65 }) {
     moved = useRef(false),
     drag = useRef<{ x: number; y: number; cx: number; cy: number } | null>(null);
 
+  function apply() {
+    const c = camera.current;
+    world.current?.setAttribute("transform", `translate(${c.x},${c.y}) scale(${c.k})`);
+  }
   function paint() {
     cancelAnimationFrame(frame.current);
-    frame.current = requestAnimationFrame(() => {
-      const c = camera.current;
-      world.current?.setAttribute("transform", `translate(${c.x},${c.y}) scale(${c.k})`);
-    });
+    frame.current = requestAnimationFrame(apply);
   }
   function zoom(factor: number) {
     camera.current.k = Math.max(0.12, Math.min(3, camera.current.k * factor));
@@ -53,7 +54,10 @@ export function useCamera(skip: string, start = { x: 30, y: 30, k: 0.65 }) {
       if (now !== left) {
         camera.current.x -= now - left;
         left = now;
-        paint();
+        // Now, not on the next frame: observers run after layout and before
+        // paint, so the drawing never shows one frame out of place.
+        cancelAnimationFrame(frame.current);
+        apply();
       }
     });
     observer.observe(el);
