@@ -112,9 +112,10 @@ cargo run -p marco-app -- examples/shop
 | Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
 | Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
+| Zig | enums and the struct fields they type | assignments, struct initializers, `if`/`switch`, early exits | none yet (flow is planned) |
 | SQL (any language, and `.sql` files) | enum types, `CHECK` lists, defaults | `UPDATE … SET` and `INSERT` with their `WHERE` tests, including SQL built from strings, constants and helpers | the code that runs each statement |
 
-Zig and more languages are planned before 1.0. Each language besides TypeScript
+More languages are planned before 1.0. Each language besides TypeScript
 is one module implementing the `Language` trait in
 [`crates/marco-engine/src/lang.rs`](crates/marco-engine/src/lang.rs).
 

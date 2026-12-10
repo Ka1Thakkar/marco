@@ -4123,3 +4123,115 @@ fn route_triggers_keep_their_path_in_labels() {
     assert_eq!(crate::export::mermaid_label("POST /orders/:id/pay, mutation:x"), "POST /orders/{id}/pay, mutation x");
     assert_eq!(crate::export::mermaid_label("GET /a/:b_c"), "GET /a/{b_c}");
 }
+
+#[test]
+fn zig_enums_fields_and_guarded_writes_make_a_machine() {
+    let model = r#"
+const std = @import("std");
+
+pub const State = enum(u8) { idle, running, done, failed };
+
+const Color = enum { red, green };
+
+pub const Job = struct {
+    name: []const u8,
+    state: State = .idle,
+
+    pub fn start(self: *Job) !void {
+        if (self.state != .idle) return error.Busy;
+        self.state = .running;
+    }
+
+    pub fn finish(self: *Job, ok: bool) void {
+        switch (self.state) {
+            .running => self.state = if (ok) .done else .failed,
+            else => {},
+        }
+    }
+
+    pub fn retry(self: *Job) void {
+        if (self.state == .failed or self.state == .done) {
+            const next: State = State.idle;
+            self.state = next;
+        }
+    }
+
+    pub fn cancel(self: *Job) void {
+        if (!(self.state == .done)) {
+            self.state = .failed;
+        } else {
+            return;
+        }
+    }
+};
+
+pub fn make(name: []const u8) Job {
+    return Job{ .name = name, .state = .running };
+}
+
+pub fn force(j: *Job, s: State) void {
+    j.state = s;
+}
+
+pub fn fresh() Job {
+    return .{ .name = "", .state = .idle };
+}
+
+test "start" {
+    var j = Job{ .name = "x" };
+    j.state = .done;
+}
+"#;
+    let g = index_sources(&[("src/job.zig", model), ("zig-out/gen/job.zig", model)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let states: Vec<String> = m.states.iter().map(|s| s.value.clone()).collect();
+    assert_eq!(states, v(&["idle", "running", "done", "failed"]));
+    let pair = |trigger: &str| {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == trigger).collect();
+        assert_eq!(ts.len(), 1, "{trigger}: one write, tests and build output skipped");
+        (ts[0].from.clone(), ts[0].to.clone())
+    };
+    assert_eq!(pair("start"), (v(&["idle"]), v(&["running"])), "an early return leaves only the other states");
+    assert_eq!(pair("finish"), (v(&["running"]), v(&["done", "failed"])), "a switch arm, and both arms of an if");
+    assert_eq!(pair("retry"), (v(&["done", "failed"]), v(&["idle"])), "`or` of checks, and a typed local");
+    assert_eq!(pair("cancel"), (v(&["idle", "running", "failed"]), v(&["failed"])), "a negated check");
+    assert_eq!(pair("make"), (v(&[]), v(&["running"])), "a struct initializer creates");
+    assert_eq!(pair("fresh"), (v(&[]), v(&["idle"])), "an anonymous initializer takes the return type");
+    assert_eq!(pair("force"), (v(&["*"]), v(&["*"])), "a parameter cannot be followed");
+    assert!(g.state_machines.iter().all(|m| m.name != "Color"), "an enum no field holds is not a machine");
+}
+
+#[test]
+fn zig_nested_enums_of_one_name_resolve_by_scope() {
+    let src = r#"
+const Lexer = struct {
+    state: State = .start,
+    const State = enum { start, word, _ };
+
+    fn step(self: *Lexer) void {
+        switch (self.state) {
+            .start => self.state = .word,
+            .word => self.state = .start,
+            else => unreachable,
+        }
+    }
+};
+
+const Parser = struct {
+    state: State = .head,
+    const State = enum { head, body };
+
+    fn step(self: *Parser) void {
+        if (self.state == .head) self.state = .body;
+    }
+};
+"#;
+    let g = index_sources(&[("src/scan.zig", src)], &[]).unwrap();
+    let states = |file_line: &str| {
+        let m = g.state_machines.iter().find(|m| m.name == "State" && m.states.iter().any(|s| s.value == file_line)).expect(file_line);
+        m.states.iter().map(|s| s.value.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(states("start"), ["start", "word"], "`_` is not a tag");
+    assert_eq!(states("head"), ["head", "body"], "each field takes the enum declared beside it");
+}
