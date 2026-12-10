@@ -322,6 +322,16 @@ pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[Sour
     let mut scope = first.parent();
     while let Some(n) = scope {
         if is_function(n) {
+            // `current: Doc<"notes">` or `DocumentByName<DataModel, "notes">`, as a parameter.
+            if let Some(params) = n.child_by_field_name("parameters") {
+                for p in named_children(params) {
+                    if p.child_by_field_name("pattern").is_some_and(|x| text(x, src) == var)
+                        && let Some(t) = p.child_by_field_name("type").and_then(|t| document_table(text(t, src)))
+                    {
+                        return Some(t);
+                    }
+                }
+            }
             let mut table = None;
             walk(n, &mut |d| {
                 if table.is_none()
@@ -364,6 +374,15 @@ pub(crate) fn context_table(ctx: &WriteContext, file: &SourceFile, files: &[Sour
         scope = n.parent();
     }
     None
+}
+
+/// The table a Convex document type names: `Doc<"notes">`, `DocumentByName<DataModel, "notes">`.
+fn document_table(t: &str) -> Option<String> {
+    let start = t.find("Doc<").or_else(|| t.find("DocumentByName<"))?;
+    let rest = &t[start..];
+    let rest = &rest[rest.find(['"', '\''])?..];
+    let q = rest.chars().next()?;
+    rest[1..].split(q).next().filter(|x| !x.is_empty()).map(str::to_string)
 }
 
 /// For a dynamic value `args.<f>`, the validator of `<f>` in the enclosing

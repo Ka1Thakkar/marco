@@ -113,6 +113,7 @@ Totals per engine change, same goldens and pinned commits. P is precision, R is 
 | Shorthand properties write the `const` they name (2026-12-10) | 70.59% / 60.00% | 76.92% / 76.92% | 80.00% | 85.71% |
 
 | Narrower argument validators, and `args.x ?? "fallback"` (2026-12-10) | 72.22% / 65.00% | 78.57% / 84.62% | 80.00% | 85.71% |
+| A patch's table from a `Doc<"t">` parameter (2026-12-10) | 73.68% / 70.00% | 80.00% / 92.31% | 80.00% | 85.71% |
 
 The shorthand row comes from `{ role }` in an object written to the database. It names a local, so marco reads it as a write of that field. When the local is a `const` declared earlier in the same function (`const role = args.role ?? "owner"`), its initializer is the written value: the argument's validator plus the fallback. Triggers rise too: leaflogue from 54.55% / 48.00% to 60.00% / 60.00%, and libredex from 71.43% / 52.63% to 76.47% / 68.42%. The other goldens are unchanged.
 
@@ -122,6 +123,8 @@ The validator row has two parts:
 * **Fallbacks.** `args.noteOrigin ?? "reader"` adds its literal fallback to those values.
 
 Triggers rise to 64.00% / 64.00% on leaflogue and 82.35% / 73.68% on libredex. The other goldens are unchanged.
+
+**Typed patch targets.** `ctx.db.patch(current._id, ..)` where `current` is a parameter typed `Doc<"notes">` or `DocumentByName<DataModel, "notes">` now patches `notes`, as a `current` loaded by `ctx.db.query("notes")` in the same function already did. This finds `applySyncedNote`'s edit path. Triggers reach 65.38% / 68.00% on leaflogue and 83.33% / 78.95% on libredex.
 
 Public corpus baseline at `dc1ab60` (2026-12-09); details, pins and reproduction
 commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).

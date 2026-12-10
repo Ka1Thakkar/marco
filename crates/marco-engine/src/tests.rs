@@ -91,11 +91,15 @@ fn narrower_arg_validators_give_the_values_written() {
         export const create = internalMutation({ args: internalArgs, handler: async (ctx, args) => {
             await ctx.db.insert("notes", { origin: args.noteOrigin ?? "reader" });
         } });
+        async function retag(ctx: MutationCtx, current: DocumentByName<DataModel, "notes"> | null, origin: string) {
+            if (current) await ctx.db.patch(current._id, { origin: "ai" });
+        }
     "#;
     let g = index_sources(&[("schema.ts", schema), ("contracts.ts", contracts), ("notes.ts", code)], &["convex"]).unwrap();
     let m = machine(&g, "notes.origin");
     let create = m.transitions.iter().find(|t| t.trigger == "internalMutation:create > handler").expect("create");
     assert_eq!(create.to, vec!["reader".to_string(), "import".to_string()], "the argument's own values and the fallback");
+    assert!(m.transitions.iter().any(|t| t.trigger == "retag" && t.to == vec!["ai".to_string()]), "a parameter typed as a notes document");
 }
 
 #[test]
