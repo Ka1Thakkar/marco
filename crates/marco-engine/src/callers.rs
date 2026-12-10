@@ -1,7 +1,6 @@
 //! Conservative syntax-only call graph. Unknown entry points and escaped values
 //! deliberately stop inference; a missing edge must never strengthen a guard.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path};
 
 use tree_sitter::Node;
 
@@ -474,18 +473,21 @@ impl<'a> CallIndex<'a> {
         if !path.starts_with('.') {
             return None;
         }
-        let base = Path::new(&self.files[file].rel).parent()?.join(path);
-        let mut clean = std::path::PathBuf::new();
-        for c in base.components() {
-            match c {
-                Component::ParentDir => {
-                    clean.pop();
+        // Workspace paths are `/`-separated on every platform; `std::path` would
+        // join with `\\` on Windows and match nothing.
+        let rel = &self.files[file].rel;
+        let mut parts: Vec<&str> = rel.rsplit_once('/').map(|(dir, _)| dir.split('/').collect()).unwrap_or_default();
+        for seg in path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
                 }
-                Component::CurDir => {}
-                c => clean.push(c.as_os_str()),
+                s => parts.push(s),
             }
         }
-        let base = clean.to_str()?;
+        let base = parts.join("/");
+        let base = base.as_str();
         let mut candidates = BTreeSet::new();
         candidates.extend(self.paths.get(base).copied());
         for ext in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
