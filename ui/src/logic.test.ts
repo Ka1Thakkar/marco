@@ -223,3 +223,27 @@ it("keeps a machine paired when one of its writes goes away", () => {
   expect(machines).toHaveLength(2);
   expect(machines.every((m) => m.diff !== "add" && m.diff !== "rem")).toBe(true);
 });
+it("leaves ties to later passes and pairs a machine that lost its writes", () => {
+  const declared = (name: string, files: string[], states = ["idle"]) => ({
+    ...fetchMachine(files[0] ?? null, states),
+    shapes: [{ location: { file: "Types.ts", line: 1 }, examples: {}, schema: {} }],
+    transitions: files.map((file) => ({ kind: "update", from: ["*"], to: [states[0]], trigger: name, write: { file, line: 1 }, guards: [], provenance: { confidence: "high" } })),
+  });
+  const cmp = (base: unknown[], head: unknown[]) =>
+    buildModel(
+      {
+        ...normalize({ nodes: [], stateMachines: head } as unknown as Graph),
+        compare: { base: normalize({ nodes: [], stateMachines: base } as unknown as Graph), head: "self", baseRef: { kind: "branch", name: "main" }, headRef: { kind: "worktree", name: "Working tree" } },
+      } as unknown as Graph,
+      "compare",
+    ).machines;
+  const tie = cmp(
+    [declared("a", ["shared.ts", "a.ts"]), declared("b", ["shared.ts", "b.ts"])],
+    [declared("b", ["shared.ts", "a.ts", "b.ts"]), declared("a", ["shared.ts", "a.ts"])],
+  );
+  expect(tie).toHaveLength(2);
+  expect(tie.find((m) => m.transitions.some((t) => t.trigger === "a"))?.base?.transitions[0].trigger).toBe("a");
+  const lost = cmp([declared("a", ["a.ts"]), declared("b", ["b.ts"])], [declared("a", [], ["gone"]), declared("b", ["b.ts"])]);
+  expect(lost).toHaveLength(2);
+  expect(lost.every((m) => m.diff !== "add" && m.diff !== "rem")).toBe(true);
+});

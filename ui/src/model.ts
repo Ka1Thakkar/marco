@@ -152,25 +152,46 @@ function buildModel(workspace: Graph, mode = "explore"): Model {
   const origin = (m: Machine) => m.origin ?? m.name;
   const H = new Map<string, Machine>(head.stateMachines.map((m) => [m.name, m]));
   const B = new Map<string, Machine>();
-  const paired = new Set<Machine>();
-  for (const hm of head.stateMachines) {
-    const n = origin(hm),
-      same = base.stateMachines.filter((b) => !paired.has(b) && origin(b) === n),
-      alone = head.stateMachines.filter((x) => origin(x) === n).length === 1;
-    // Several declared in one file: the one writing in the most of the same files.
-    const files = (m: Machine) => new Set(m.transitions.map((t) => t.write.file)),
-      mine = files(hm),
-      shared = (b: Machine) => [...files(b)].filter((f) => mine.has(f)).length,
-      there = hm.where === undefined ? [] : same.filter((b) => b.where === hm.where);
-    const bm =
-      alone && same.length === 1
-        ? same[0]
-        : there.length === 1
-          ? there[0]
-          : there.filter((b) => shared(b) > 0).sort((a, b) => shared(b) - shared(a))[0];
-    if (bm) {
-      paired.add(bm);
-      B.set(hm.name, bm);
+  const paired = new Set<Machine>(),
+    done = new Set<Machine>();
+  const files = (m: Machine) => new Set(m.transitions.map((t) => t.write.file));
+  const pair = (hm: Machine, bm: Machine) => {
+    paired.add(bm);
+    done.add(hm);
+    B.set(hm.name, bm);
+  };
+  // Passes repeat, so a pair made in one can settle another in the next; a tie
+  // is never broken by order and stays unpaired.
+  for (let progress = true; progress; ) {
+    progress = false;
+    for (const hm of head.stateMachines) {
+      if (done.has(hm)) continue;
+      const n = origin(hm),
+        sameB = base.stateMachines.filter((b) => origin(b) === n),
+        sameH = head.stateMachines.filter((h) => origin(h) === n);
+      if (sameB.length === 1 && sameH.length === 1) {
+        if (!paired.has(sameB[0])) {
+          pair(hm, sameB[0]);
+          progress = true;
+        }
+        continue;
+      }
+      if (hm.where === undefined) continue;
+      const thereB = sameB.filter((b) => !paired.has(b) && b.where === hm.where),
+        thereH = sameH.filter((h) => !done.has(h) && h.where === hm.where);
+      if (thereB.length === 1 && thereH.length === 1) {
+        pair(hm, thereB[0]);
+        progress = true;
+        continue;
+      }
+      // Several declared in one file: the one writing in the most of the same files.
+      const mine = files(hm),
+        score = (b: Machine) => [...files(b)].filter((f) => mine.has(f)).length,
+        ranked = thereB.map((b) => [score(b), b] as const).sort((a, b) => b[0] - a[0]);
+      if (ranked.length && ranked[0][0] > 0 && (ranked.length === 1 || ranked[0][0] > ranked[1][0])) {
+        pair(hm, ranked[0][1]);
+        progress = true;
+      }
     }
   }
   for (const bm of base.stateMachines)
