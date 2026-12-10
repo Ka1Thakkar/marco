@@ -33,6 +33,8 @@ pub(super) struct Class<'t> {
     pub fi: usize,
     pub name: String,
     pub bases: Vec<String>,
+    /// The bases as written (`workflow.WorkflowAction`), to resolve through module imports.
+    pub base_paths: Vec<String>,
     pub body: Node<'t>,
 }
 
@@ -55,6 +57,7 @@ pub(super) struct Index<'t> {
     pub imports: Vec<HashMap<String, Import>>,
     /// Per class: its name and its project ancestors' names.
     families: Vec<Vec<String>>,
+    lineages: Vec<Vec<usize>>,
 }
 
 pub(super) fn last(s: &str) -> &str {
@@ -130,15 +133,16 @@ impl<'t> Index<'t> {
                     return;
                 }
                 let Some(body) = n.child_by_field_name("body") else { return };
-                let bases = n
+                let base_paths: Vec<String> = n
                     .child_by_field_name("superclasses")
                     .map(named_children)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|b| b.kind() != "keyword_argument")
-                    .map(|b| last(text(b, src).split('[').next().unwrap_or("")).to_string())
+                    .map(|b| text(b, src).split('[').next().unwrap_or("").trim().to_string())
                     .collect();
-                classes.push(Class { fi, name: name_of(n, src).to_string(), bases, body });
+                let bases = base_paths.iter().map(|b| last(b).to_string()).collect();
+                classes.push(Class { fi, name: name_of(n, src).to_string(), bases, base_paths, body });
             });
         }
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -146,9 +150,34 @@ impl<'t> Index<'t> {
             by_name.entry(c.name.clone()).or_default().push(i);
         }
         let imports = files.iter().map(|f| imports(f, files)).collect();
-        let mut ix = Index { files, classes, by_name, module, imports, families: Vec::new() };
+        let mut ix = Index { files, classes, by_name, module, imports, families: Vec::new(), lineages: Vec::new() };
         ix.families = (0..ix.classes.len()).map(|c| ix.ancestors(c)).collect();
+        ix.lineages = (0..ix.classes.len()).map(|c| ix.resolved_ancestors(c)).collect();
         ix
+    }
+
+    /// A class and its project ancestors, nearest first, each base resolved from the file of
+    /// the class that names it.
+    fn resolved_ancestors(&self, ci: usize) -> Vec<usize> {
+        let mut out = vec![ci];
+        let mut i = 0;
+        while i < out.len() && out.len() < 16 {
+            let c = &self.classes[out[i]];
+            for b in &c.base_paths {
+                if let Some(p) = self.class(b, c.fi)
+                    && !out.contains(&p)
+                {
+                    out.push(p);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// [`Self::resolved_ancestors`], computed once per class.
+    pub fn lineage(&self, ci: usize) -> &[usize] {
+        &self.lineages[ci]
     }
 
     pub fn src(&self, fi: usize) -> &'t str {
@@ -160,11 +189,22 @@ impl<'t> Index<'t> {
         let found = self.by_name.get(last(name))?;
         match found.as_slice() {
             [c] => Some(*c),
-            many => many.iter().copied().find(|&c| self.classes[c].fi == fi).or_else(|| {
-                let from = self.imports[fi].get(last(name))?;
-                let hits: Vec<usize> = many.iter().copied().filter(|c| from.files.contains(&self.classes[*c].fi)).collect();
-                (hits.len() == 1).then(|| hits[0])
-            }),
+            many => {
+                // `workflow.WorkflowAction`: the class in the module `workflow` is imported as.
+                if let Some((module, _)) = name.rsplit_once('.')
+                    && let Some(imp) = self.imports[fi].get(last(module))
+                {
+                    let hits: Vec<usize> = many.iter().copied().filter(|c| imp.modules.contains(&self.classes[*c].fi)).collect();
+                    if hits.len() == 1 {
+                        return Some(hits[0]);
+                    }
+                }
+                many.iter().copied().find(|&c| self.classes[c].fi == fi).or_else(|| {
+                    let from = self.imports[fi].get(last(name))?;
+                    let hits: Vec<usize> = many.iter().copied().filter(|c| from.files.contains(&self.classes[*c].fi)).collect();
+                    (hits.len() == 1).then(|| hits[0])
+                })
+            }
         }
     }
 

@@ -229,6 +229,47 @@ impl<'t> Cx<'_, 't> {
             .unwrap_or_default()
     }
 
+    fn is_property(&self, def: &Def<'t>) -> bool {
+        let src = self.src(def.fi);
+        self.decorators(def.node).iter().any(|d| matches!(last(text(*d, src)), "property" | "cached_property"))
+    }
+
+    /// The methods a property hands back as values (`return ("publish", self.publish_action)`),
+    /// through the properties it reads them from: `self.m` neither called nor looked into.
+    fn bound_methods<'a>(&'a self, class: usize, def: &Def<'t>, depth: usize, out: &mut Vec<&'a Def<'t>>) {
+        if depth > 3 {
+            return;
+        }
+        let src = self.src(def.fi);
+        let mut names: Vec<&str> = Vec::new();
+        walk(def.node, &mut |n| {
+            if n.kind() != "attribute" || !n.child_by_field_name("object").is_some_and(|o| text(o, src) == "self") {
+                return;
+            }
+            let used = n.parent().is_some_and(|p| {
+                (p.kind() == "call" && p.child_by_field_name("function") == Some(n))
+                    || (p.kind() == "attribute" && p.child_by_field_name("object") == Some(n))
+            });
+            if let Some(a) = n.child_by_field_name("attribute").map(|a| text(a, src))
+                && !used
+                && !names.contains(&a)
+            {
+                names.push(a);
+            }
+        });
+        for name in names {
+            let Some(m) = self.method(class, name) else { continue };
+            if std::ptr::eq(m, def) || out.iter().any(|d| std::ptr::eq(*d, m)) {
+                continue;
+            }
+            if self.is_property(m) {
+                self.bound_methods(class, m, depth + 1, out);
+            } else {
+                out.push(m);
+            }
+        }
+    }
+
     /// The module-level value a name has in a file.
     fn global(&self, fi: usize, name: &str) -> Option<Node<'t>> {
         self.globals[fi].get(name).copied()
@@ -507,17 +548,129 @@ impl<'t> Cx<'_, 't> {
             if f.child_by_field_name("attribute").is_none_or(|a| text(a, src) != "as_view") {
                 return vec![];
             }
-            let Some(class) = f.child_by_field_name("object").and_then(|o| self.ix.class(text(o, src), fi)) else { return vec![] };
-            let family: Vec<usize> = self.ix.family(class).iter().filter_map(|n| self.ix.class(n, self.ix.classes[class].fi)).collect();
+            let Some(object) = f.child_by_field_name("object") else { return vec![] };
+            let classes = match self.ix.class(text(object, src), fi) {
+                Some(class) => vec![class],
+                None => {
+                    // `registry.as_view("edit", ..)`: a view a registry picks by name at run time.
+                    let args = view.child_by_field_name("arguments").map(named_children).unwrap_or_default();
+                    let Some(key) = args.first().and_then(|a| string(*a, src)) else { return vec![] };
+                    self.registered(fi, object, &key)
+                }
+            };
             let mut out = Vec::new();
-            for verb in VERBS {
-                if let Some(&d) = family.iter().find_map(|c| self.defs.methods.get(&(*c, verb.to_string()))) {
-                    out.push((verb.to_ascii_uppercase(), &self.defs.all[d]));
+            for class in classes {
+                let family = self.ix.lineage(class);
+                for verb in VERBS {
+                    if let Some(&d) = family.iter().find_map(|c| self.defs.methods.get(&(*c, verb.to_string()))) {
+                        out.push((verb.to_ascii_uppercase(), &self.defs.all[d]));
+                    }
                 }
             }
             return out;
         }
         self.function(fi, view).map(|d| vec![("*".to_string(), d)]).unwrap_or_default()
+    }
+
+    /// The view classes a registry serves under `key`: a class's `{"edit": self.edit_view, ..}`
+    /// entry, followed through `self.edit_view` to a class attribute (`edit_view_class = EditView`),
+    /// directly or through the methods and properties that read it. Classes that start the
+    /// registry's own class name (`PageViewSet` for `PageViewSetRegistry()`) come first; without
+    /// one, a single entry for the key anywhere.
+    fn registered(&self, fi: usize, registry: Node, key: &str) -> Vec<usize> {
+        let src = self.src(fi);
+        let name = text(registry, src);
+        // `page_viewset_registry = PageViewSetRegistry()`, here or where it is imported from.
+        let value = self.global(fi, name).map(|v| (fi, v)).or_else(|| {
+            let imp = self.ix.imports[fi].get(name)?;
+            imp.files.iter().find_map(|f| self.global(*f, &imp.name).map(|v| (*f, v)))
+        });
+        let registry_class = value
+            .filter(|(_, v)| v.kind() == "call")
+            .and_then(|(f, v)| v.child_by_field_name("function").map(|c| last(text(c, self.src(f))).to_ascii_lowercase()));
+        // `"edit": self.edit_view` in a class.
+        let mut entries: Vec<(usize, String)> = Vec::new();
+        for (ci, class) in self.ix.classes.iter().enumerate() {
+            let csrc = self.src(class.fi);
+            walk(class.body, &mut |n| {
+                if n.kind() != "pair" || n.child_by_field_name("key").and_then(|k| string(k, csrc)).as_deref() != Some(key) {
+                    return;
+                }
+                let Some(v) = n.child_by_field_name("value").filter(|v| v.kind() == "attribute") else { return };
+                if v.child_by_field_name("object").is_some_and(|o| text(o, csrc) == "self")
+                    && let Some(attr) = v.child_by_field_name("attribute")
+                {
+                    entries.push((ci, text(attr, csrc).to_string()));
+                }
+            });
+        }
+        let owned: Vec<(usize, String)> = match &registry_class {
+            Some(r) => entries.iter().filter(|(ci, _)| r.starts_with(&self.ix.classes[*ci].name.to_ascii_lowercase())).cloned().collect(),
+            None => Vec::new(),
+        };
+        let entries = if !owned.is_empty() {
+            owned
+        } else if entries.len() == 1 {
+            entries
+        } else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (ci, attr) in entries {
+            self.attribute_classes(ci, &attr, 0, &mut out);
+        }
+        // Only views: classes that handle a verb or dispatch.
+        out.retain(|&c| {
+            self.ix.lineage(c).iter().any(|&f| VERBS.iter().chain(&["dispatch"]).any(|v| self.defs.methods.contains_key(&(f, v.to_string()))))
+        });
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The classes `self.attr` names on class `ci`: a class attribute `attr = View` in it or a
+    /// base, or what a method or property `attr` reads from `self`.
+    fn attribute_classes(&self, ci: usize, attr: &str, depth: usize, out: &mut Vec<usize>) {
+        if depth > 3 {
+            return;
+        }
+        let family = self.ix.lineage(ci);
+        for c in family {
+            let class = &self.ix.classes[*c];
+            let csrc = self.src(class.fi);
+            for a in crate::python::domains::assignments(class.body) {
+                if a.child_by_field_name("left").is_some_and(|l| text(l, csrc) == attr)
+                    && let Some(r) = a.child_by_field_name("right").filter(|r| matches!(r.kind(), "identifier" | "attribute"))
+                    && let Some(v) = self.ix.class(text(r, csrc), class.fi)
+                {
+                    out.push(v);
+                    return;
+                }
+            }
+        }
+        for c in family {
+            let Some(&d) = self.defs.methods.get(&(*c, attr.to_string())) else { continue };
+            let def = &self.defs.all[d];
+            let dsrc = self.src(def.fi);
+            let mut reads: Vec<String> = Vec::new();
+            walk(def.node, &mut |n| {
+                // `self.x` read as a value, not `self.helper(..)` called.
+                let called = n.parent().is_some_and(|p| p.kind() == "call" && p.child_by_field_name("function") == Some(n));
+                if n.kind() == "attribute"
+                    && !called
+                    && n.child_by_field_name("object").is_some_and(|o| text(o, dsrc) == "self")
+                    && let Some(a) = n.child_by_field_name("attribute").map(|a| text(a, dsrc))
+                    && a != attr
+                    && !reads.iter().any(|r| r == a)
+                {
+                    reads.push(a.to_string());
+                }
+            });
+            for r in reads {
+                self.attribute_classes(ci, &r, depth + 1, out);
+            }
+            return;
+        }
     }
 
     /// The module-level function an expression names: `fn`, an imported `fn`, or `module.fn`.
@@ -723,13 +876,7 @@ impl<'t> Cx<'_, 't> {
 
     /// A method of a class or its ancestors.
     fn method(&self, class: usize, name: &str) -> Option<&Def<'t>> {
-        let fi = self.ix.classes[class].fi;
-        self.ix
-            .family(class)
-            .iter()
-            .filter_map(|n| self.ix.class(n, fi))
-            .find_map(|c| self.defs.methods.get(&(c, name.to_string())))
-            .map(|&d| &self.defs.all[d])
+        self.ix.lineage(class).iter().find_map(|&c| self.defs.methods.get(&(c, name.to_string()))).map(|&d| &self.defs.all[d])
     }
 
     /// Calls between project functions, and calls that queue a Celery task.
@@ -810,13 +957,24 @@ impl<'t> Cx<'_, 't> {
                     _ => (None, Confidence::High, ""),
                 };
                 let Some(target) = target else { return };
-                let to = fn_id(&self.ix.files[target.fi], target);
-                if to == from {
-                    return;
+                // `self.action_method()`, a property: the call runs the methods it hands back.
+                let mut targets = vec![(target, confidence, why)];
+                if self.is_property(target)
+                    && let Some(c) = target.class
+                {
+                    let mut bound = Vec::new();
+                    self.bound_methods(c, target, 0, &mut bound);
+                    targets.extend(bound.into_iter().map(|d| (d, Confidence::Medium, "calls a method the property returns")));
                 }
-                flow.function(&from, &self.display(caller), loc(file, caller.node));
-                flow.function(&to, &self.display(target), loc(&self.ix.files[target.fi], target.node));
-                flow.call(&from, &to, loc(file, n), confidence, why);
+                for (target, confidence, why) in targets {
+                    let to = fn_id(&self.ix.files[target.fi], target);
+                    if to == from {
+                        continue;
+                    }
+                    flow.function(&from, &self.display(caller), loc(file, caller.node));
+                    flow.function(&to, &self.display(target), loc(&self.ix.files[target.fi], target.node));
+                    flow.call(&from, &to, loc(file, n), confidence, why);
+                }
             });
         }
     }

@@ -2190,6 +2190,124 @@ app.conf.beat_schedule = {
 }
 
 #[test]
+fn python_routes_through_view_registries_and_property_dispatch() {
+    let models = r#"
+from enum import Enum
+
+class Status(str, Enum):
+    DRAFT = "draft"
+    REVIEW = "review"
+    LIVE = "live"
+
+class Page:
+    status: Status
+
+    def submit(self):
+        self.status = Status.REVIEW
+
+    def publish(self):
+        self.status = Status.LIVE
+"#;
+    let generic = r#"
+from django.views import View
+
+class BaseAction(View):
+    def post(self, request):
+        return self.page.publish()
+
+class Action:
+    def run(self):
+        pass
+"#;
+    let views = r#"
+from app.views import generic
+from app.models import Page
+
+class Action(generic.BaseAction):
+    pass
+
+class EditView(View):
+    @property
+    def chosen(self):
+        if self.request.POST.get("submit"):
+            return ("submit", self.submit_action)
+        return ("save", self.save_action)
+
+    @property
+    def action_method(self):
+        return self.chosen[1]
+
+    def post(self, request):
+        return self.action_method()
+
+    def submit_action(self):
+        self.page.submit()
+
+    def save_action(self):
+        pass
+"#;
+    let viewsets = r#"
+from app.views.pages import Action, EditView
+
+class PageViewSet:
+    edit_view_class = EditView
+    action_view_class = Action
+
+    def construct_view(self, cls):
+        return cls.as_view(model=self.model)
+
+    @property
+    def edit_view(self):
+        return self.construct_view(self.edit_view_class)
+
+    @property
+    def action_view(self):
+        return self.construct_view(self.action_view_class)
+
+    @property
+    def views(self):
+        return {"edit": self.edit_view, "action": self.action_view}
+
+class PageViewSetRegistry:
+    def as_view(self, name, page_id_kwarg=None):
+        pass
+
+registry = PageViewSetRegistry()
+"#;
+    let urls = r#"
+from django.urls import path
+from app.viewsets import registry
+
+urlpatterns = [
+    path("<int:page_id>/edit/", registry.as_view("edit", page_id_kwarg="page_id")),
+    path("<int:page_id>/action/", registry.as_view("action", page_id_kwarg="page_id")),
+]
+"#;
+    let g = index_sources(
+        &[
+            ("app/models.py", models),
+            ("app/views/generic.py", generic),
+            ("app/views/pages.py", views),
+            ("app/viewsets.py", viewsets),
+            ("app/urls.py", urls),
+        ],
+        &[],
+    )
+    .unwrap();
+    let edge = |kind: &str, from: &str, to: &str| {
+        g.edges.iter().any(|e| format!("{:?}", e.kind).eq_ignore_ascii_case(kind) && e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    let all: Vec<String> = g.edges.iter().map(|e| format!("{:?} {} -> {}", e.kind, e.from, e.to)).collect();
+    assert!(edge("serves", "POST /:page_id/edit", "app/views/pages.py:EditView.post"), "a view the registry picks by name: {all:#?}");
+    assert!(edge("serves", "POST /:page_id/action", "app/views/generic.py:BaseAction.post"), "a base named through its module: {all:#?}");
+    assert!(
+        edge("calls", "app/views/pages.py:EditView.post", "app/views/pages.py:EditView.submit_action"),
+        "a method the property returns: {all:#?}"
+    );
+    assert!(edge("calls", "app/views/generic.py:BaseAction.post", "app/models.py:Page.publish"), "{all:#?}");
+}
+
+#[test]
 fn python_flow_mounts_receivers_and_signatures() {
     let models = r#"
 from enum import Enum
