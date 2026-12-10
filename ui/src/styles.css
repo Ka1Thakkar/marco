@@ -380,9 +380,13 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .fn.add rect { stroke: var(--add); stroke-width: 1.8; } .fn.add text { fill: var(--add); }
 .fn.rem rect { stroke: var(--rem); stroke-dasharray: 3 3; } .fn.rem text { fill: var(--rem); text-decoration: line-through; }
 .fe path { fill: none; stroke: var(--eline); stroke-width: 1.2; }
-.fe.reads path { stroke-dasharray: 2 3; }
-.fe.writes path { stroke-width: 1.7; }
-.fe.mirrors path { stroke-dasharray: 6 4; }
+/* Each kind of arrow has its own line, so the key can tell them apart without colour (colour marks diffs). */
+.fe.reads path { stroke-dasharray: 1.5 3; stroke-linecap: round; }
+.fe.writes path { stroke-width: 1.9; }
+.fe.requests path { stroke-dasharray: 7 3; }
+.fe.serves path { stroke-dasharray: 7 2.5 1.5 2.5; }
+.fe.triggers path { stroke-dasharray: 3 2; }
+.fe.mirrors path { stroke-dasharray: 10 3 1.5 3 1.5 3; }
 .fe.low path { stroke-opacity: .55; }
 .fe text { fill: var(--muted); font: 10.5px var(--ui); paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; }
 .fe.on path { stroke: var(--ink); stroke-width: 2.2; } .fe.on text { fill: var(--ink); }
@@ -444,3 +448,16 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .diffkey button { border: 1px solid var(--line); background: var(--panel); border-radius: var(--r); padding: 1px 8px; font: 11.5px var(--ui); color: var(--muted); }
 .diffkey button:hover { color: var(--ink); background: var(--hover); }
 .diffkey button.on { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); }
+/* The arrow key in the flow view. */
+.crumb.keybtn { margin-left: 10px; border: 1px solid var(--line); border-radius: var(--r); padding: 1px 8px; font: 11.5px var(--ui); color: var(--muted); background: var(--panel); }
+.crumb.keybtn:hover { color: var(--ink); background: var(--hover); }
+.crumb.keybtn.on { background: var(--mark); color: var(--mark-ink); border-color: var(--ink); }
+.flowkey { position: absolute; z-index: 3; top: 36px; right: 10px; width: min(340px, calc(100% - 20px)); max-height: calc(100% - 90px); overflow: auto; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); font: 12px var(--ui); color: var(--muted); box-shadow: 0 4px 14px rgb(0 0 0 / .08); }
+.flowkey dl { margin: 0; display: grid; gap: 7px; }
+.flowkey dt { display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 500; }
+.flowkey dd { margin: 1px 0 0 38px; line-height: 1.35; }
+.flowkey .sample { width: 30px; height: 10px; flex: none; overflow: visible; }
+.flowkey .boxes { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.flowkey .boxes span { display: inline-flex; align-items: center; gap: 6px; }
+.flowkey .boxes .sample { width: 18px; height: 12px; }
+.flowkey .fn.endpoint rect { stroke-dasharray: 3 2; }

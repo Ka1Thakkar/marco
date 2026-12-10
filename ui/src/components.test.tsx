@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { FlowKey } from "./FlowView";
+import type { Flow } from "./flowgraph";
 import { ShortcutSheet, useKeyboard } from "./keyboard";
 import { Pane } from "./Pane";
 import { StoreProvider, useStore } from "./store";
@@ -123,4 +125,22 @@ it("uses distinct rebindable panel defaults and toggles every panel", () => {
     fireEvent.keyDown(document.body, { key, code, altKey, metaKey: IS_MAC, ctrlKey: !IS_MAC });
     expect(JSON.parse(screen.getByRole("status").textContent!)[pane]).toBe(true);
   }
+});
+it("the flow key explains the arrows the flow uses", () => {
+  const flow = {
+    nodes: [],
+    edges: [
+      { kind: "requests", confidence: "high" },
+      { kind: "writes", confidence: "low" },
+    ],
+  } as unknown as Flow;
+  render(<FlowKey flow={flow} />);
+  fireEvent.click(screen.getByRole("button", { name: "Key" }));
+  const key = screen.getByRole("region", { name: "Arrow key" });
+  expect(key.textContent).toContain("Requests");
+  expect(key.textContent).toContain("Writes");
+  expect(key.textContent).toContain("Faint");
+  expect(key.textContent).not.toContain("Mirrors");
+  fireEvent.click(screen.getByRole("button", { name: "Key" }));
+  expect(screen.queryByRole("region", { name: "Arrow key" })).toBeNull();
 });

@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { useCamera } from "./camera";
 import { DiffKey, ZoomBar, type CanvasAPI } from "./Canvas";
 import {
@@ -15,9 +15,96 @@ import {
   type FlowRoute,
 } from "./flowgraph";
 import { Icon } from "./Icon";
+import { storage } from "./storage";
 import { useStore } from "./store";
 import { WalkControls, stepDelay } from "./WalkBar";
 import type { Graph, Machine } from "./types";
+
+/** What each kind of arrow means, in the order a flow reads: from where it starts to the state. */
+export const ARROWS: readonly (readonly [kind: string, name: string, meaning: string])[] = [
+  ["triggers", "Triggers", "A UI event, such as a click or a submit, runs a function."],
+  ["requests", "Requests", "Code reaches across a boundary: an HTTP call, a Tauri or IPC command, tRPC, Convex, or a published event."],
+  ["serves", "Serves", "An endpoint, event or schedule runs its handler."],
+  ["calls", "Calls", "One function calls another."],
+  ["writes", "Writes", "A function moves the state."],
+  ["reads", "Reads", "A function or component reads the state."],
+  ["mirrors", "Mirrors", "Two layers hold the same set of states, such as a server enum and its client copy."],
+];
+
+const BOXES: readonly (readonly [layer: string, name: string])[] = [
+  ["ui", "UI component"],
+  ["endpoint", "Endpoint, event or schedule"],
+  ["client", "Function"],
+  ["state", "State"],
+];
+
+/** The arrow key: a toggle in the crumbs and a panel listing the kinds this flow uses. */
+export function FlowKey({ flow }: { flow: Flow }) {
+  const [open, setOpen] = useState(() => storage.get("flowkey", false));
+  const toggle = () => {
+    setOpen(!open);
+    storage.set("flowkey", !open);
+  };
+  const kinds = new Set(flow.edges.map((e) => e.kind));
+  const low = flow.edges.some((e) => e.confidence === "low");
+  const sample = (cls: string) => (
+    <svg className="sample" viewBox="0 0 30 10" aria-hidden="true">
+      <g className={`fe ${cls}`}>
+        <path d="M 1 5 H 29" />
+      </g>
+    </svg>
+  );
+  return (
+    <>
+      <button className={`crumb keybtn ${open ? "on" : ""}`} aria-pressed={open} onClick={toggle} title="What the arrows mean">
+        Key
+      </button>
+      {open && (
+        <div className="flowkey" role="region" aria-label="Arrow key">
+          <dl>
+            {ARROWS.filter(([kind]) => kinds.has(kind)).map(([kind, name, meaning]) => (
+              <div key={kind}>
+                <dt>
+                  {sample(kind)}
+                  {name}
+                </dt>
+                <dd>{meaning}</dd>
+              </div>
+            ))}
+            {low && (
+              <div>
+                <dt>
+                  {sample("calls low")}
+                  Faint
+                </dt>
+                <dd>Low confidence: marco could not pin the link down, such as a URL it only partly knows.</dd>
+              </div>
+            )}
+            <div>
+              <dt>
+                {sample("calls on")}
+                Dark
+              </dt>
+              <dd>On the path through the step you picked or are walking.</dd>
+            </div>
+          </dl>
+          <div className="boxes">
+            {BOXES.map(([layer, name]) => (
+              <span key={layer}>
+                <svg className="sample" viewBox="0 0 18 12" aria-hidden="true">
+                  <g className={`fn ${layer}`}>
+                    <rect x="1" y="1" width="16" height="10" rx="2" />
+                  </g>
+                </svg>
+                {name}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 
 /** Switch the canvas between the machines and the flow into the picked one. */
 export function ViewSwitch() {
@@ -151,6 +238,7 @@ export const FlowView = forwardRef<CanvasAPI, { graph: Graph; machine: Machine }
         )}
         {flow.truncated && <span className="note">showing the nearest {flow.nodes.length} steps</span>}
         <ViewSwitch />
+        <FlowKey flow={flow} />
         <DiffKey />
       </div>
       {only && (
