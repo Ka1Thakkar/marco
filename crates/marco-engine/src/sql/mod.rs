@@ -272,18 +272,30 @@ fn arguments<'a>(run: &Run<'a>, src: &str) -> Vec<(String, Node<'a>)> {
     }
 }
 
-/// A Rust macro's arguments: its tokens split at top-level commas.
+/// A Rust macro's arguments: its tokens split at top-level commas. Commas inside generic
+/// arguments (`f::<A, B>()`, `as HashMap<A, B>`) do not split.
 fn macro_args(call: Node) -> Vec<Vec<Node>> {
     let Some(tt) = crate::syntax::named_children(call).into_iter().find(|c| c.kind() == "token_tree") else { return Vec::new() };
-    let mut out = vec![Vec::new()];
     let mut cursor = tt.walk();
     let tokens: Vec<Node> = tt.children(&mut cursor).collect();
-    for t in tokens.iter().skip(1).take(tokens.len().saturating_sub(2)) {
+    let inner = tokens.get(1..tokens.len().saturating_sub(1)).unwrap_or_default();
+    let mut out = vec![Vec::new()];
+    let mut generics = 0usize;
+    for (k, t) in inner.iter().enumerate() {
+        let before = |back: usize| k.checked_sub(back).map(|b| inner[b].kind());
         match t.kind() {
-            "," => out.push(Vec::new()),
-            "line_comment" | "block_comment" => {}
-            _ => out.last_mut().unwrap().push(*t),
+            // `::<` opens generic arguments, as does `<` after a type named by `as`.
+            "<" if generics > 0 || before(1) == Some("::") || (before(1) == Some("identifier") && before(2) == Some("as")) => generics += 1,
+            ">" if generics > 0 => generics -= 1,
+            ">>" if generics > 0 => generics = generics.saturating_sub(2),
+            "," if generics == 0 => {
+                out.push(Vec::new());
+                continue;
+            }
+            "line_comment" | "block_comment" => continue,
+            _ => {}
         }
+        out.last_mut().unwrap().push(*t);
     }
     out.retain(|g| !g.is_empty());
     out
@@ -301,26 +313,36 @@ fn macro_value(r: &Renderer, first: Node) -> Option<Option<BTreeSet<String>>> {
         [.., ty, "::", variant] => {
             let consts = r.consts();
             let key = |ty: &str| consts.and_then(|c| c.get(&format!("{ty}.{variant}")));
-            let value = key(ty).or_else(|| key(rust_alias(r.root, r.src, ty)?));
+            let value = key(ty).or_else(|| key(rust_alias(first, r.src, ty)?));
             Some(value.map(|v| BTreeSet::from([v.clone()])))
         }
         _ => None,
     }
 }
 
-/// The name a `use path::Name as alias;` in the file gives `alias`.
-fn rust_alias<'s>(root: Node, src: &'s str, alias: &str) -> Option<&'s str> {
-    let mut found = None;
-    walk(root, &mut |n| {
-        if found.is_none()
-            && n.kind() == "use_as_clause"
-            && n.child_by_field_name("alias").is_some_and(|a| text(a, src) == alias)
-            && let Some(path) = n.child_by_field_name("path")
-        {
-            found = Some(path.child_by_field_name("name").map_or_else(|| text(path, src), |x| text(x, src)));
+/// The name `use path::Name as alias;` gives `alias` where `at` is: the nearest enclosing block,
+/// module or file that has such a `use`.
+fn rust_alias<'s>(at: Node, src: &'s str, alias: &str) -> Option<&'s str> {
+    let mut scope = at.parent();
+    while let Some(sc) = scope {
+        for u in crate::syntax::named_children(sc).into_iter().filter(|c| c.kind() == "use_declaration") {
+            let mut found = None;
+            walk(u, &mut |n| {
+                if found.is_none()
+                    && n.kind() == "use_as_clause"
+                    && n.child_by_field_name("alias").is_some_and(|a| text(a, src) == alias)
+                    && let Some(path) = n.child_by_field_name("path")
+                {
+                    found = Some(path.child_by_field_name("name").map_or_else(|| text(path, src), |x| text(x, src)));
+                }
+            });
+            if found.is_some() {
+                return found;
+            }
         }
-    });
-    found
+        scope = sc.parent();
+    }
+    None
 }
 
 /// The literal values an expression may take: rendered in its file, or, for a parameter of the
@@ -762,6 +784,57 @@ mod tests {
         let consts = OnceCell::new();
         let r = Renderer::new(file.tree_root(), &file.text, &consts);
         tops(&r).into_iter().flat_map(|n| r.render(n)).map(|t| t.s).collect()
+    }
+
+    #[test]
+    fn rust_macro_arguments_keep_generics_whole() {
+        let src = r#"fn f() { sqlx::query!("UPDATE jobs SET state = $2 WHERE id = $1", make::<A, B>(), x as HashMap<K, V>, State::Done as _); }"#;
+        let file = SourceFile::parse("src/lib.rs", src.to_string());
+        let mut call = None;
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() == "macro_invocation" {
+                call = Some(n);
+            }
+        });
+        let groups: Vec<String> = macro_args(call.unwrap()).iter().map(|g| g.iter().map(|t| text(*t, src)).collect::<Vec<_>>().join("")).collect();
+        assert_eq!(groups, ["\"UPDATE jobs SET state = $2 WHERE id = $1\"", "make::<A,B>()", "xasHashMap<K,V>", "State::Doneas_"]);
+    }
+
+    #[test]
+    fn rust_renames_split_words_like_heck() {
+        use render::renamed;
+        assert_eq!(renamed("HTTPError", Some("snake_case")), "http_error");
+        assert_eq!(renamed("InProgress", Some("snake_case")), "in_progress");
+        assert_eq!(renamed("Version2Beta", Some("kebab-case")), "version2-beta");
+        assert_eq!(renamed("HTTPError", Some("camelCase")), "httpError");
+        assert_eq!(renamed("InProgress", Some("SCREAMING_SNAKE_CASE")), "IN_PROGRESS");
+        assert_eq!(renamed("InProgress", None), "InProgress");
+    }
+
+    #[test]
+    fn rust_aliases_resolve_in_their_own_module() {
+        let create = "create type s as enum ('alpha_run', 'beta_run', 'idle'); create table jobs (id int, state s not null default 'idle');";
+        let states = r#"
+#[sqlx(rename_all = "snake_case")]
+pub enum AlphaState { Idle, #[sqlx(rename = "alpha_run")] Running }
+#[sqlx(rename_all = "snake_case")]
+pub enum BetaState { Idle, #[sqlx(rename = "beta_run")] Running }
+"#;
+        let queue = r#"
+mod alpha {
+    use crate::states::AlphaState as State;
+    pub fn start_alpha() { sqlx::query!("UPDATE jobs SET state = $1", State::Running as _); }
+}
+mod beta {
+    use crate::states::BetaState as State;
+    pub fn start_beta() { sqlx::query!("UPDATE jobs SET state = $1", State::Running as _); }
+}
+"#;
+        let g = crate::index_sources(&[("db/0.sql", create), ("src/states.rs", states), ("src/queue.rs", queue)], &[]).unwrap();
+        let m = g.state_machines.iter().find(|m| m.name == "jobs.state").unwrap();
+        let to = |trigger: &str| m.transitions.iter().find(|t| t.trigger == trigger).map(|t| t.to.clone());
+        assert_eq!(to("start_alpha"), Some(vec!["alpha_run".to_string()]));
+        assert_eq!(to("start_beta"), Some(vec!["beta_run".to_string()]));
     }
 
     #[test]

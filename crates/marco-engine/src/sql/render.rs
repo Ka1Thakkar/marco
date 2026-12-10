@@ -863,16 +863,27 @@ fn rust_rename(item: Node, key: &str, src: &str) -> Option<String> {
     find("sqlx").or_else(|| find("serde"))
 }
 
-/// A Rust variant name under a `rename_all` rule.
-fn renamed(name: &str, rule: Option<&str>) -> String {
+/// A Rust variant name under a `rename_all` rule, split into words as `heck` does for sqlx
+/// and serde: `HTTPError` is `http` and `error`, digits stay in their word.
+pub(super) fn renamed(name: &str, rule: Option<&str>) -> String {
     let words = || {
+        let chars: Vec<char> = name.chars().collect();
         let mut out: Vec<String> = Vec::new();
-        for (i, c) in name.char_indices() {
-            if c.is_uppercase() && i > 0 || out.is_empty() {
+        for (i, &c) in chars.iter().enumerate() {
+            if c == '_' {
+                out.push(String::new());
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|p| chars[p]);
+            let next = chars.get(i + 1);
+            let boundary = c.is_uppercase()
+                && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit() || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase())));
+            if out.is_empty() || boundary {
                 out.push(String::new());
             }
             out.last_mut().unwrap().push(c);
         }
+        out.retain(|w| !w.is_empty());
         out
     };
     match rule {
@@ -882,9 +893,13 @@ fn renamed(name: &str, rule: Option<&str>) -> String {
         Some("SCREAMING_SNAKE_CASE") => words().join("_").to_uppercase(),
         Some("kebab-case") => words().join("-").to_lowercase(),
         Some("SCREAMING-KEBAB-CASE") => words().join("-").to_uppercase(),
-        Some("camelCase") => {
-            let mut c = name.chars();
-            c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+        Some(rule @ ("camelCase" | "PascalCase")) => {
+            let title = |w: &String| {
+                let mut c = w.chars();
+                c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect::<String>()).unwrap_or_default()
+            };
+            let ws = words();
+            ws.iter().enumerate().map(|(i, w)| if i == 0 && rule == "camelCase" { w.to_lowercase() } else { title(w) }).collect()
         }
         _ => name.to_string(),
     }
