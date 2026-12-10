@@ -49,6 +49,18 @@ export function edgesOf(m: Machine) {
   return [...map.values()];
 }
 
+/**
+ * What an edge's label says: its triggers, or the first one and how many more
+ * when they do not fit, so a name is never cut in the middle. `tw` is its width.
+ */
+export function edgeLabel(e: LayoutEdge) {
+  const names = [...e.labels],
+    full = names.join(", "),
+    first = names[0].length > 26 ? names[0].slice(0, 25) + "…" : names[0],
+    text = full.length <= 28 ? full : names.length > 1 ? `${first} +${names.length - 1}` : first;
+  return { full, text, tw: 6.2 * text.length + 8 };
+}
+
 export function layout(m: Machine) {
   const edges = edgesOf(m),
     states = m.states.map((s) => s.value);
@@ -101,6 +113,16 @@ export function layout(m: Machine) {
     GX = 118,
     GY = 30,
     P = 24;
+  // Each gap between columns is wide enough for the labels of the edges that
+  // cross only it, so a label sits between its states rather than over them.
+  const gaps = cols.map((_, i) =>
+    Math.max(
+      GX,
+      ...edges
+        .filter((e) => !back.has(e) && layer.get(e.from) === i && layer.get(e.to) === i + 1)
+        .map((e) => edgeLabel(e).tw + 36),
+    ),
+  );
   const widths = cols.map((c) => Math.max(16, ...c.map(W))),
     heights = cols.map((c) => Math.max(0, c.length * (H + GY) - GY)),
     maxH = Math.max(H, ...heights),
@@ -113,9 +135,9 @@ export function layout(m: Machine) {
       pos.set(id, { x: x + (widths[i] - w) / 2, y, w, h: H, l: i });
       y += H + GY;
     });
-    x += widths[i] + GX;
+    x += widths[i] + gaps[i];
   });
-  const L = { pos, edges, width: x - GX + P + 60, height: maxH + P * 2 + 80 };
+  const L = { pos, edges, width: x - gaps[cols.length - 1] + P + 60, height: maxH + P * 2 + 80 };
   return L;
 }
 export function path(a: Position, b: Position, bend = { n: 0, down: false }) {
@@ -205,19 +227,16 @@ export function packClusters(machines: Machine[]) {
       const n = b.l === a.l ? (right.get(a.l) ?? 0) : a.y > b.y ? down++ : up++;
       if (b.l === a.l) right.set(a.l, n + 1);
       const p = path(a, b, { n, down: a.y > b.y }),
-        full = [...e.labels].join(", "),
-        text = full.length > 28 ? full.slice(0, 27) + "…" : full,
-        tw = 6.2 * text.length + 8;
-      for (
-        let k = 0;
-        k < 8 &&
-        placed.some(
-          (r) =>
-            Math.abs(r.x - p.x) < (r.w + tw) / 2 && Math.abs(r.y - p.y) < 15,
+        { full, text, tw } = edgeLabel(e);
+      // Try the label where it belongs, then a step above, below, and further
+      // out, keeping clear of other labels and of the states themselves.
+      const clear = (y: number) =>
+        !placed.some((r) => Math.abs(r.x - p.x) < (r.w + tw) / 2 + 4 && Math.abs(r.y - y) < 16) &&
+        ![...L.pos.values()].some(
+          (s) => p.x + tw / 2 > s.x - 4 && p.x - tw / 2 < s.x + s.w + 4 && y > s.y - 6 && y - 11 < s.y + s.h + 4,
         );
-        k++
-      )
-        p.y += 15;
+      const step = [0, -16, 16, -32, 32, -48, 48, -64, 64, -80, 80].find((d) => clear(p.y + d));
+      if (step !== undefined) p.y += step;
       placed.push({ ...p, w: tw });
       geometry.set(e.key, { ...p, full, text, tw });
     }

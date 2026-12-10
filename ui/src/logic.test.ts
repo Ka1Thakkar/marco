@@ -174,6 +174,8 @@ it("gives machines that share a name the end of their path, whatever their order
   const reversed = normalize({ stateMachines: [fetchMachine("b/index.ts"), fetchMachine("a/index.ts")] } as unknown as Graph);
   expect(reversed.stateMachines.map((x) => x.name)).toEqual(["Fetch.state · b/index.ts", "Fetch.state · a/index.ts"]);
   expect(normalize({ stateMachines: [fetchMachine("src/A.tsx")] } as unknown as Graph).stateMachines[0].name).toBe("Fetch.state");
+  const same = normalize({ stateMachines: [fetchMachine("deep/dir/x.ts"), fetchMachine("deep/dir/x.ts")] } as unknown as Graph);
+  expect(same.stateMachines.map((x) => x.name)).toEqual(["Fetch.state · x.ts", "Fetch.state · x.ts #2"]);
 });
 it("pairs same-named machines across Compare by the file that declares them", () => {
   const base = normalize({ nodes: [], stateMachines: [fetchMachine("A.ts", ["idle"])] } as unknown as Graph);

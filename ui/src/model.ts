@@ -493,17 +493,21 @@ export {
  * `where` keep the engine's name and the full file for Compare to pair them.
  */
 export function normalize(g: Graph): Graph {
-  const where = (m: Machine) => m.shapes?.[0]?.location.file ?? m.transitions[0]?.write.file;
+  // The file that writes the state; a shape's file can be shared by several.
+  const where = (m: Machine) => m.transitions[0]?.write.file ?? m.shapes?.[0]?.location.file;
   const groups = new Map<string, Machine[]>();
   for (const m of g.stateMachines) groups.set(m.name, [...(groups.get(m.name) ?? []), m]);
   const labels = new Map<Machine, string>();
   for (const [name, ms] of groups) {
     if (ms.length < 2) continue;
     const paths = ms.map((m) => (where(m) ?? "").split("/"));
-    const deepest = Math.max(...paths.map((p) => p.length));
+    // The fewest trailing segments that tell the distinct files apart; machines
+    // in the same file (or none) are numbered below.
+    const files = [...new Set(paths.map((p) => p.join("/")))].map((f) => f.split("/"));
+    const deepest = Math.max(...files.map((p) => p.length));
     let k = 1;
     const tail = (p: string[]) => p.slice(-k).join("/");
-    while (k < deepest && new Set(paths.map(tail)).size < ms.length) k++;
+    while (k < deepest && new Set(files.map(tail)).size < files.length) k++;
     ms.forEach((m, i) => labels.set(m, tail(paths[i]) ? `${name} · ${tail(paths[i])}` : name));
   }
   // Only machines in the same file with the same name are left alike; number those.
