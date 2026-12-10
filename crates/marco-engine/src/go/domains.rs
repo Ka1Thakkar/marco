@@ -37,7 +37,8 @@ const CALLERS: usize = 8;
 
 struct Index<'t> {
     files: &'t [SourceFile],
-    packages: Vec<Option<String>>,
+    /// Per file: import name → import path.
+    imports: Vec<HashMap<String, String>>,
     /// Function name → calls of it: `Name(..)` or `x.Name(..)`.
     calls: HashMap<String, Vec<(usize, Node<'t>)>>,
     types: Vec<Type>,
@@ -52,7 +53,7 @@ impl<'t> Index<'t> {
     }
 
     /// The calls of a plain function declared in file `fi`: `Name(..)` from its own directory,
-    /// `pkg.Name(..)` with its package's name. `None` past [`CALLERS`] or with none.
+    /// `pkg.Name(..)` where `pkg` imports that directory. `None` past [`CALLERS`] or with none.
     fn callers(&self, fi: usize, f: Node) -> Option<Vec<(usize, Node<'t>)>> {
         if f.kind() != "function_declaration" {
             return None;
@@ -66,9 +67,7 @@ impl<'t> Index<'t> {
                 let Some(func) = call.child_by_field_name("function") else { return false };
                 match func.kind() {
                     "identifier" => dir(&self.files[*cf].rel) == dir(&self.files[fi].rel),
-                    "selector_expression" => func
-                        .child_by_field_name("operand")
-                        .is_some_and(|o| o.kind() == "identifier" && Some(text(o, self.src(*cf))) == self.packages[fi].as_deref()),
+                    "selector_expression" => func.child_by_field_name("operand").is_some_and(|o| self.reaches(*cf, text(o, self.src(*cf)), fi)),
                     _ => false,
                 }
             })
@@ -79,7 +78,7 @@ impl<'t> Index<'t> {
 
     /// Each call of the function around `n`, with the argument it passes for parameter `name`.
     fn arguments(&self, fi: usize, n: Node, name: &str) -> Option<Vec<(usize, Node<'t>)>> {
-        let f = function(n).filter(|f| f.kind() == "function_declaration")?;
+        let f = declaring_function(n, name, self.src(fi)).filter(|f| f.kind() == "function_declaration")?;
         let index = params(f, self.src(fi)).iter().position(|p| p == name)?;
         let mut out = Vec::new();
         for (cf, call) in self.callers(fi, f)? {
@@ -93,31 +92,47 @@ impl<'t> Index<'t> {
         Some(out)
     }
 
-    /// The type a name refers to: the one in this file, else the only one of that name.
+    /// Does `q`, as file `fi` imports it, name the directory of file `target`?
+    fn reaches(&self, fi: usize, q: &str, target: usize) -> bool {
+        self.imports[fi].get(q).is_some_and(|path| import_reaches(path, dir(&self.files[target].rel)))
+    }
+
+    /// Is a name, qualified by `q` or not, seen from file `fi`, declared in file `target`?
+    fn visible(&self, fi: usize, q: Option<&str>, target: usize) -> bool {
+        match q {
+            Some(q) => self.reaches(fi, q, target),
+            None => dir(&self.files[target].rel) == dir(&self.files[fi].rel),
+        }
+    }
+
+    /// The type a name refers to from file `fi`: `Status` in its own package, `model.Status` in
+    /// the package `model` imports.
     fn ty(&self, fi: usize, name: &str) -> Option<usize> {
         let name = name.trim_start_matches('*');
-        let name = name.rsplit('.').next().unwrap_or(name);
-        let found = self.by_name.get(name)?;
+        let (q, name) = match name.rsplit_once('.') {
+            Some((q, n)) => (Some(q), n),
+            None => (None, name),
+        };
+        let found: Vec<usize> = self.by_name.get(name)?.iter().copied().filter(|&t| self.visible(fi, q, self.types[t].fi)).collect();
         match found.as_slice() {
             [one] => Some(*one),
-            many => many.iter().copied().find(|&t| self.types[t].fi == fi),
+            _ => None,
         }
     }
 
     /// The constant an expression names, as (type, state): `StatusDone` or `models.StatusDone`.
     fn constant(&self, fi: usize, n: Node, want: Option<usize>) -> Option<(usize, String)> {
-        let name = match n.kind() {
-            "identifier" => text(n, self.src(fi)),
-            "selector_expression" => text(n.child_by_field_name("field")?, self.src(fi)),
+        let src = self.src(fi);
+        let (q, name) = match n.kind() {
+            "identifier" => (None, text(n, src)),
+            "selector_expression" => (Some(text(n.child_by_field_name("operand")?, src)), text(n.child_by_field_name("field")?, src)),
             _ => return None,
         };
-        let found = self.consts.get(name)?;
-        match want {
-            Some(t) => found.iter().find(|(x, _)| *x == t).cloned(),
-            None => match found.as_slice() {
-                [one] => Some(one.clone()),
-                many => many.iter().find(|(t, _)| self.types[*t].fi == fi).cloned(),
-            },
+        let found: Vec<&(usize, String)> =
+            self.consts.get(name)?.iter().filter(|(t, _)| want.is_none_or(|w| w == *t) && self.visible(fi, q, self.types[*t].fi)).collect();
+        match found.as_slice() {
+            [one] => Some((*one).clone()),
+            _ => None,
         }
     }
 
@@ -126,29 +141,32 @@ impl<'t> Index<'t> {
         let src = self.src(fi);
         match n.kind() {
             "parenthesized_expression" => self.values(fi, named_children(n).into_iter().next()?, t, depth),
-            "identifier" | "selector_expression" => {
-                if let Some((ty, state)) = self.constant(fi, n, t) {
-                    return Some((ty, BTreeSet::from([state])));
+            "selector_expression" => self.constant(fi, n, t).map(|(ty, state)| (ty, BTreeSet::from([state]))),
+            "identifier" => {
+                let name = text(n, src);
+                // A local or a parameter shadows a constant of its name.
+                let found = bindings(n, name, src)?;
+                let param = found.is_empty().then(|| declaring_function(n, name, src)).flatten();
+                if found.is_empty() && param.is_none() {
+                    return self.constant(fi, n, t).map(|(ty, state)| (ty, BTreeSet::from([state])));
                 }
-                // A local: its last binding before here in the same function.
-                if n.kind() == "identifier" && depth < 3 {
-                    let mut out: Option<(usize, BTreeSet<String>)> = None;
-                    let found = bindings(n, text(n, src), src);
-                    if found.is_empty() {
-                        // A parameter: what every caller passes.
-                        for (cf, arg) in self.arguments(fi, n, text(n, src))? {
-                            let (ty, v) = self.values(cf, arg, t, depth + 1)?;
-                            out.get_or_insert((ty, BTreeSet::new())).1.extend(v);
-                        }
-                        return out;
-                    }
-                    for init in found {
-                        let (ty, v) = self.values(fi, init, t, depth + 1)?;
+                if depth >= 3 {
+                    return None;
+                }
+                let mut out: Option<(usize, BTreeSet<String>)> = None;
+                if found.is_empty() {
+                    // A parameter: what every caller passes.
+                    for (cf, arg) in self.arguments(fi, n, name)? {
+                        let (ty, v) = self.values(cf, arg, t, depth + 1)?;
                         out.get_or_insert((ty, BTreeSet::new())).1.extend(v);
                     }
                     return out;
                 }
-                None
+                for init in found {
+                    let (ty, v) = self.values(fi, init, t, depth + 1)?;
+                    out.get_or_insert((ty, BTreeSet::new())).1.extend(v);
+                }
+                out
             }
             // `Status("done")`
             "call_expression" | "type_conversion_expression" => {
@@ -174,39 +192,87 @@ impl<'t> Index<'t> {
 }
 
 /// The values `x := v`, `x = v` or `var x = v` may have given a local at `at`: the last binding
-/// in a block around `at`, and every conditional one after it.
-fn bindings<'t>(at: Node<'t>, name: &str, src: &str) -> Vec<Node<'t>> {
-    let Some(f) = function(at) else { return Vec::new() };
-    let mut found: Vec<(Node, Node)> = Vec::new();
+/// in a block around `at`, and every conditional one after it. Declarations in blocks that do not
+/// enclose `at` are other variables, and so are assignments that follow them there. `None` when a
+/// closure assigns the name, since it may run at any time.
+fn bindings<'t>(at: Node<'t>, name: &str, src: &str) -> Option<Vec<Node<'t>>> {
+    let Some(f) = function(at) else { return Some(Vec::new()) };
+    let encloses = |b: Node| b.start_byte() <= at.start_byte() && at.end_byte() <= b.end_byte();
+    // (statement, value, declares)
+    let mut found: Vec<(Node, Node, bool)> = Vec::new();
+    let mut in_closure = false;
     walk(f, &mut |n| {
-        if n.start_byte() >= at.start_byte() {
-            return;
-        }
         let (left, right) = match n.kind() {
             "short_var_declaration" | "assignment_statement" => (n.child_by_field_name("left"), n.child_by_field_name("right")),
             "var_spec" => (n.child_by_field_name("name"), n.child_by_field_name("value")),
             _ => return,
         };
+        let names: Vec<Node> = match left {
+            Some(l) if l.kind() == "expression_list" => named_children(l),
+            Some(l) => vec![l],
+            None => return,
+        };
+        let Some(i) = names.iter().position(|x| text(*x, src) == name) else { return };
+        if function(n).map(|x| x.id()) != Some(f.id()) {
+            // Assigned inside a closure: unless the closure declares its own, it may run any time.
+            if n.kind() == "assignment_statement" && bindings(names[i], name, src).is_some_and(|inner| inner.is_empty()) {
+                in_closure = true;
+            }
+            return;
+        }
+        if n.start_byte() >= at.start_byte() {
+            return;
+        }
         if n.kind() == "assignment_statement" && n.child_by_field_name("operator").is_some_and(|o| text(o, src) != "=") {
             return;
         }
-        let (Some(left), Some(right)) = (left, right) else { return };
-        let names: Vec<Node> = if left.kind() == "expression_list" { named_children(left) } else { vec![left] };
-        let values: Vec<Node> = if right.kind() == "expression_list" { named_children(right) } else { vec![right] };
-        if let Some(i) = names.iter().position(|x| text(*x, src) == name)
-            && names.len() == values.len()
-        {
-            found.push((n, values[i]));
+        let values: Vec<Node> = match right {
+            Some(r) if r.kind() == "expression_list" => named_children(r),
+            Some(r) => vec![r],
+            None => Vec::new(),
+        };
+        if let Some(v) = values.get(i).filter(|_| names.len() == values.len()) {
+            found.push((n, *v, n.kind() != "assignment_statement"));
         }
     });
+    if in_closure {
+        return None;
+    }
+    // A declaration whose scope does not reach `at` is another variable, as is anything
+    // assigned within that scope after it.
+    let decl_starts: Vec<(Node, usize)> =
+        found.iter().filter(|(_, _, d)| *d).filter_map(|(st, _, _)| st.parent().filter(|b| !encloses(*b)).map(|b| (b, st.start_byte()))).collect();
+    let found: Vec<(Node, Node)> = found
+        .into_iter()
+        .filter(|(s, _, _)| {
+            !decl_starts.iter().any(|(b, start)| *start <= s.start_byte() && b.start_byte() <= s.start_byte() && s.end_byte() <= b.end_byte())
+        })
+        .map(|(s, v, _)| (s, v))
+        .collect();
     let mut out = Vec::new();
     for (stmt, value) in found.into_iter().rev() {
         out.push(value);
-        if stmt.parent().is_some_and(|b| b.start_byte() <= at.start_byte() && at.end_byte() <= b.end_byte()) {
+        if stmt.parent().is_some_and(encloses) {
             break;
         }
     }
-    out
+    Some(out)
+}
+
+/// The function whose parameter (or receiver) `name` is, for a use at `n`: the nearest one that
+/// declares it, closures included.
+fn declaring_function<'t>(n: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if matches!(p.kind(), "function_declaration" | "method_declaration" | "func_literal") {
+            let receiver = p.child_by_field_name("receiver").map(|r| params_of(r, src)).unwrap_or_default();
+            if params(p, src).iter().chain(&receiver).any(|x| x == name) {
+                return Some(p);
+            }
+        }
+        cur = p.parent();
+    }
+    None
 }
 
 fn function(n: Node) -> Option<Node> {
@@ -246,7 +312,7 @@ struct Found<'t> {
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
     let mut ix = Index {
         files,
-        packages: files.iter().map(package).collect(),
+        imports: files.iter().map(imports).collect(),
         calls: HashMap::new(),
         types: Vec::new(),
         by_name: HashMap::new(),
@@ -370,7 +436,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
                 h.1 == owner.name
                     && h.2 == field
                     && match &owner.qualifier {
-                        Some(q) => ix.packages[h.3].as_deref() == Some(q.as_str()),
+                        Some(q) => ix.reaches(fi, q, h.3),
                         None => dir(&files[h.3].rel) == dir(&files[fi].rel),
                     }
             })
@@ -478,9 +544,9 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
 }
 
 /// A struct type as written: `*model.Step` is `Step` qualified by `model`.
-struct TypeRef {
-    qualifier: Option<String>,
-    name: String,
+pub(super) struct TypeRef {
+    pub(super) qualifier: Option<String>,
+    pub(super) name: String,
     /// The value is built in this function and nothing has taken it before the write: setting a
     /// field on it is part of creating it.
     built_here: bool,
@@ -495,20 +561,13 @@ fn type_ref(t: &str) -> TypeRef {
     }
 }
 
-/// The package a file declares.
-fn package(f: &SourceFile) -> Option<String> {
-    let root = f.tree_root();
-    let clause = named_children(root).into_iter().find(|c| c.kind() == "package_clause")?;
-    named_children(clause).into_iter().next().map(|n| text(n, f.text.as_str()).to_string())
-}
-
-fn dir(rel: &str) -> &str {
+pub(super) fn dir(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
 /// The struct type of a receiver expression at `at`: a method receiver (`func (j *Job)`), a
 /// parameter (`j *Job`), or a local built as `&Job{..}`, `Job{..}` or `new(Job)`.
-fn receiver_type(n: Node, at: Node, src: &str) -> Option<TypeRef> {
+pub(super) fn receiver_type(n: Node, at: Node, src: &str) -> Option<TypeRef> {
     if n.kind() != "identifier" {
         return None;
     }
@@ -525,7 +584,7 @@ fn receiver_type(n: Node, at: Node, src: &str) -> Option<TypeRef> {
                     }
                 }
             }
-            let found = bindings(n, name, src);
+            let found = bindings(n, name, src).unwrap_or_default();
             if let [v] = found.as_slice() {
                 let v = if v.kind() == "unary_expression" { v.child_by_field_name("operand").unwrap_or(*v) } else { *v };
                 let ty = match v.kind() {
@@ -676,9 +735,7 @@ fn truth(ix: &Index, fi: usize, cond: Node, target: &str, t: usize, state: &str)
 
 /// Does a block always leave: its last statement returns, panics, continues or breaks?
 fn exits(block: Node, src: &str) -> bool {
-    let Some(last) = named_children(block).into_iter().rfind(|c| c.kind() != "comment") else { return false };
-    let last = if last.kind() == "statement_list" { named_children(last).into_iter().rfind(|c| c.kind() != "comment") } else { Some(last) };
-    let Some(last) = last else { return false };
+    let Some(last) = last_statement(block) else { return false };
     match last.kind() {
         "return_statement" | "continue_statement" | "break_statement" | "goto_statement" => true,
         "expression_statement" => {
@@ -776,14 +833,27 @@ fn prior_at(
                 if let Some(sw) = p.parent().filter(|s| s.kind() == "expression_switch_statement")
                     && sw.child_by_field_name("value").is_some_and(|v| text(v, src) == target)
                     && let Some(values) = p.child_by_field_name("value")
-                    && holds(sw.start_byte())
+                    && sw.child_by_field_name("value").is_some_and(|v| holds(v.start_byte()))
                 {
                     let mut set = BTreeSet::new();
                     let mut known = true;
-                    for v in named_children(values) {
-                        match ix.values(fi, v, Some(t), 0) {
-                            Some((_, s)) => set.extend(s),
-                            None => known = false,
+                    // Cases that fall through into this one bring their states too.
+                    let mut cases = vec![p];
+                    let mut prev = p.prev_named_sibling();
+                    while let Some(c) = prev.filter(|c| matches!(c.kind(), "expression_case" | "default_case") && falls_through(*c)) {
+                        cases.push(c);
+                        prev = c.prev_named_sibling();
+                    }
+                    for c in cases {
+                        let Some(values) = c.child_by_field_name("value") else {
+                            known = false;
+                            continue;
+                        };
+                        for v in named_children(values) {
+                            match ix.values(fi, v, Some(t), 0) {
+                                Some((_, s)) => set.extend(s),
+                                None => known = false,
+                            }
                         }
                     }
                     if known {
@@ -797,15 +867,14 @@ fn prior_at(
                     if s.kind() == "if_statement"
                         && s.child_by_field_name("alternative").is_none()
                         && s.child_by_field_name("consequence").is_some_and(|c| exits(c, src))
-                        && holds(s.start_byte())
                         && let Some(cond) = s.child_by_field_name("condition")
+                        && holds(cond.start_byte())
                     {
                         narrow(check(cond, Truth::False), cond, guards);
                     }
                     // `switch x.F { case A: ...; default: return }` leaves the cases that fall out.
                     if s.kind() == "expression_switch_statement"
-                        && s.child_by_field_name("value").is_some_and(|v| text(v, src) == target)
-                        && holds(s.start_byte())
+                        && s.child_by_field_name("value").is_some_and(|v| text(v, src) == target && holds(v.start_byte()))
                         && let Some(set) = switch_out(ix, fi, s, t, src)
                     {
                         narrow(set, s.child_by_field_name("value").unwrap_or(s), guards);
@@ -824,13 +893,21 @@ fn prior_at(
 /// The states that leave a switch with a default that exits: its cases that do not exit.
 fn switch_out(ix: &Index, fi: usize, sw: Node, t: usize, src: &str) -> Option<BTreeSet<String>> {
     let cases: Vec<Node> = named_children(sw).into_iter().filter(|c| matches!(c.kind(), "expression_case" | "default_case")).collect();
-    // `break` leaves only the switch.
-    let leaves = |c: Node| exits(c, src) && named_children(c).last().is_none_or(|l| l.kind() != "break_statement");
-    if !cases.iter().any(|c| c.kind() == "default_case" && leaves(*c)) {
+    // `break` leaves only the switch; `fallthrough` goes where the next case goes.
+    let mut leaves = vec![false; cases.len()];
+    for i in (0..cases.len()).rev() {
+        let c = cases[i];
+        leaves[i] = if falls_through(c) {
+            leaves.get(i + 1).copied().unwrap_or(false)
+        } else {
+            exits(c, src) && last_statement(c).is_none_or(|l| l.kind() != "break_statement")
+        };
+    }
+    if !cases.iter().zip(&leaves).any(|(c, l)| c.kind() == "default_case" && *l) {
         return None;
     }
     let mut set = BTreeSet::new();
-    for c in cases.iter().filter(|c| c.kind() == "expression_case" && !leaves(**c)) {
+    for (c, _) in cases.iter().zip(&leaves).filter(|(c, l)| c.kind() == "expression_case" && !**l) {
         for v in named_children(c.child_by_field_name("value")?) {
             set.extend(ix.values(fi, v, Some(t), 0)?.1);
         }
@@ -840,7 +917,10 @@ fn switch_out(ix: &Index, fi: usize, sw: Node, t: usize, src: &str) -> Option<BT
 
 /// The parameter names of a function, in order: `a, b int` gives both.
 fn params(f: Node, src: &str) -> Vec<String> {
-    let Some(list) = f.child_by_field_name("parameters") else { return Vec::new() };
+    f.child_by_field_name("parameters").map(|l| params_of(l, src)).unwrap_or_default()
+}
+
+fn params_of(list: Node, src: &str) -> Vec<String> {
     named_children(list)
         .into_iter()
         .filter(|c| matches!(c.kind(), "parameter_declaration" | "variadic_parameter_declaration"))
@@ -849,4 +929,57 @@ fn params(f: Node, src: &str) -> Vec<String> {
             if names.is_empty() { vec![String::new()] } else { names }
         })
         .collect()
+}
+
+/// A file's imports: the name each is used by (its alias, or its last path segment without a
+/// major-version suffix) → its path.
+pub(super) fn imports(f: &SourceFile) -> HashMap<String, String> {
+    let src = f.text.as_str();
+    let mut out = HashMap::new();
+    walk(f.tree_root(), &mut |n| {
+        if n.kind() == "import_spec"
+            && let Some(path) = n.child_by_field_name("path")
+        {
+            let path = text(path, src).trim_matches(['"', '`']).to_string();
+            let name = n.child_by_field_name("name").map(|a| text(a, src).to_string()).unwrap_or_else(|| package_name(&path).to_string());
+            out.insert(name, path);
+        }
+    });
+    out
+}
+
+/// `github.com/a/b/v3` → `b`.
+pub(super) fn package_name(path: &str) -> &str {
+    let mut parts = path.rsplit('/');
+    let last = parts.next().unwrap_or(path);
+    if last.len() > 1 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit()) { parts.next().unwrap_or(last) } else { last }
+}
+
+/// Can an import path name a repository directory? It must end with the directory, or with its
+/// trailing segments when the module sits below the repository root.
+pub(super) fn import_reaches(path: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return false;
+    }
+    let mut rest = dir;
+    loop {
+        if path == rest || path.ends_with(&format!("/{rest}")) {
+            return true;
+        }
+        match rest.split_once('/') {
+            Some((_, r)) => rest = r,
+            None => return false,
+        }
+    }
+}
+
+/// Does a case end in `fallthrough`?
+fn falls_through(c: Node) -> bool {
+    last_statement(c).is_some_and(|x| x.kind() == "fallthrough_statement")
+}
+
+/// The last statement of a block or case, inside its `statement_list`.
+fn last_statement(c: Node) -> Option<Node> {
+    let last = named_children(c).into_iter().rfind(|x| x.kind() != "comment")?;
+    if last.kind() == "statement_list" { named_children(last).into_iter().rfind(|x| x.kind() != "comment") } else { Some(last) }
 }

@@ -3759,3 +3759,167 @@ func Copy(dst *Other, src *model.Job) {
     assert_eq!(step[1], (v(&["pending"]), v(&["done"])), "a check after a write here says nothing of the stored state");
     assert_eq!(step[2], (v(&["pending", "running"]), v(&["killed"])), "the cases that leave a switch whose default returns");
 }
+
+#[test]
+fn go_scopes_closures_fallthrough_and_aliased_packages() {
+    let p = r#"
+package p
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+	Done    Status = "done"
+)
+
+type Job struct {
+	Status Status
+}
+
+func Shadow(j *Job) {
+	Done := Pending
+	j.Status = Done
+}
+
+func Closure(j *Job) {
+	state := Pending
+	later := func() { state = Done }
+	_ = later
+	j.Status = state
+}
+
+func Block(j *Job, ok bool) {
+	state := Pending
+	if ok {
+		state := Running
+		_ = state
+	}
+	j.Status = state
+}
+
+func Fall(j *Job) {
+	switch j.Status {
+	case Pending:
+		fallthrough
+	case Running:
+		j.Status = Done
+	}
+}
+
+func Init(j *Job) {
+	if j.Status = Running; j.Status != Running {
+		return
+	}
+	j.Status = Done
+}
+
+func Set(j *Job, state Status) {
+	j.Status = state
+}
+
+func Local(j *Job) {
+	Set(j, Pending)
+}
+"#;
+    let q = r#"
+package q
+
+type Status string
+
+const (
+	A Status = "a"
+	B Status = "b"
+)
+"#;
+    let client = r#"
+package client
+
+import alias "example.com/app/p"
+
+func Use(j *alias.Job) {
+	alias.Set(j, alias.Done)
+}
+"#;
+    let g = index_sources(&[("p/status.go", p), ("q/status.go", q), ("client/client.go", client)], &[]).unwrap();
+    let m =
+        g.state_machines.iter().find(|m| m.name == "Status" && m.states.iter().any(|s| s.value == "pending")).expect("p.Status, despite q.Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).unwrap_or_else(|| panic!("{trigger}"));
+        (t.from.clone(), t.to.clone())
+    };
+    assert_eq!(pair("Shadow").1, v(&["pending"]), "a local shadows the constant");
+    assert_eq!(pair("Closure").1, v(&["*"]), "a closure may reassign the local");
+    assert_eq!(pair("Block").1, v(&["pending"]), "a declaration in an inner block is another variable");
+    assert_eq!(pair("Fall").0, v(&["pending", "running"]), "a case falls through into the write");
+    assert_eq!(pair("Init").0, v(&["*"]), "the initializer writes before the check");
+    assert_eq!(pair("Set").1, v(&["pending", "done"]), "a caller importing the package under an alias");
+}
+
+#[test]
+fn go_routes_reach_the_writes_through_calls() {
+    let model = r#"
+package model
+
+type Status string
+
+const (
+	Pending Status = "pending"
+	Running Status = "running"
+)
+
+type Job struct {
+	Status Status
+}
+
+func (j *Job) Start() {
+	j.Status = Running
+}
+"#;
+    let api = r#"
+package api
+
+import (
+	"github.com/gin-gonic/gin"
+	"example.com/app/model"
+)
+
+func StartJob(c *gin.Context) {
+	job := load(c)
+	job.Start()
+}
+
+func load(c *gin.Context) *model.Job {
+	return &model.Job{Status: model.Pending}
+}
+"#;
+    let router = r#"
+package router
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"example.com/app/api"
+)
+
+func Load(e *gin.Engine, mux *http.ServeMux) {
+	base := e.Group("/api")
+	jobs := base.Group("/jobs/:id")
+	{
+		jobs.POST("/start", auth, api.StartJob)
+	}
+	mux.HandleFunc("POST /jobs/{id}/start", api.StartJob)
+	e.GET("/health", func(c *gin.Context) {})
+}
+"#;
+    let g = index_sources(&[("model/job.go", model), ("api/jobs.go", api), ("router/router.go", router)], &[]).unwrap();
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:POST /api/jobs/:id/start"), "{ids:?}");
+    assert!(ids.contains(&"endpoint:http:POST /jobs/:id/start"), "Go 1.22 pattern");
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("POST /api/jobs/:id/start", "api/jobs.go:StartJob"));
+    assert!(edge("api/jobs.go:StartJob", "model/job.go:Job.Start"), "a method of the receiver's type");
+    assert!(g.edges.iter().any(|e| e.from.ends_with("model/job.go:Job.Start") && format!("{:?}", e.kind) == "Writes"));
+}

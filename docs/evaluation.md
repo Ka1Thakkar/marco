@@ -429,6 +429,26 @@ Go is the fourth adapter (`crates/marco-engine/src/go/`). A domain is a named ty
 * **Creations.** A field set on a value built in the same function, before anything is passed it, is part of building that value.
 * **Priors.** A prior comes from the enclosing `if` (`==`, `!=`, `&&`, `||`, `!`), from an early-exit `if` before the write, or from `switch x.F { case A, B: }`. A switch whose `default` returns leaves the states of its cases that fall out. A check counts only when no write to the field comes before it in the function, so a prior is the state the value came in with. When the function has no check, it takes the checks around every call site, on the argument's field (`UpdateToStatusRunning(store, *pipeline)` under `if pipeline.Status == StatusPending`).
 
+### Go: review fixes, routes and calls
+
+Review of the first Go slice found six soundness faults, now fixed:
+
+* **Shadowing.** A local or parameter now shadows a constant of its name.
+* **Inner-block declarations.** A declaration in a block that does not enclose the write is another variable.
+* **Closure assignments.** A local assigned inside a closure cannot be followed, so it gives `*`.
+* **`fallthrough`.** A case that falls through brings its states into the next case.
+* **`if` initializers.** A write in an `if` initializer comes before that `if`'s check.
+* **Import resolution.** Types, constants, holders and callers are resolved through each file's imports. An aliased import counts as a caller, and a type of the same name in another package no longer hides the right one.
+
+The flow slice (`go/flow.rs`) reads:
+
+* gin and echo routes (`GET`) and chi routes (`Get`, `Method`), under `Group`/`Route` prefixes followed through the variables that hold them
+* net/http routes (`HandleFunc`, `Handle`), including Go 1.22 `"POST /items/{id}"` patterns
+* robfig/cron `AddFunc` jobs
+* calls to functions of the same package, to `pkg.Func` through imports, and to methods of the receiver's type
+
+On woodpecker, 101 routes are found and 18 reach writes. They include pipeline create, restart, approve, decline and cancel. The goldens are unchanged.
+
 ### woodpecker: a Go golden from source review
 
 woodpecker (`0ef63294`, Apache-2.0) is the first Go golden. It covers `model.StatusValue`, the one type behind `Pipeline.Status`, `Workflow.State` and `Step.State`. It was written from source review before marco was run on it. A prior state is the stored state of the row when the write runs, or none while the row is being built; the golden's notes list the callers each prior comes from.
