@@ -6,16 +6,18 @@
 //! `node_modules` or `target` cost Linux one inotify watch per folder and are
 //! what runs a large project out of watches. Where the system still refuses,
 //! the same folders are checked on a timer that backs off with the cost of a
-//! check and pauses while no window showing the folder is in front.
+//! check, slows down while marco is not the front app, and stops while every
+//! window showing the folder is minimized or hidden.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use ignore::gitignore::Gitignore;
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::event::{CreateKind, ModifyKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -37,6 +39,12 @@ const PER_FOLDER: bool = cfg!(target_os = "linux");
 const MIN_POLL: Duration = Duration::from_secs(2);
 const MAX_POLL: Duration = Duration::from_secs(60);
 
+/// Polling slows by this much while no window showing the folder is in front.
+const BACKGROUND_SLOWDOWN: u32 = 3;
+
+/// Modification times are this coarse on FAT and some network drives.
+const MTIME_SLACK: Duration = Duration::from_secs(2);
+
 /// Whether a folder's changes reach the page, as the page hears it in
 /// `watch-status` and from the `watch` command.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -47,10 +55,12 @@ pub enum Status {
     Watching,
     /// The system would not watch the folder, so it is checked on a timer.
     Polling(String),
+    /// Setting up failed; changes show up on refresh, and Retry tries again.
+    Off(String),
 }
 
 /// A finished watcher: what keeps it running, how it went, and for a polled
-/// folder the gate that pauses it in the background.
+/// folder the gate that paces it.
 pub struct Built {
     handle: Option<Box<dyn Send>>,
     status: Status,
@@ -62,6 +72,9 @@ pub struct Built {
 impl Built {
     fn new(handle: impl Send + 'static, status: Status) -> Self {
         Built { handle: Some(Box::new(handle)), status, gate: None, edited: false }
+    }
+    fn off(why: String) -> Self {
+        Built { handle: None, status: Status::Off(why), gate: None, edited: false }
     }
 }
 
@@ -82,6 +95,31 @@ pub struct Start {
     ticket: u64,
 }
 
+/// How hard a polled folder is checked, from the windows showing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pace {
+    /// Every window showing it is minimized or hidden.
+    #[default]
+    Paused,
+    /// Visible, but marco is not in front.
+    Slow,
+    Fast,
+}
+
+/// What a window looks like to the user. Unknown counts as visible: a window
+/// manager that never says otherwise must not stop updates.
+#[derive(Clone, Copy)]
+struct Seen {
+    focused: bool,
+    visible: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Seen { focused: false, visible: true }
+    }
+}
+
 /// The folders being watched and the windows that want each. Windows on the
 /// same folder share one watcher; dropping a watcher stops it and its thread.
 #[derive(Default)]
@@ -92,14 +130,13 @@ pub struct Watching {
     /// folder takes over its build instead of starting a second one.
     building: HashMap<PathBuf, u64>,
     next: u64,
-    /// The window in front, if it is one of ours.
-    focused: Option<String>,
+    seen: HashMap<String, Seen>,
 }
 
 impl Watching {
     /// Whether a window still hears about changes to `root`, or soon will.
     pub fn contains(&self, root: &Path) -> bool {
-        self.slots.contains_key(root)
+        self.slots.get(root).is_some_and(|s| !matches!(s.status, Status::Off(_)))
     }
     pub fn report(&self, root: &Path) -> Option<Report> {
         let slot = self.slots.get(root)?;
@@ -112,24 +149,35 @@ impl Watching {
     /// Drops a window's subscription; returns the folder nobody watches any more.
     pub fn remove(&mut self, label: &str) -> Option<PathBuf> {
         let old = self.subscriptions.remove(label);
+        self.seen.remove(label);
         self.release();
+        self.gates();
         old.filter(|r| !self.slots.contains_key(r))
     }
-    /// A window came to the front or left it. Polling runs only for the
-    /// folder the front window shows, and checks at once when it returns.
-    pub fn focus(&mut self, label: &str, focused: bool) {
-        if focused {
-            self.focused = Some(label.into());
-        } else if self.focused.as_deref() == Some(label) {
-            self.focused = None;
+    /// A window gained or lost focus, or was minimized, hidden or shown.
+    /// `None` leaves that part as it was.
+    pub fn seen(&mut self, label: &str, focused: Option<bool>, visible: Option<bool>) {
+        let seen = self.seen.entry(label.into()).or_default();
+        if let Some(focused) = focused {
+            seen.focused = focused;
+        }
+        if let Some(visible) = visible {
+            seen.visible = visible;
         }
         self.gates();
     }
+    fn pace(&self, root: &Path) -> Pace {
+        let pace = |label: &String| match self.seen.get(label).copied().unwrap_or_default() {
+            Seen { visible: false, .. } => Pace::Paused,
+            Seen { focused: true, .. } => Pace::Fast,
+            _ => Pace::Slow,
+        };
+        self.subscriptions.iter().filter(|(_, r)| *r == root).map(|(l, _)| pace(l)).max().unwrap_or_default()
+    }
     fn gates(&self) {
-        let front = self.focused.as_ref().and_then(|l| self.subscriptions.get(l));
         for (root, slot) in &self.slots {
             if let Some(gate) = &slot.gate {
-                gate.set(front == Some(root));
+                gate.set(self.pace(root));
             }
         }
     }
@@ -138,12 +186,17 @@ impl Watching {
         self.slots.retain(|root, _| subscriptions.values().any(|r| r == root));
     }
     /// Records that `label` shows `root`. Never builds a watcher: it returns
-    /// the one to build, for a folder nobody watches yet and none is being
-    /// built for, plus the folder the window stopped showing if nobody else does.
+    /// the one to build, for a folder nobody watches yet, or whose watcher
+    /// failed, and none is being built for; plus the folder the window
+    /// stopped showing if nobody else does.
     fn subscribe(&mut self, label: &str, root: &Path) -> (Option<PathBuf>, Option<Start>) {
         let old = self.subscriptions.insert(label.into(), root.to_path_buf());
         let mut start = None;
-        if !self.slots.contains_key(root) {
+        let wanted = match self.slots.get(root) {
+            None => true,
+            Some(slot) => matches!(slot.status, Status::Off(_)) && !self.building.contains_key(root),
+        };
+        if wanted {
             let seq = self.bump();
             let ticket = match self.building.get(root) {
                 Some(&running) => running,
@@ -165,10 +218,16 @@ impl Watching {
         if self.building.get(&start.root) == Some(&start.ticket) {
             self.building.remove(&start.root);
         }
+        self.replace(&start.root, start.ticket, built)
+    }
+    /// Puts `built` in place of the watcher `ticket` made for `root`, if it is
+    /// still there. A running watcher that ran out of system watches is
+    /// replaced by a poller this way.
+    fn replace(&mut self, root: &Path, ticket: u64, built: Built) -> bool {
         let seq = self.bump();
-        match self.slots.get_mut(&start.root) {
-            Some(slot) if slot.ticket == start.ticket => {
-                *slot = Slot { ticket: start.ticket, seq, status: built.status, gate: built.gate, _handle: built.handle };
+        match self.slots.get_mut(root) {
+            Some(slot) if slot.ticket == ticket => {
+                *slot = Slot { ticket, seq, status: built.status, gate: built.gate, _handle: built.handle };
                 self.gates();
                 true
             }
@@ -178,13 +237,14 @@ impl Watching {
     /// Subscribes `label` to `root`, building any new watcher on its own
     /// thread with `build` and handing it to `install`. Returns at once with
     /// the folder's status, so a folder with a million files never holds up
-    /// the window or the locks taken here.
+    /// the window or the locks taken here. A build that panics is installed
+    /// as `Off`, so the folder is not left waiting on it.
     fn set_with(
         &mut self,
         label: &str,
         root: &Path,
         released: impl FnOnce(PathBuf),
-        build: impl FnOnce(&Path) -> Built + Send + 'static,
+        build: impl FnOnce(&Start) -> Built + Send + 'static,
         install: impl FnOnce(Start, Built) + Send + 'static,
     ) -> Report {
         let (old, start) = self.subscribe(label, root);
@@ -193,7 +253,7 @@ impl Watching {
         }
         if let Some(start) = start {
             std::thread::spawn(move || {
-                let built = build(&start.root);
+                let built = catch_unwind(AssertUnwindSafe(|| build(&start))).unwrap_or_else(|_| Built::off("Live updates could not start".into()));
                 install(start, built);
             });
         }
@@ -205,29 +265,40 @@ impl Watching {
             label,
             root,
             |old| a.state::<crate::windows::Projects>().get(&old).invalidate(),
-            move |root| build(b, root),
+            move |start| build(b, start),
             move |start, built| {
-                if let Some((report, edited)) = settle(&c.state::<Mutex<Watching>>(), start, built) {
-                    if edited {
-                        changed(&c, &report.root);
-                    }
-                    let _ = c.emit("watch-status", report);
-                }
+                settle(
+                    &c.state::<Mutex<Watching>>(),
+                    start,
+                    built,
+                    |root| changed(&c, root),
+                    |report| {
+                        let _ = c.emit("watch-status", report);
+                    },
+                );
             },
         )
     }
 }
 
-/// Installs a finished build. If it is still wanted: the report for the
-/// page, and whether files changed while it was built, which the page must
-/// hear about now since no watcher saw them.
-fn settle(watching: &Mutex<Watching>, start: Start, built: Built) -> Option<(Report, bool)> {
+/// Installs a finished build. If it is still wanted, the page hears its
+/// status, and hears of a change if files changed while it was built, since
+/// no watcher saw them. Whether it was installed.
+fn settle(watching: &Mutex<Watching>, start: Start, built: Built, changed: impl FnOnce(&str), status: impl FnOnce(Report)) -> bool {
     let (root, edited) = (start.root.clone(), built.edited);
-    let mut w = watching.lock().unwrap_or_else(|e| e.into_inner());
-    if !w.finish(start, built) {
-        return None;
+    let report = {
+        let mut w = watching.lock().unwrap_or_else(|e| e.into_inner());
+        if !w.finish(start, built) {
+            return false;
+        }
+        w.report(&root)
+    };
+    let Some(report) = report else { return false };
+    if edited {
+        changed(&report.root);
     }
-    Some((w.report(&root)?, edited))
+    status(report);
+    true
 }
 
 /// What the page hears about a folder's watcher, from the `watch` command and
@@ -243,36 +314,57 @@ pub struct Report {
 
 /// Watches with the system's notifications; where the system refuses (most
 /// often Linux out of inotify watches), checks the folder on a timer instead
-/// and says so.
-fn build(app: AppHandle, root: &Path) -> Built {
+/// and says so. A watcher that runs out of watches later, as folders are
+/// added, is swapped for the timer the same way.
+fn build(app: AppHandle, start: &Start) -> Built {
+    let (root, ticket) = (start.root.clone(), start.ticket);
     let started = SystemTime::now();
-    let why = match native(app.clone(), root) {
-        Ok(handle) => {
-            let edited = edited_since(&snapshot(root, |_| {}), started);
-            return Built { edited, ..Built::new(handle, Status::Watching) };
+    let name = root.to_string_lossy().into_owned();
+    let (a, b) = (app.clone(), app.clone());
+    let on_change = move || changed(&a, &name);
+    let r = root.clone();
+    let on_full = move |e: notify::Error| {
+        let built = fallback(b.clone(), &r, SystemTime::now(), why(&e));
+        let report = {
+            let state = b.state::<Mutex<Watching>>();
+            let mut w = state.lock().unwrap_or_else(|e| e.into_inner());
+            w.replace(&r, ticket, built).then(|| w.report(&r)).flatten()
+        };
+        if let Some(report) = report {
+            changed(&b, &report.root);
+            let _ = b.emit("watch-status", report);
         }
-        Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => {
-            "This folder has more folders than the system will watch (raising fs.inotify.max_user_watches fixes it)".to_string()
-        }
-        Err(e) => format!("Could not watch this folder: {e}"),
     };
-    let checked = Instant::now();
-    let first = snapshot(root, |_| {});
-    let edited = edited_since(&first, started);
-    let (handle, gate) = poll(app, root, first, checked.elapsed());
-    Built {
-        handle: Some(Box::new(handle)),
-        status: Status::Polling(format!("{why}. Checking for changes every few seconds instead, and not while marco is in the background.")),
-        gate: Some(gate),
-        edited,
+    match native(&root, on_change, on_full) {
+        Ok(handle) => Built { edited: snapshot(&root, |_| {}).edited_since(started), ..Built::new(handle, Status::Watching) },
+        Err(e) => fallback(app, &root, started, why(&e)),
     }
 }
 
-/// Whether any file in `files` changed at or after `started`, give or take
-/// the second some filesystems round modification times to.
-fn edited_since(files: &Snapshot, started: SystemTime) -> bool {
-    let since = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
-    files.values().any(|(_, modified)| modified.is_some_and(|m| m >= since))
+fn why(e: &notify::Error) -> String {
+    if matches!(e.kind, ErrorKind::MaxFilesWatch) {
+        "This folder has more folders than the system will watch (raising fs.inotify.max_user_watches fixes it)".into()
+    } else {
+        format!("Could not watch this folder: {e}")
+    }
+}
+
+/// Checks `root` on a timer, noting whether anything changed since `started`.
+fn fallback(app: AppHandle, root: &Path, started: SystemTime, why: String) -> Built {
+    let checked = Instant::now();
+    let first = snapshot(root, |_| {});
+    let edited = first.edited_since(started);
+    let name = root.to_string_lossy().into_owned();
+    let (handle, gate) = poll(root, first, checked.elapsed(), move || changed(&app, &name));
+    Built {
+        handle: Some(Box::new(handle)),
+        status: Status::Polling(format!(
+            "{why}. Checking for changes every few seconds instead, less often while marco is in the background, \
+             and not while its windows are minimized."
+        )),
+        gate: Some(gate),
+        edited,
+    }
 }
 
 fn changed(app: &AppHandle, root: &str) {
@@ -282,7 +374,8 @@ fn changed(app: &AppHandle, root: &str) {
 
 /// Every non-ignored entry under `root` the engine's own walk would visit
 /// (it skips hidden and ignored folders), then git's record of commits and
-/// branches. `each` gets the path and whether it is a folder.
+/// branches and its exclude file. `each` gets the path and whether it is a
+/// folder.
 fn walk(root: &Path, mut each: impl FnMut(&Path, bool)) {
     let entries = ignore::WalkBuilder::new(root).filter_entry(|e| e.file_name() != "node_modules").build();
     for entry in entries.flatten() {
@@ -295,6 +388,11 @@ fn walk(root: &Path, mut each: impl FnMut(&Path, bool)) {
     each(&git, true);
     for file in ["HEAD", "index", "packed-refs"] {
         each(&git.join(file), false);
+    }
+    let info = git.join("info");
+    if info.is_dir() {
+        each(&info, true);
+        each(&info.join("exclude"), false);
     }
     let mut stack = vec![git.join("refs")];
     while let Some(dir) = stack.pop() {
@@ -316,6 +414,11 @@ fn git_state(rel: &str) -> bool {
     matches!(rel, ".git/HEAD" | ".git/index" | ".git/packed-refs") || rel.starts_with(".git/refs/") && !rel.ends_with(".lock")
 }
 
+/// Files that change what the walk skips.
+fn ignore_file(root: &Path, path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == ".gitignore" || n == ".ignore") || relative(root, path).is_some_and(|r| r == ".git/info/exclude")
+}
+
 fn relative(root: &Path, path: &Path) -> Option<String> {
     Some(path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"))
 }
@@ -326,41 +429,121 @@ struct Folders {
     watched: BTreeSet<PathBuf>,
 }
 
+/// A walk can miss a folder made while it ran; walking again until nothing
+/// is new catches it, within reason.
+const PASSES: usize = 4;
+
 impl Folders {
     /// Watches folders that appeared and drops the ones that are gone or now
-    /// ignored. A folder deleted while this runs is skipped.
-    fn reconcile(&mut self, mut add: impl FnMut(&Path) -> notify::Result<()>, mut drop: impl FnMut(&Path)) -> notify::Result<()> {
-        let mut want = BTreeSet::new();
-        walk(&self.root, |p, dir| {
-            if dir {
-                want.insert(p.to_path_buf());
-            }
-        });
-        for gone in self.watched.difference(&want) {
-            drop(gone);
-        }
-        self.watched.retain(|p| want.contains(p));
-        for dir in want {
-            if self.watched.contains(&dir) {
-                continue;
-            }
-            match add(&dir) {
-                Ok(()) => {
-                    self.watched.insert(dir);
+    /// ignored. How many it added or dropped. A folder deleted or unreadable
+    /// meanwhile is skipped; running out of system watches stops it.
+    fn reconcile(&mut self, mut add: impl FnMut(&Path) -> notify::Result<()>, mut drop: impl FnMut(&Path)) -> notify::Result<usize> {
+        let mut moved = 0;
+        for _ in 0..PASSES {
+            let mut want = BTreeSet::new();
+            walk(&self.root, |p, dir| {
+                if dir {
+                    want.insert(p.to_path_buf());
                 }
-                Err(e) if matches!(e.kind, ErrorKind::PathNotFound) || !dir.exists() => {}
-                Err(e) => return Err(e),
+            });
+            let mut pass = 0;
+            for gone in self.watched.difference(&want) {
+                drop(gone);
+                pass += 1;
+            }
+            self.watched.retain(|p| want.contains(p));
+            for dir in want {
+                if self.watched.contains(&dir) {
+                    continue;
+                }
+                match add(&dir) {
+                    Ok(()) => {
+                        self.watched.insert(dir);
+                        pass += 1;
+                    }
+                    Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => return Err(e),
+                    // Gone, or not ours to read: nothing to watch there.
+                    Err(_) => {}
+                }
+            }
+            moved += pass;
+            if pass == 0 {
+                break;
             }
         }
-        Ok(())
+        Ok(moved)
+    }
+    /// Forgets watches the system dropped: folders under a path removed or
+    /// renamed away. A folder made again at the same path is watched anew.
+    /// Whether any were dropped.
+    fn forget(&mut self, gone: &[PathBuf]) -> bool {
+        let before = self.watched.len();
+        for g in gone {
+            self.watched.retain(|w| !w.starts_with(g));
+        }
+        self.watched.len() != before
     }
 }
 
-/// Whether an event can change which folders should be watched: a folder
-/// made, removed or renamed, or a `.gitignore` edited.
-fn restructures(event: &Event) -> bool {
-    matches!(event.kind, EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) | EventKind::Modify(ModifyKind::Name(_)))
-        || event.paths.iter().any(|p| p.file_name().is_some_and(|n| n == ".gitignore"))
+/// What a burst of events asks of the debounce thread.
+#[derive(Default)]
+struct Batch {
+    /// A file the engine reads changed.
+    relevant: bool,
+    /// A folder was made or renamed into place.
+    made: bool,
+    /// Paths removed or renamed away; their watches are gone.
+    gone: Vec<PathBuf>,
+    /// An ignore file changed, so the walk does too.
+    ignores: bool,
+    /// The system lost events and everything must be looked at again.
+    rescan: bool,
+}
+
+impl Batch {
+    fn merge(&mut self, other: Batch) {
+        self.relevant |= other.relevant;
+        self.made |= other.made;
+        self.gone.extend(other.gone);
+        self.ignores |= other.ignores;
+        self.rescan |= other.rescan;
+    }
+    fn any(&self) -> bool {
+        self.relevant || self.made || !self.gone.is_empty() || self.ignores || self.rescan
+    }
+}
+
+/// Reads one event, on notify's thread: nothing here may wait on a lock.
+fn classify(root: &Path, ignores: &mut Ignores, event: &Event, per_folder: bool) -> Batch {
+    if event.need_rescan() {
+        return Batch { rescan: true, ..Batch::default() };
+    }
+    if event.kind.is_access() {
+        return Batch::default();
+    }
+    // A folder removed or renamed takes its files with it.
+    let moved = matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
+    let mut batch = Batch {
+        relevant: event.paths.iter().any(|p| ignores.relevant(p, moved)),
+        ignores: event.paths.iter().any(|p| ignore_file(root, p)),
+        ..Batch::default()
+    };
+    if !per_folder {
+        return batch;
+    }
+    // Only a folder the walk would enter needs a watch; a new hidden or
+    // ignored folder, or a file saved by renaming, needs nothing.
+    let worth = |p: &Path, ignores: &mut Ignores| {
+        let hidden = p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n == "node_modules");
+        !hidden && p.is_dir() && !ignores.ignored(p, true)
+    };
+    let created =
+        matches!(event.kind, EventKind::Create(CreateKind::Folder | CreateKind::Any)) || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+    batch.made = created && event.paths.iter().any(|p| worth(p, ignores));
+    if moved {
+        batch.gone = event.paths.clone();
+    }
+    batch
 }
 
 /// The system's watcher and, on Linux, the folders it watches one by one.
@@ -370,8 +553,8 @@ struct Native {
 }
 
 impl Native {
-    fn reconcile(&mut self) -> notify::Result<()> {
-        let Some(folders) = &mut self.folders else { return Ok(()) };
+    fn reconcile(&mut self) -> notify::Result<usize> {
+        let Some(folders) = &mut self.folders else { return Ok(0) };
         let watcher = std::cell::RefCell::new(&mut self.watcher);
         folders.reconcile(
             |dir| watcher.borrow_mut().watch(dir, RecursiveMode::NonRecursive),
@@ -380,25 +563,40 @@ impl Native {
             },
         )
     }
+    /// Brings the watched folders in step after `batch`. Whether the folders
+    /// changed in a way the engine may see.
+    fn update(&mut self, batch: &Batch) -> notify::Result<bool> {
+        let Some(folders) = &mut self.folders else { return Ok(false) };
+        let forgot = if batch.rescan {
+            folders.watched.clear();
+            true
+        } else {
+            folders.forget(&batch.gone)
+        };
+        if !(forgot || batch.made || batch.ignores) {
+            return Ok(false);
+        }
+        Ok(self.reconcile()? > 0)
+    }
 }
 
-fn native(app: AppHandle, root: &Path) -> notify::Result<Arc<Mutex<Native>>> {
-    let (tx, rx) = mpsc::channel::<bool>();
+/// Watches `root` with the system's notifications. `on_change` runs after
+/// each burst of changes worth an index; `on_full` once, if the system runs
+/// out of watches as folders are added, after which this watcher stops.
+fn native(
+    root: &Path,
+    on_change: impl Fn() + Send + 'static,
+    on_full: impl FnOnce(notify::Error) + Send + 'static,
+) -> notify::Result<Arc<Mutex<Native>>> {
+    let (tx, rx) = mpsc::channel::<Batch>();
     let mut ignores = Ignores::new(root);
+    let r = root.to_path_buf();
     let watcher = RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
             let Ok(event) = res else { return };
-            if event.kind.is_access() {
-                return;
-            }
-            // A folder removed or renamed takes its files with it.
-            let moved = matches!(event.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)));
-            let relevant = event.paths.iter().any(|p| ignores.relevant(p, moved));
-            let restructure = PER_FOLDER
-                && restructures(&event)
-                && event.paths.iter().any(|p| p.file_name().is_some_and(|n| n != "node_modules") && !ignores.ignored(p, true));
-            if relevant || restructure {
-                let _ = tx.send(restructure);
+            let batch = classify(&r, &mut ignores, &event, PER_FOLDER);
+            if batch.any() {
+                let _ = tx.send(batch);
             }
         },
         Config::default(),
@@ -412,10 +610,9 @@ fn native(app: AppHandle, root: &Path) -> notify::Result<Arc<Mutex<Native>>> {
     }
     let native = Arc::new(Mutex::new(native));
     let weak: Weak<Mutex<Native>> = Arc::downgrade(&native);
-    let root = root.to_string_lossy().into_owned();
+    let name = root.display().to_string();
     std::thread::spawn(move || {
-        while let Ok(first) = rx.recv() {
-            let mut restructure = first;
+        while let Ok(mut batch) = rx.recv() {
             let start = Instant::now();
             loop {
                 let left = MAX_WAIT.saturating_sub(start.elapsed());
@@ -423,42 +620,78 @@ fn native(app: AppHandle, root: &Path) -> notify::Result<Arc<Mutex<Native>>> {
                     break;
                 }
                 match rx.recv_timeout(QUIET.min(left)) {
-                    Ok(r) => restructure |= r,
+                    Ok(more) => batch.merge(more),
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            if restructure {
+            let mut reindex = batch.relevant || batch.ignores || batch.rescan;
+            if PER_FOLDER {
                 let Some(native) = weak.upgrade() else { return };
-                if let Err(e) = native.lock().unwrap_or_else(|e| e.into_inner()).reconcile() {
-                    eprintln!("Could not watch new folders in {root}: {e}");
+                let updated = native.lock().unwrap_or_else(|e| e.into_inner()).update(&batch);
+                match updated {
+                    Ok(moved) => reindex |= moved,
+                    Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => {
+                        drop(native);
+                        on_full(e);
+                        return;
+                    }
+                    Err(e) => eprintln!("Could not watch new folders in {name}: {e}"),
                 }
             }
-            changed(&app, &root);
+            if reindex {
+                on_change();
+            }
         }
     });
     Ok(native)
 }
 
-/// Size and modification time of each file a change to which matters.
-type Snapshot = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+/// A file worth polling: its size and modification time, and for git's tiny
+/// ref files their contents, since a commit can keep both the same on a
+/// filesystem with coarse times.
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    contents: Option<Vec<u8>>,
+}
+
+/// The state of every file worth polling, and the newest modification time
+/// seen on them or their folders: a delete or rename shows only on the folder.
+#[derive(Debug, Default)]
+struct Snapshot {
+    files: BTreeMap<PathBuf, Stamp>,
+    newest: Option<SystemTime>,
+}
+
+impl Snapshot {
+    /// Whether anything changed at or after `started`, give or take the
+    /// coarsest modification times.
+    fn edited_since(&self, started: SystemTime) -> bool {
+        let since = started.checked_sub(MTIME_SLACK).unwrap_or(started);
+        self.newest.is_some_and(|m| m >= since)
+    }
+}
 
 /// Reads the state of every file worth polling. `visit` sees each entry the
 /// walk reaches; ignored folders are never entered.
 fn snapshot(root: &Path, mut visit: impl FnMut(&Path)) -> Snapshot {
-    let mut files = Snapshot::new();
+    let mut s = Snapshot::default();
     walk(root, |path, dir| {
         visit(path);
-        if dir {
-            return;
-        }
         let Some(rel) = relative(root, path) else { return };
-        let wanted = git_state(&rel) || path.file_name().is_some_and(|n| n == ".gitignore") || marco_engine::reads(&rel);
-        if wanted && let Ok(meta) = std::fs::metadata(path) {
-            files.insert(path.to_path_buf(), (meta.len(), meta.modified().ok()));
+        let git = git_state(&rel);
+        let wanted = dir || git || ignore_file(root, path) || marco_engine::reads(&rel);
+        let Some(meta) = wanted.then(|| std::fs::metadata(path).ok()).flatten() else { return };
+        let modified = meta.modified().ok();
+        s.newest = s.newest.max(modified);
+        if !dir {
+            let contents = (git && rel != ".git/index").then(|| std::fs::read(path).ok()).flatten();
+            s.files.insert(path.to_path_buf(), Stamp { len: meta.len(), modified, contents });
         }
     });
-    files
+    s
 }
 
 /// The wait before the next check: ten times what the last one cost, within
@@ -467,8 +700,8 @@ fn interval(cost: Duration) -> Duration {
     (cost * 10).clamp(MIN_POLL, MAX_POLL)
 }
 
-/// Lets a poller run while a window showing its folder is in front, and
-/// wakes it at once when one comes back.
+/// Paces a poller by the windows showing its folder, and wakes it at once
+/// when one comes to the front or back into view.
 #[derive(Default)]
 pub struct Gate {
     state: Mutex<GateState>,
@@ -477,28 +710,28 @@ pub struct Gate {
 
 #[derive(Default)]
 struct GateState {
-    active: bool,
+    pace: Pace,
     kick: bool,
     stopped: bool,
 }
 
 impl Gate {
-    pub fn set(&self, active: bool) {
+    pub fn set(&self, pace: Pace) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if active && !s.active {
+        if pace > s.pace {
             s.kick = true;
         }
-        s.active = active;
+        s.pace = pace;
         self.wake.notify_all();
     }
     fn stop(&self) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
         self.wake.notify_all();
     }
-    /// Waits `wait`, and on past it for as long as the folder is in the
-    /// background. True to check now, false to stop.
+    /// Waits `wait`, or longer in the background, and on for as long as the
+    /// folder is out of sight. True to check now, false to stop.
     fn next(&self, wait: Duration) -> bool {
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if s.stopped {
@@ -508,16 +741,27 @@ impl Gate {
                 s.kick = false;
                 return true;
             }
-            let now = Instant::now();
-            if s.active && now >= deadline {
-                return true;
-            }
-            s = if s.active {
-                self.wake.wait_timeout(s, deadline - now).unwrap_or_else(|e| e.into_inner()).0
-            } else {
-                self.wake.wait(s).unwrap_or_else(|e| e.into_inner())
+            s = match paced(s.pace, wait) {
+                None => self.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
+                Some(wait) => {
+                    let left = wait.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return true;
+                    }
+                    self.wake.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner()).0
+                }
             };
         }
+    }
+}
+
+/// How long to wait at `pace` when the cost of a walk asks for `wait`; none
+/// at all while out of sight.
+fn paced(pace: Pace, wait: Duration) -> Option<Duration> {
+    match pace {
+        Pace::Paused => None,
+        Pace::Slow => Some((wait * BACKGROUND_SLOWDOWN).min(MAX_POLL.max(wait))),
+        Pace::Fast => Some(wait),
     }
 }
 
@@ -538,19 +782,18 @@ impl Drop for Polling {
 }
 
 /// Polls `root` on its own thread from the `first` snapshot, which took
-/// `cost`, reporting changes like the native watcher.
-fn poll(app: AppHandle, root: &Path, first: Snapshot, cost: Duration) -> (Polling, Arc<Gate>) {
+/// `cost`, calling `on_change` like the native watcher does.
+fn poll(root: &Path, first: Snapshot, cost: Duration, on_change: impl Fn() + Send + 'static) -> (Polling, Arc<Gate>) {
     let gate = Arc::new(Gate::default());
     let (g, root) = (gate.clone(), root.to_path_buf());
     std::thread::spawn(move || {
-        let mut last = first;
-        let name = root.to_string_lossy().into_owned();
+        let mut last = first.files;
         run(&g, cost, interval, || {
             let started = Instant::now();
-            let now = snapshot(&root, |_| {});
+            let now = snapshot(&root, |_| {}).files;
             if now != last {
                 last = now;
-                changed(&app, &name);
+                on_change();
             }
             started.elapsed()
         });
@@ -691,9 +934,11 @@ mod tests {
         let (mut f, _) = folders(&root);
         std::fs::create_dir_all(root.join("src/billing/api")).unwrap();
         std::fs::remove_dir_all(root.join("src/orders")).unwrap();
+        let mut ignores = Ignores::new(&root);
         let made = Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("src/billing"));
-        assert!(restructures(&made));
-        assert!(!restructures(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("src/a.ts"))));
+        assert!(classify(&root, &mut ignores, &made, true).made);
+        let file = Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("src/a.ts"));
+        assert!(!classify(&root, &mut ignores, &file, true).made);
         let (added, dropped) = diff(&mut f);
         assert_eq!(rel(&root, &added), ["src/billing", "src/billing/api"].map(String::from).into());
         assert_eq!(rel(&root, &dropped), ["src/orders"].map(String::from).into());
@@ -705,53 +950,209 @@ mod tests {
         let root = project("gitignore");
         let (mut f, _) = folders(&root);
         std::fs::write(root.join(".gitignore"), "web/\n").unwrap();
-        assert!(restructures(&Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join(".gitignore"))));
+        let edit = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join(".gitignore"));
+        assert!(classify(&root, &mut Ignores::new(&root), &edit, true).ignores);
         let (added, dropped) = diff(&mut f);
         assert_eq!(rel(&root, &dropped), ["web"].map(String::from).into());
         assert!(rel(&root, &added).contains("target/debug/deps"), "{added:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Real inotify, as CI runs it on Linux: ignored trees raise no events,
-    /// and a folder made after setup is watched once reconciled.
+    /// The real watcher on `root`: each burst it would index on arrives on the receiver.
+    #[cfg(target_os = "linux")]
+    fn live(root: &Path) -> (Arc<Mutex<Native>>, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel();
+        let n = native(root, move || drop(tx.send(())), |e| panic!("out of watches: {e}")).unwrap();
+        (n, rx)
+    }
+
+    /// Waits until the watcher has gone quiet.
+    #[cfg(target_os = "linux")]
+    fn quiet(rx: &mpsc::Receiver<()>) {
+        while rx.recv_timeout(Duration::from_millis(1500)).is_ok() {}
+    }
+
+    /// Whether writing `file` reaches the page, through the real events,
+    /// debounce and reconcile.
+    #[cfg(target_os = "linux")]
+    fn heard(rx: &mpsc::Receiver<()>, file: &Path) -> bool {
+        quiet(rx);
+        std::fs::write(file, "export const b = 1;\n").unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn inotify_watches_only_folders_worth_reading() {
         let root = project("inotify");
-        let (tx, rx) = mpsc::channel();
-        let watcher = RecommendedWatcher::new(
-            move |r: notify::Result<Event>| {
-                for p in r.map(|e| e.paths).unwrap_or_default() {
-                    let _ = tx.send(p);
-                }
-            },
-            Config::default(),
-        )
-        .unwrap();
-        let mut native = Native { watcher, folders: Some(Folders { root: root.clone(), watched: BTreeSet::new() }) };
-        native.reconcile().unwrap();
+        let (native, rx) = live(&root);
+        quiet(&rx);
         std::fs::write(root.join("node_modules/left-pad/lib/index.js"), "y").unwrap();
         std::fs::write(root.join("target/debug/deps/a.rs"), "y").unwrap();
-        std::fs::create_dir_all(root.join("src/billing")).unwrap();
-        native.reconcile().unwrap();
-        std::fs::write(root.join("src/billing/b.ts"), "y").unwrap();
-        let mut seen = Vec::new();
-        while let Ok(p) = rx.recv_timeout(Duration::from_millis(500)) {
-            seen.push(relative(&root, &p).unwrap());
-        }
-        assert!(seen.iter().any(|p| p == "src/billing/b.ts"), "{seen:?}");
-        assert!(seen.iter().all(|p| !p.starts_with("node_modules/") && !p.starts_with("target/")), "{seen:?}");
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), "ignored folders are not watched");
+        std::fs::create_dir_all(root.join(".cache/x")).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), "a hidden folder is not indexed");
+        std::fs::create_dir_all(root.join("src/billing/api")).unwrap();
+        assert!(heard(&rx, &root.join("src/billing/api/b.ts")), "a new folder is watched");
         drop(native);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_replaced_at_the_same_path_is_watched_again() {
+        let root = project("replaced");
+        let (native, rx) = live(&root);
+        quiet(&rx);
+        // Before the debounce runs, as a branch switch or a code generator does it.
+        std::fs::remove_dir_all(root.join("src/orders")).unwrap();
+        std::fs::create_dir_all(root.join("src/orders/api")).unwrap();
+        assert!(heard(&rx, &root.join("src/orders/api/a.ts")));
+        assert!(heard(&rx, &root.join("src/orders/b.ts")));
+        std::fs::rename(root.join("src"), root.join("src-old")).unwrap();
+        assert!(heard(&rx, &root.join("src-old/orders/c.ts")), "watched under its new name");
+        std::fs::rename(root.join("src-old"), root.join("src")).unwrap();
+        assert!(heard(&rx, &root.join("src/orders/api/d.ts")), "and again once back");
+        drop(native);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn losing_events_rewatches_every_folder() {
+        let root = project("rescan");
+        let watcher = RecommendedWatcher::new(|_: notify::Result<Event>| {}, Config::default()).unwrap();
+        let mut native = Native { watcher, folders: Some(Folders { root: root.clone(), watched: BTreeSet::new() }) };
+        native.reconcile().unwrap();
+        let count = native.folders.as_ref().unwrap().watched.len();
+        assert!(native.update(&Batch { rescan: true, ..Batch::default() }).unwrap());
+        assert_eq!(native.folders.as_ref().unwrap().watched.len(), count);
+        assert!(!native.update(&Batch { relevant: true, ..Batch::default() }).unwrap(), "an edit leaves the folders alone");
+        drop(native);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_system_stopped_watching_is_watched_again() {
+        let root = project("forget");
+        let (mut f, _) = folders(&root);
+        assert!(!f.forget(&[root.join("src/orders/orders.ts")]), "a file had no watch");
+        assert!(f.forget(&[root.join("src")]));
+        let (added, dropped) = diff(&mut f);
+        assert_eq!(rel(&root, &added), ["src", "src/orders"].map(String::from).into());
+        assert!(dropped.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_made_while_the_walk_runs_is_watched() {
+        let root = project("race");
+        let mut f = Folders { root: root.clone(), watched: BTreeSet::new() };
+        let late = root.join("src/late");
+        f.reconcile(
+            |d| {
+                if d == root.join("src") {
+                    std::fs::create_dir_all(&late).unwrap();
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(f.watched.contains(&late));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_folder_is_skipped_and_running_out_of_watches_stops() {
+        let root = project("errors");
+        let mut f = Folders { root: root.clone(), watched: BTreeSet::new() };
+        let denied = root.join("src");
+        f.reconcile(|d| if d == denied { Err(notify::Error::io(std::io::ErrorKind::PermissionDenied.into())) } else { Ok(()) }, |_| {}).unwrap();
+        assert!(!f.watched.contains(&denied));
+        assert!(f.watched.contains(&root.join("src/orders")), "folders after it are still watched");
+        let mut f = Folders { root: root.clone(), watched: BTreeSet::new() };
+        let full = f.reconcile(|_| Err(notify::Error::new(ErrorKind::MaxFilesWatch)), |_| {});
+        assert!(matches!(full, Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_folder_changes_and_ignore_files_rewalk() {
+        let root = project("classify");
+        let mut ignores = Ignores::new(&root);
+        let mut read = |kind: EventKind, paths: &[&str]| {
+            let event = paths.iter().fold(Event::new(kind), |e, p| e.add_path(root.join(p)));
+            classify(&root, &mut ignores, &event, true)
+        };
+        std::fs::create_dir_all(root.join("src/billing")).unwrap();
+        assert!(read(EventKind::Create(CreateKind::Folder), &["src/billing"]).made);
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        let hidden = read(EventKind::Create(CreateKind::Folder), &[".cache"]);
+        assert!(!hidden.made && !hidden.relevant, "a hidden folder is neither watched nor indexed");
+        // An editor saving by renaming a temporary file over the original.
+        let save = read(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)), &["src/orders/.orders.ts.swp", "src/orders/orders.ts"]);
+        assert!(!save.made && save.relevant);
+        let (mut f, _) = folders(&root);
+        assert!(!f.forget(&save.gone), "a file rename drops no watch");
+        for file in [".gitignore", "web/.ignore", ".git/info/exclude"] {
+            assert!(read(EventKind::Modify(ModifyKind::Any), &[file]).ignores, "{file}");
+        }
+        let lost = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        assert!(classify(&root, &mut Ignores::new(&root), &lost, true).rescan);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Sets every modification time under `root` an hour back.
+    fn age(root: &Path) {
+        let past = SystemTime::now() - Duration::from_secs(3600);
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(p) = stack.pop() {
+            if p.is_dir() {
+                stack.extend(std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()));
+            }
+            std::fs::File::open(&p).unwrap().set_modified(past).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_catch_up_and_the_poller_see_deletes_and_renames() {
+        let root = project("deletes");
+        std::fs::write(root.join("src/orders/old.ts"), "x").unwrap();
+        age(&root);
+        let started = SystemTime::now();
+        let before = snapshot(&root, |_| {});
+        assert!(!before.edited_since(started));
+        std::fs::remove_file(root.join("src/orders/old.ts")).unwrap();
+        let after = snapshot(&root, |_| {});
+        assert!(after.edited_since(started), "a delete shows on its folder");
+        assert_ne!(after.files, before.files);
+        age(&root);
+        std::fs::rename(root.join("src/orders/orders.ts"), root.join("src/orders/renamed.ts")).unwrap();
+        let renamed = snapshot(&root, |_| {});
+        assert!(renamed.edited_since(started), "a rename keeps the file's time but not its folder's");
+        assert_ne!(renamed.files, after.files);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_commit_that_keeps_the_ref_size_and_time_is_still_seen() {
+        let root = project("coarse");
+        let main = root.join(".git/refs/heads/main");
+        let when = std::fs::metadata(&main).unwrap().modified().unwrap();
+        let before = snapshot(&root, |_| {}).files;
+        std::fs::write(&main, "2222\n").unwrap();
+        std::fs::File::open(&main).unwrap().set_modified(when).unwrap();
+        assert_ne!(snapshot(&root, |_| {}).files, before);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn the_poller_sees_an_edit_a_commit_and_a_branch_switch() {
         let root = project("poll");
-        let mut last = snapshot(&root, |_| {});
+        let mut last = snapshot(&root, |_| {}).files;
         let mut step = |what: &str, change: &dyn Fn()| {
             change();
-            let now = snapshot(&root, |_| {});
+            let now = snapshot(&root, |_| {}).files;
             assert_ne!(now, last, "{what}");
             last = now;
         };
@@ -764,7 +1165,7 @@ mod tests {
         std::fs::write(root.join("README.md"), "hi").unwrap();
         std::fs::write(root.join("target/debug/deps/out.rs"), "fn main() {}").unwrap();
         std::fs::write(root.join("node_modules/left-pad/lib/index.js"), "changed").unwrap();
-        assert_eq!(snapshot(&root, |_| {}), last);
+        assert_eq!(snapshot(&root, |_| {}).files, last);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -783,7 +1184,7 @@ mod tests {
         let files = snapshot(&root, |p| visited.push(relative(&root, p).unwrap()));
         let entered = visited.iter().filter(|p| p.starts_with("node_modules") || p.starts_with("target") || p.starts_with("web/dist"));
         assert_eq!(entered.count(), 0, "{visited:?}");
-        assert!(files.contains_key(&root.join("src/orders/orders.ts")));
+        assert!(files.files.contains_key(&root.join("src/orders/orders.ts")));
         assert!(visited.len() < 30, "{} entries visited", visited.len());
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -797,31 +1198,31 @@ mod tests {
     }
 
     #[test]
-    fn polling_pauses_in_the_background_and_checks_at_once_on_focus() {
+    fn polling_slows_in_the_background_pauses_out_of_sight_and_checks_at_once_on_focus() {
+        // Out of sight, even short waits never check; coming into view checks at once.
         let gate = Arc::new(Gate::default());
         let (tx, checks) = mpsc::channel();
         let g = gate.clone();
-        // Short waits: a paused poller must still not check.
-        let fast = std::thread::spawn(move || {
+        let paused = std::thread::spawn(move || {
             run(
                 &g,
                 Duration::ZERO,
                 |_| Duration::from_millis(5),
                 || {
-                    tx.send(()).unwrap();
+                    let _ = tx.send(());
                     Duration::ZERO
                 },
             )
         });
-        assert!(checks.recv_timeout(Duration::from_millis(150)).is_err(), "checked while in the background");
-        gate.set(true);
+        assert!(checks.recv_timeout(Duration::from_millis(150)).is_err(), "checked while out of sight");
+        gate.set(Pace::Slow);
         assert!(checks.recv_timeout(Duration::from_secs(2)).is_ok());
         gate.stop();
-        fast.join().unwrap();
+        paused.join().unwrap();
 
-        // Long waits: coming back to the front checks without waiting them out.
+        // With long waits, coming to the front checks without waiting them out.
         let gate = Arc::new(Gate::default());
-        gate.set(true);
+        gate.set(Pace::Fast);
         let (tx, checks) = mpsc::channel();
         let g = gate.clone();
         let slow = std::thread::spawn(move || {
@@ -835,33 +1236,50 @@ mod tests {
                 },
             )
         });
-        gate.set(false);
-        gate.set(true);
-        assert!(checks.recv_timeout(Duration::from_secs(2)).is_ok(), "no check on focus");
-        assert!(checks.recv_timeout(Duration::from_millis(100)).is_err(), "kept checking");
+        assert!(checks.recv_timeout(Duration::from_secs(2)).is_ok(), "the first look");
+        assert!(checks.recv_timeout(Duration::from_millis(100)).is_err(), "then the wait");
+        gate.set(Pace::Slow);
+        assert!(checks.recv_timeout(Duration::from_millis(100)).is_err(), "losing focus does not check");
+        gate.set(Pace::Fast);
+        assert!(checks.recv_timeout(Duration::from_secs(2)).is_ok(), "regaining it does, at once");
+        assert!(checks.recv_timeout(Duration::from_millis(100)).is_err());
         drop(Polling(gate));
         slow.join().unwrap();
     }
 
     #[test]
-    fn only_the_folder_the_front_window_shows_is_polled() {
+    fn background_polling_is_slower_within_the_cap() {
+        let s = Duration::from_secs;
+        assert_eq!(paced(Pace::Fast, s(4)), Some(s(4)));
+        assert_eq!(paced(Pace::Slow, s(4)), Some(s(12)));
+        assert_eq!(paced(Pace::Slow, s(30)), Some(MAX_POLL));
+        assert_eq!(paced(Pace::Slow, MAX_POLL), Some(MAX_POLL));
+        assert_eq!(paced(Pace::Paused, s(4)), None);
+    }
+
+    #[test]
+    fn a_folder_is_polled_by_what_its_windows_show() {
         let mut w = Watching::default();
-        let gates: Vec<_> = (0..2).map(|_| Arc::new(Gate::default())).collect();
-        for (label, root, gate) in [("main", "/a", &gates[0]), ("project-1", "/b", &gates[1])] {
-            let (_, start) = w.subscribe(label, Path::new(root));
-            let polled = Built { gate: Some(gate.clone()), ..built(Status::Polling("slow".into())) };
-            assert!(w.finish(start.unwrap(), polled));
-        }
-        let active = |g: &Gate| g.state.lock().unwrap().active;
-        assert!(!active(&gates[0]) && !active(&gates[1]));
-        w.focus("main", true);
-        assert!(active(&gates[0]) && !active(&gates[1]));
-        w.focus("main", false);
-        w.focus("project-1", true);
-        assert!(!active(&gates[0]) && active(&gates[1]));
-        // The front window switches to the other folder.
+        let gate = Arc::new(Gate::default());
+        let (_, start) = w.subscribe("main", Path::new("/a"));
         w.subscribe("project-1", Path::new("/a"));
-        assert!(active(&gates[0]));
+        w.subscribe("project-2", Path::new("/b"));
+        assert!(w.finish(start.unwrap(), Built { gate: Some(gate.clone()), ..built(Status::Polling("slow".into())) }));
+        let pace = || gate.state.lock().unwrap().pace;
+        assert_eq!(pace(), Pace::Slow, "a window nobody has described counts as visible");
+        w.seen("main", Some(true), Some(true));
+        assert_eq!(pace(), Pace::Fast);
+        w.seen("main", Some(false), None);
+        w.seen("project-2", Some(true), Some(true));
+        assert_eq!(pace(), Pace::Slow, "beside another app or window, still polled");
+        w.seen("main", None, Some(false));
+        assert_eq!(pace(), Pace::Slow, "one window on it is still in view");
+        w.seen("project-1", None, Some(false));
+        assert_eq!(pace(), Pace::Paused);
+        w.seen("project-1", Some(true), Some(true));
+        assert_eq!(pace(), Pace::Fast);
+        w.remove("project-1");
+        assert_eq!(pace(), Pace::Paused, "the window left is minimized");
     }
 
     #[test]
@@ -931,22 +1349,51 @@ mod tests {
     #[test]
     fn edits_made_while_a_watcher_was_built_reach_the_page_once_it_is_ready() {
         let root = project("catch-up");
+        age(&root);
         let started = SystemTime::now();
-        assert!(!edited_since(&snapshot(&root, |_| {}), started + Duration::from_secs(5)));
+        assert!(!snapshot(&root, |_| {}).edited_since(started));
         std::fs::write(root.join("src/orders/orders.ts"), "export const a = 3;\n").unwrap();
-        assert!(edited_since(&snapshot(&root, |_| {}), started));
+        let edited = snapshot(&root, |_| {}).edited_since(started);
+        assert!(edited);
 
         let watching = Mutex::new(Watching::default());
         let (_, start) = watching.lock().unwrap().subscribe("a", &root);
+        let (mut changes, mut reports) = (Vec::new(), Vec::new());
+        let first = Built { edited, ..built(Status::Watching) };
+        assert!(settle(&watching, start.unwrap(), first, |r| changes.push(r.to_string()), |r| reports.push(r)));
+        assert_eq!(changes, [root.to_string_lossy()], "one index for the missed edit");
+        assert_eq!(reports.len(), 1, "one status");
+        assert_eq!(reports[0].status, Status::Watching);
+
+        // Nothing edited: the status alone. Nobody waiting: nothing at all.
+        let (_, start) = watching.lock().unwrap().subscribe("b", Path::new("/quiet"));
+        let (mut changes, mut reports) = (Vec::new(), Vec::new());
+        assert!(settle(&watching, start.unwrap(), built(Status::Watching), |r| changes.push(r.to_string()), |r| reports.push(r)));
+        assert!(changes.is_empty() && reports.len() == 1);
+        let (_, stale) = watching.lock().unwrap().subscribe("c", Path::new("/elsewhere"));
+        watching.lock().unwrap().remove("c");
         let edited = Built { edited: true, ..built(Status::Watching) };
-        let (report, catch_up) = settle(&watching, start.unwrap(), edited).unwrap();
-        assert!(catch_up);
-        assert_eq!(report.status, Status::Watching);
-        // A build nobody wants any more reports nothing.
-        let (_, stale) = watching.lock().unwrap().subscribe("b", Path::new("/elsewhere"));
-        watching.lock().unwrap().remove("b");
-        assert!(settle(&watching, stale.unwrap(), Built { edited: true, ..built(Status::Watching) }).is_none());
+        assert!(!settle(&watching, stale.unwrap(), edited, |_| panic!("indexed"), |_| panic!("reported")));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_build_that_panics_can_be_retried() {
+        let watching = Arc::new(Mutex::new(Watching::default()));
+        let (done, finished) = mpsc::channel();
+        let shared = watching.clone();
+        watching.lock().unwrap().set_with(
+            "main",
+            Path::new("/a"),
+            |_| {},
+            |_| panic!("the walk failed"),
+            move |start, built| done.send(shared.lock().unwrap().finish(start, built)).unwrap(),
+        );
+        assert!(finished.recv_timeout(Duration::from_secs(5)).unwrap());
+        let mut w = watching.lock().unwrap();
+        assert!(matches!(w.status(Path::new("/a")), Some(Status::Off(_))));
+        assert!(!w.contains(Path::new("/a")));
+        assert!(w.subscribe("main", Path::new("/a")).1.is_some(), "Retry builds again");
     }
 
     #[test]

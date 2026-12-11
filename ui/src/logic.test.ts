@@ -309,11 +309,18 @@ describe("watch status", () => {
   it("keeps the ready event when the watch reply arrives after it", () => {
     const reply: WatchReport = { root: "/a", seq: 1, state: "pending" };
     const event: WatchReport = { root: "/a", seq: 2, state: "watching" };
-    const shown = newerWatch(newerWatch(null, event), reply);
+    const shown = newerWatch(newerWatch(null, event, "/a"), reply, "/a");
     expect(shown).toBe(event);
     expect(watchNote(shown)).toBeNull();
-    expect(newerWatch(newerWatch(null, reply), event)).toBe(event);
-    // Another folder's report is never compared with this one's.
-    expect(newerWatch(event, { root: "/b", seq: 1, state: "pending" }).root).toBe("/b");
+    expect(newerWatch(newerWatch(null, reply, "/a"), event, "/a")).toBe(event);
+  });
+
+  it("ignores a late report on the folder the window left", () => {
+    const onB: WatchReport = { root: "/b", seq: 5, state: "watching" };
+    const lateForA: WatchReport = { root: "/a", seq: 9, state: "polling", message: "slow" };
+    expect(newerWatch(onB, lateForA, "/b")).toBe(onB);
+    expect(newerWatch(null, lateForA, "/b")).toBeNull();
+    // A stale report on another folder never blocks the current one.
+    expect(newerWatch(lateForA, { root: "/b", seq: 1, state: "pending" }, "/b")?.root).toBe("/b");
   });
 });

@@ -47,8 +47,10 @@ export function App() {
   const [watchError, setWatchError] = useState<string | null>(null);
   const [watchStatus, setWatchStatus] = useState<WatchReport | null>(null);
   const showWatch = (w: WatchReport) => {
-    setWatchStatus((shown) => newerWatch(shown, w));
-    setWatchError(null);
+    const root = latest.current.root;
+    if (w.root !== root) return;
+    setWatchStatus((shown) => newerWatch(shown, w, root));
+    setWatchError(w.state === "off" ? (w.message ?? "Live updates are off") : null);
   };
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   useEffect(() => {

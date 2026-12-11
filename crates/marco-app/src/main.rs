@@ -386,6 +386,17 @@ fn is_quit(text: &str) -> bool {
     let t = text.replace('&', "");
     t.starts_with("Quit") || t.starts_with("Exit")
 }
+/// Tells the watchers whether `window` is in front and whether it can be seen. Wayland
+/// does not say reliably whether a window is minimized, so there it counts as visible
+/// and is polled slowly rather than not at all.
+fn seen(window: &tauri::Window, focused: Option<bool>) {
+    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let minimized = !wayland && window.is_minimized().unwrap_or(false);
+    let visible = window.is_visible().unwrap_or(true) && !minimized;
+    let watching = window.app_handle().state::<Mutex<watch::Watching>>();
+    watching.lock().unwrap_or_else(|e| e.into_inner()).seen(window.label(), focused, Some(visible));
+}
+
 fn main() {
     let session = config::path().map(|p| config::load_session(&p)).unwrap_or_default();
     let explicit = std::env::args_os().nth(1).map(PathBuf::from);
@@ -476,9 +487,12 @@ fn main() {
             if let tauri::WindowEvent::Resized(_) = event {
                 window_buttons(window.clone());
             }
-            // Polling, where the system will not watch a folder, runs only for the front window.
+            // Polling, where the system will not watch a folder, paces itself by what the user can see.
             if let tauri::WindowEvent::Focused(focused) = event {
-                window.app_handle().state::<Mutex<watch::Watching>>().lock().unwrap_or_else(|e| e.into_inner()).focus(window.label(), *focused);
+                seen(window, Some(*focused));
+            }
+            if let tauri::WindowEvent::Resized(_) = event {
+                seen(window, None);
             }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 window.app_handle().state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).close_requested(window.label());
