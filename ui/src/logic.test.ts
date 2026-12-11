@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
-import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, nextRun, watchNote } from "./autoindex";
+import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, newerWatch, nextRun, watchNote, type WatchReport } from "./autoindex";
 import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
@@ -303,7 +303,17 @@ describe("watch status", () => {
     expect(watchNote(null)).toBeNull();
     expect(watchNote({ state: "pending" })).toBe("Starting live updates…");
     expect(watchNote({ state: "watching" })).toBeNull();
-    expect(watchNote({ state: "polling", message: "Too many files. Checking every 5 seconds instead." })).toContain("every 5 seconds");
-    expect(watchNote({ state: "off", message: "no" })).toBeNull();
+    expect(watchNote({ state: "polling", message: "Too many folders. Checking every few seconds instead." })).toContain("every few seconds");
+  });
+
+  it("keeps the ready event when the watch reply arrives after it", () => {
+    const reply: WatchReport = { root: "/a", seq: 1, state: "pending" };
+    const event: WatchReport = { root: "/a", seq: 2, state: "watching" };
+    const shown = newerWatch(newerWatch(null, event), reply);
+    expect(shown).toBe(event);
+    expect(watchNote(shown)).toBeNull();
+    expect(newerWatch(newerWatch(null, reply), event)).toBe(event);
+    // Another folder's report is never compared with this one's.
+    expect(newerWatch(event, { root: "/b", seq: 1, state: "pending" }).root).toBe("/b");
   });
 });

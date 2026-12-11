@@ -6,10 +6,11 @@ import {
   edited,
   live,
   liveComparison,
+  newerWatch,
   nextRun,
   watchNote,
   type Pending,
-  type WatchStatus,
+  type WatchReport,
 } from "./autoindex";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
@@ -44,10 +45,10 @@ export function App() {
   useAppearance();
   const [restore, setRestore] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
-  const [watchStatus, setWatchStatus] = useState<WatchStatus | null>(null);
-  const showWatch = (w: WatchStatus) => {
-    setWatchStatus(w);
-    setWatchError(w.state === "off" ? (w.message ?? "Live updates are off") : null);
+  const [watchStatus, setWatchStatus] = useState<WatchReport | null>(null);
+  const showWatch = (w: WatchReport) => {
+    setWatchStatus((shown) => newerWatch(shown, w));
+    setWatchError(null);
   };
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   useEffect(() => {
@@ -191,11 +192,11 @@ export function App() {
     cancelAuto();
     setWatchError(null);
     setWatchStatus(null);
-    if (root) void invoke<WatchStatus>("watch", { path: root }).then(showWatch).catch(e => setWatchError(String(e)));
+    if (root) void invoke<WatchReport>("watch", { path: root }).then(showWatch).catch(e => setWatchError(String(e)));
   }, [root]);
   useEffect(() => {
     // Large folders take a while to watch; the backend reports when it is ready.
-    const off = window.__TAURI__?.event?.listen<WatchStatus & { root: string }>(
+    const off = window.__TAURI__?.event?.listen<WatchReport>(
       "watch-status",
       (e) => {
         if (e.payload.root === latest.current.root) showWatch(e.payload);
@@ -450,7 +451,7 @@ export function App() {
     <span role="status">{s.busy ?? (s.error || watchError || watchNote(watchStatus) || (lastRefresh ? `Updated ${new Date(lastRefresh).toLocaleTimeString()}` : "Ready"))}</span>
     {(s.error || watchError) && <button onClick={() => {
       if(s.error && lastAttempt.current) { const a=lastAttempt.current; void load(a.command, {...a.args,reindex:true}, a.refresh); }
-      else if(root) { void invoke<WatchStatus>("watch", {path:root}).then(showWatch).catch(e=>setWatchError(String(e))); void reindex(); }
+      else if(root) { void invoke<WatchReport>("watch", {path:root}).then(showWatch).catch(e=>setWatchError(String(e))); void reindex(); }
       else if(s.projects?.current) void load("open_workspace", {path:s.projects.current,reindex:true});
       else void open();
     }}>Retry</button>}

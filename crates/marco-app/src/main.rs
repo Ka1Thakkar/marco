@@ -101,7 +101,7 @@ async fn watch(
     window: tauri::Window,
     ws: State<'_, Shared>,
     watching: State<'_, Mutex<watch::Watching>>,
-) -> Result<watch::Status, String> {
+) -> Result<watch::Report, String> {
     let root = PathBuf::from(path).canonicalize().map_err(err)?;
     let state = ws.lock().map_err(err)?;
     if state.windows.get(window.label()).and_then(|w| w.root.as_ref()) != Some(&root) {
@@ -255,14 +255,19 @@ fn window_buttons(window: tauri::Window) {
     }
 }
 
+/// Held from reading the session to writing it, so writes land in the order
+/// their sessions were read and an older one never overwrites a newer. Taken
+/// before `Shared`, never while holding it.
+static SESSION_WRITE: Mutex<()> = Mutex::new(());
+
 /// Write the window session through to the config file. It is written on every window open,
 /// close and project switch, so no quit route has to save it at the last moment: Dock Quit,
 /// logout, Windows Exit and a SIGTERM all find it already on disk. The file is replaced by a
 /// rename, so an interrupted write leaves the previous session.
 fn persist_session(app: &tauri::AppHandle) {
-    let ws = app.state::<Shared>();
-    let state = ws.lock().unwrap_or_else(|e| e.into_inner());
-    let roots = state.session();
+    let _order = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    // Copied out, so the window handlers never wait on the disk.
+    let roots = app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).session();
     if roots.is_empty() {
         return;
     }
@@ -280,6 +285,7 @@ fn create_window(app: &tauri::AppHandle, root: Option<PathBuf>) -> Result<(), St
         s.next += 1;
         let label = format!("project-{}", s.next);
         s.windows.insert(label.clone(), windows::Window { root, ..Default::default() });
+        s.opened();
         label
     };
     let builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
@@ -319,6 +325,7 @@ async fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
 fn restoration(enabled: Option<bool>, app: tauri::AppHandle) -> Result<bool, String> {
     let p = config::path().ok_or("no config folder")?;
     if let Some(enabled) = enabled {
+        let _order = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let roots = app.state::<Shared>().lock().map_err(err)?.session();
         config::save_session(&p, Some(enabled), &roots)?;
     }
@@ -468,6 +475,10 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {
                 window_buttons(window.clone());
+            }
+            // Polling, where the system will not watch a folder, runs only for the front window.
+            if let tauri::WindowEvent::Focused(focused) = event {
+                window.app_handle().state::<Mutex<watch::Watching>>().lock().unwrap_or_else(|e| e.into_inner()).focus(window.label(), *focused);
             }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 window.app_handle().state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).close_requested(window.label());

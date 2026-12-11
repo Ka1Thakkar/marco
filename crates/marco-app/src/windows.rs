@@ -89,12 +89,22 @@ impl Windows {
     /// Let go of windows closed at least [`GRACE`] ago, unless another closed since: a burst of
     /// closes is quitting. Whether the session changed.
     pub fn expire(&mut self, now: Instant) -> bool {
-        if self.exiting || self.leaving.values().any(|(_, at)| now.duration_since(*at) < GRACE) {
+        if self.exiting || self.leaving.is_empty() || self.leaving.values().any(|(_, at)| now.duration_since(*at) < GRACE) {
             return false;
         }
-        let changed = !self.leaving.is_empty();
         self.leaving.clear();
-        changed
+        // A deliberate close went through: the app is not quitting, so windows
+        // torn down without a close earlier are gone for good.
+        self.kept.clear();
+        true
+    }
+
+    /// A new window opened, so the app is not quitting: windows torn down
+    /// without a close earlier are gone for good.
+    pub fn opened(&mut self) {
+        if !self.exiting {
+            self.kept.clear();
+        }
     }
 
     /// The windows to reopen: live ones, ones torn down by quitting, and ones closed too
@@ -230,6 +240,23 @@ mod tests {
         assert_eq!(s.destroyed("main", now), Save::Keep);
         assert!(!s.expire(now + GRACE * 2));
         assert_eq!(roots(&s).len(), 3);
+    }
+
+    #[test]
+    fn a_window_torn_down_while_the_app_keeps_running_is_not_restored_forever() {
+        let mut s = three();
+        let now = Instant::now();
+        assert_eq!(s.destroyed("project-1", now), Save::Keep);
+        s.windows.insert("project-3".into(), Window { root: Some("/d".into()), request: 0 });
+        s.opened();
+        assert_eq!(roots(&s), [Some("/a".into()), Some("/c".into()), Some("/d".into())]);
+
+        let mut s = three();
+        assert_eq!(s.destroyed("project-1", now), Save::Keep);
+        s.close_requested("project-2");
+        assert_eq!(s.destroyed("project-2", now), Save::Later);
+        assert!(s.expire(now + GRACE));
+        assert_eq!(roots(&s), [Some("/a".into())]);
     }
 
     #[test]

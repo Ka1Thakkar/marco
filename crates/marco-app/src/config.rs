@@ -175,13 +175,34 @@ pub fn save_shortcuts(path: &Path, overrides: &Value) -> Result<(), String> {
 
 /// Write the file through a sibling renamed into place, so a crash never leaves half a file.
 fn write(path: &Path, file: Map<String, Value>) -> Result<(), String> {
+    replace(path, file, || Ok(()))
+}
+
+/// `write`, with `before_rename` run once the new file is on disk and before
+/// it replaces the old one, the moment a crash or power cut would hurt most.
+fn replace(path: &Path, file: Map<String, Value>, before_rename: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("json.partial");
     let text = serde_json::to_string_pretty(&Value::Object(file)).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let on = |e: std::io::Error| format!("{}: {e}", tmp.display());
+    let mut f = std::fs::File::create(&tmp).map_err(on)?;
+    f.write_all(text.as_bytes()).map_err(on)?;
+    // On disk before the rename, so a power cut cannot leave an empty file in its place.
+    f.sync_all().map_err(on)?;
+    drop(f);
+    before_rename()?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // And the rename itself, recorded in the folder.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Session roots retain duplicates and empty picker windows.
@@ -218,13 +239,16 @@ mod tests {
     }
 
     #[test]
-    fn a_write_cut_off_halfway_leaves_the_saved_session_intact() {
+    fn a_write_cut_off_before_the_rename_leaves_the_saved_session_intact() {
         let p = temp("interrupted");
         let a = Some(std::env::temp_dir());
         save_session(&p, Some(true), &[a.clone(), None]).unwrap();
-        // A quit that kills the process mid-write leaves only the partial file torn.
-        std::fs::write(p.with_extension("json.partial"), "{\"windows\": [\"/half").unwrap();
-        assert_eq!(load_session(&p), (true, vec![a.clone(), None]));
+        let mut next = read(&p);
+        next.insert("windows".into(), json!([]));
+        let cut = replace(&p, next, || Err("power cut".into()));
+        assert_eq!(cut, Err("power cut".into()));
+        assert!(p.with_extension("json.partial").exists(), "the new file was written");
+        assert_eq!(load_session(&p), (true, vec![a.clone(), None]), "and never replaced the old one");
         save_session(&p, None, std::slice::from_ref(&a)).unwrap();
         assert_eq!(load_session(&p), (true, vec![a]));
         assert!(!p.with_extension("json.partial").exists());

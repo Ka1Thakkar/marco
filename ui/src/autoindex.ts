@@ -57,12 +57,20 @@ export const changeKey = (c: Change) =>
 
 /** Whether the shown folder's changes reach the page, from the backend. */
 export type WatchStatus = {
-  state: "pending" | "watching" | "polling" | "off";
+  state: "pending" | "watching" | "polling";
   message?: string;
 };
 
-/** What the status line says about watching, if anything; `off` is an error
- * with a Retry and is shown as one. */
+/** A report on a folder's watcher: the `watch` command's reply or a
+ * `watch-status` event. `seq` orders reports on the same folder. */
+export type WatchReport = WatchStatus & { root: string; seq: number };
+
+/** The report to show: a reply can arrive after the event that replaced it,
+ * and must not take the page back to "Starting live updates…". */
+export const newerWatch = (shown: WatchReport | null, next: WatchReport) =>
+  !shown || shown.root !== next.root || next.seq >= shown.seq ? next : shown;
+
+/** What the status line says about watching, if anything. */
 export const watchNote = (w: WatchStatus | null) =>
   w?.state === "pending"
     ? "Starting live updates…"
