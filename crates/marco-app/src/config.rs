@@ -218,6 +218,20 @@ mod tests {
     }
 
     #[test]
+    fn a_write_cut_off_halfway_leaves_the_saved_session_intact() {
+        let p = temp("interrupted");
+        let a = Some(std::env::temp_dir());
+        save_session(&p, Some(true), &[a.clone(), None]).unwrap();
+        // A quit that kills the process mid-write leaves only the partial file torn.
+        std::fs::write(p.with_extension("json.partial"), "{\"windows\": [\"/half").unwrap();
+        assert_eq!(load_session(&p), (true, vec![a.clone(), None]));
+        save_session(&p, None, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(load_session(&p), (true, vec![a]));
+        assert!(!p.with_extension("json.partial").exists());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
     fn concurrent_recents_and_session_updates_keep_all_sections() {
         let p = temp("concurrent");
         std::thread::scope(|scope| {

@@ -1,10 +1,25 @@
 //! Window identity owns navigation; canonical project identity owns analysis.
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
+
+/// A window the user closes leaves the saved session only if no other window closes within
+/// this long: closing every window at once (the taskbar's "Close all windows", logging off)
+/// is quitting, and should reopen them all.
+pub const GRACE: Duration = Duration::from_secs(2);
+
+/// What to do with the session file after a window is destroyed.
+#[derive(Debug, PartialEq)]
+pub enum Save {
+    /// Nothing changed: the window stays in the saved session.
+    Keep,
+    /// The window leaves the session once [`GRACE`] passes; call [`Windows::expire`] then.
+    Later,
+}
 
 #[derive(Default)]
 pub struct Window {
@@ -17,6 +32,13 @@ pub struct Windows {
     pub closed: Vec<Option<PathBuf>>,
     pub next: u64,
     pub exiting: bool,
+    /// Windows the user asked to close, until they are destroyed.
+    closing: BTreeSet<String>,
+    /// Destroyed windows still in the saved session: torn down by the app quitting (Dock Quit,
+    /// logout, Windows Exit), or the last window, whose close is quitting.
+    kept: BTreeMap<String, Option<PathBuf>>,
+    /// Windows the user closed, still saved until [`GRACE`] passes.
+    leaving: BTreeMap<String, (Option<PathBuf>, Instant)>,
 }
 impl Windows {
     pub fn begin(&mut self, label: &str, root: PathBuf) -> Result<u64, String> {
@@ -39,6 +61,54 @@ impl Windows {
         if let Some(w) = self.windows.remove(label) {
             self.closed.push(w.root);
         }
+    }
+
+    /// The user asked to close a window (its close button, Cmd/Ctrl+W). Only such a close can
+    /// take a window out of the saved session; one torn down by quitting cannot.
+    pub fn close_requested(&mut self, label: &str) {
+        if !self.exiting {
+            self.closing.insert(label.into());
+        }
+    }
+
+    /// A window is gone. Every other change was written through when it happened, so a quit by
+    /// any route (one that never reaches [`Windows::exiting`] included) finds the session on disk.
+    pub fn destroyed(&mut self, label: &str, now: Instant) -> Save {
+        let root = self.windows.get(label).map(|w| w.root.clone());
+        self.close(label);
+        let Some(root) = root else { return Save::Keep };
+        let asked = self.closing.remove(label);
+        if self.exiting || !asked || self.windows.is_empty() {
+            self.kept.insert(label.into(), root);
+            return Save::Keep;
+        }
+        self.leaving.insert(label.into(), (root, now));
+        Save::Later
+    }
+
+    /// Let go of windows closed at least [`GRACE`] ago, unless another closed since: a burst of
+    /// closes is quitting. Whether the session changed.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.exiting || self.leaving.values().any(|(_, at)| now.duration_since(*at) < GRACE) {
+            return false;
+        }
+        let changed = !self.leaving.is_empty();
+        self.leaving.clear();
+        changed
+    }
+
+    /// The windows to reopen: live ones, ones torn down by quitting, and ones closed too
+    /// recently to tell a single close from quitting. In the order they were opened.
+    pub fn session(&self) -> Vec<Option<PathBuf>> {
+        let mut all: BTreeMap<(u64, &str), Option<PathBuf>> = BTreeMap::new();
+        let order = |label: &str| label.strip_prefix("project-").and_then(|n| n.parse().ok()).unwrap_or(0);
+        for (label, w) in &self.windows {
+            all.insert((order(label), label), w.root.clone());
+        }
+        for (label, root) in self.kept.iter().chain(self.leaving.iter().map(|(l, (r, _))| (l, r))) {
+            all.insert((order(label), label), root.clone());
+        }
+        all.into_values().collect()
     }
 }
 #[derive(Default)]
@@ -127,6 +197,70 @@ impl Projects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn three() -> Windows {
+        let mut s = Windows::default();
+        for (label, root) in [("main", "/a"), ("project-1", "/b"), ("project-2", "/c")] {
+            s.windows.insert(label.into(), Window { root: Some(root.into()), request: 0 });
+        }
+        s
+    }
+    fn roots(s: &Windows) -> Vec<Option<PathBuf>> {
+        s.session()
+    }
+
+    #[test]
+    fn windows_destroyed_after_the_exit_begins_stay_in_the_session() {
+        let mut s = three();
+        let now = Instant::now();
+        s.exiting = true;
+        s.close_requested("main");
+        for label in ["main", "project-1", "project-2"] {
+            assert_eq!(s.destroyed(label, now), Save::Keep);
+        }
+        assert_eq!(roots(&s), [Some("/a".into()), Some("/b".into()), Some("/c".into())]);
+    }
+
+    #[test]
+    fn windows_torn_down_without_a_close_request_stay_in_the_session() {
+        // Dock Quit, logout and Windows Exit destroy windows before the app hears it is exiting.
+        let mut s = three();
+        let now = Instant::now();
+        assert_eq!(s.destroyed("project-1", now), Save::Keep);
+        assert_eq!(s.destroyed("main", now), Save::Keep);
+        assert!(!s.expire(now + GRACE * 2));
+        assert_eq!(roots(&s).len(), 3);
+    }
+
+    #[test]
+    fn a_user_closing_one_window_removes_only_that_entry() {
+        let mut s = three();
+        let now = Instant::now();
+        s.close_requested("project-1");
+        assert_eq!(s.destroyed("project-1", now), Save::Later);
+        assert_eq!(roots(&s).len(), 3, "kept until the grace passes");
+        assert!(!s.expire(now + GRACE / 2));
+        assert!(s.expire(now + GRACE));
+        assert_eq!(roots(&s), [Some("/a".into()), Some("/c".into())]);
+        assert_eq!(s.closed, [Some("/b".into())], "still reopenable");
+    }
+
+    #[test]
+    fn closing_every_window_at_once_is_quitting() {
+        let mut s = three();
+        let now = Instant::now();
+        for label in ["main", "project-1", "project-2"] {
+            s.close_requested(label);
+        }
+        assert_eq!(s.destroyed("main", now), Save::Later);
+        assert_eq!(s.destroyed("project-1", now + GRACE / 2), Save::Later);
+        assert_eq!(s.destroyed("project-2", now + GRACE / 2), Save::Keep, "the last window's close is quitting");
+        assert!(!s.expire(now + GRACE), "a close within the grace holds the whole burst");
+        assert_eq!(roots(&s).len(), 3);
+        s.exiting = true;
+        assert!(!s.expire(now + GRACE * 4));
+        assert_eq!(roots(&s).len(), 3);
+    }
     #[test]
     fn failed_opens_retry_without_force_and_are_not_listed_as_ready() {
         let project = Project::default();

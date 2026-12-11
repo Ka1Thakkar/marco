@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "./api";
 import { useAppearance } from "./appearance";
-import { changeKey, edited, live, liveComparison, nextRun, type Pending } from "./autoindex";
+import {
+  changeKey,
+  edited,
+  live,
+  liveComparison,
+  nextRun,
+  watchNote,
+  type Pending,
+  type WatchStatus,
+} from "./autoindex";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
 import { FlowView } from "./FlowView";
@@ -35,6 +44,11 @@ export function App() {
   useAppearance();
   const [restore, setRestore] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
+  const [watchStatus, setWatchStatus] = useState<WatchStatus | null>(null);
+  const showWatch = (w: WatchStatus) => {
+    setWatchStatus(w);
+    setWatchError(w.state === "off" ? (w.message ?? "Live updates are off") : null);
+  };
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   useEffect(() => {
     void invoke<boolean>("restoration").then(setRestore).catch(() => {});
@@ -176,8 +190,19 @@ export function App() {
   useEffect(() => {
     cancelAuto();
     setWatchError(null);
-    if (root) void invoke("watch", { path: root }).catch(e => setWatchError(String(e)));
+    setWatchStatus(null);
+    if (root) void invoke<WatchStatus>("watch", { path: root }).then(showWatch).catch(e => setWatchError(String(e)));
   }, [root]);
+  useEffect(() => {
+    // Large folders take a while to watch; the backend reports when it is ready.
+    const off = window.__TAURI__?.event?.listen<WatchStatus & { root: string }>(
+      "watch-status",
+      (e) => {
+        if (e.payload.root === latest.current.root) showWatch(e.payload);
+      },
+    );
+    return () => void off?.then((f) => f());
+  }, []);
   useEffect(() => {
     const off = window.__TAURI__?.event?.listen<string>(
       "workspace-changed",
@@ -422,10 +447,10 @@ export function App() {
     <button onClick={() => void invoke("new_window").catch(e => patch({error:String(e)}))}>New window</button>
     <button onClick={() => void invoke("reopen_window").catch(e => patch({error:String(e)}))}>Reopen closed window</button>
     <label><input type="checkbox" checked={restore} onChange={e => { const enabled=e.target.checked; void invoke<boolean>("restoration", {enabled}).then(setRestore).catch(e => patch({error:String(e)})); }} /> Restore windows at startup</label>
-    <span role="status">{s.busy ?? (s.error || watchError || (lastRefresh ? `Updated ${new Date(lastRefresh).toLocaleTimeString()}` : "Ready"))}</span>
+    <span role="status">{s.busy ?? (s.error || watchError || watchNote(watchStatus) || (lastRefresh ? `Updated ${new Date(lastRefresh).toLocaleTimeString()}` : "Ready"))}</span>
     {(s.error || watchError) && <button onClick={() => {
       if(s.error && lastAttempt.current) { const a=lastAttempt.current; void load(a.command, {...a.args,reindex:true}, a.refresh); }
-      else if(root) { void invoke("watch", {path:root}).then(() => setWatchError(null)).catch(e=>setWatchError(String(e))); void reindex(); }
+      else if(root) { void invoke<WatchStatus>("watch", {path:root}).then(showWatch).catch(e=>setWatchError(String(e))); void reindex(); }
       else if(s.projects?.current) void load("open_workspace", {path:s.projects.current,reindex:true});
       else void open();
     }}>Retry</button>}

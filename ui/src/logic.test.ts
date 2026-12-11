@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
-import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, nextRun } from "./autoindex";
+import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, nextRun, watchNote } from "./autoindex";
 import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
@@ -295,5 +295,15 @@ describe("following changes", () => {
     expect(changeKey({ ...a, t })).not.toBe(
       changeKey({ ...a, t: { ...t, guards: ["edited"] } as unknown as Transition }),
     );
+  });
+});
+
+describe("watch status", () => {
+  it("says when live updates are starting or degraded, and nothing once watching", () => {
+    expect(watchNote(null)).toBeNull();
+    expect(watchNote({ state: "pending" })).toBe("Starting live updates…");
+    expect(watchNote({ state: "watching" })).toBeNull();
+    expect(watchNote({ state: "polling", message: "Too many files. Checking every 5 seconds instead." })).toContain("every 5 seconds");
+    expect(watchNote({ state: "off", message: "no" })).toBeNull();
   });
 });

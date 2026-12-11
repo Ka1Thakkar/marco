@@ -93,14 +93,21 @@ async fn workspace(window: tauri::Window, ws: State<'_, Shared>, projects: State
     }
 }
 
+/// Async so it runs off the main thread; the watcher itself is built on its
+/// own thread and reported in `watch-status`.
 #[tauri::command]
-fn watch(path: String, window: tauri::Window, ws: State<'_, Shared>, watching: State<'_, Mutex<watch::Watching>>) -> Result<(), String> {
+async fn watch(
+    path: String,
+    window: tauri::Window,
+    ws: State<'_, Shared>,
+    watching: State<'_, Mutex<watch::Watching>>,
+) -> Result<watch::Status, String> {
     let root = PathBuf::from(path).canonicalize().map_err(err)?;
     let state = ws.lock().map_err(err)?;
     if state.windows.get(window.label()).and_then(|w| w.root.as_ref()) != Some(&root) {
         return Err(SUPERSEDED.into());
     }
-    watching.lock().map_err(err)?.set(window.app_handle().clone(), window.label(), &root).map_err(err)
+    Ok(watching.lock().map_err(err)?.set(window.app_handle().clone(), window.label(), &root))
 }
 
 #[tauri::command]
@@ -141,7 +148,7 @@ async fn open_root(
             }
             return Err(SUPERSEDED.into());
         }
-        let _ = watching.set(window.app_handle().clone(), window.label(), &root);
+        watching.set(window.app_handle().clone(), window.label(), &root);
         state.windows.values().filter_map(|w| w.root.clone()).collect::<Vec<_>>()
     };
     window.set_title(&format!("{} — marco — {}", folder_name(&root), root.display())).map_err(err)?;
@@ -248,10 +255,14 @@ fn window_buttons(window: tauri::Window) {
     }
 }
 
+/// Write the window session through to the config file. It is written on every window open,
+/// close and project switch, so no quit route has to save it at the last moment: Dock Quit,
+/// logout, Windows Exit and a SIGTERM all find it already on disk. The file is replaced by a
+/// rename, so an interrupted write leaves the previous session.
 fn persist_session(app: &tauri::AppHandle) {
     let ws = app.state::<Shared>();
-    let state = ws.lock().unwrap();
-    let roots: Vec<_> = state.windows.values().map(|w| w.root.clone()).collect();
+    let state = ws.lock().unwrap_or_else(|e| e.into_inner());
+    let roots = state.session();
     if roots.is_empty() {
         return;
     }
@@ -308,7 +319,7 @@ async fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
 fn restoration(enabled: Option<bool>, app: tauri::AppHandle) -> Result<bool, String> {
     let p = config::path().ok_or("no config folder")?;
     if let Some(enabled) = enabled {
-        let roots = app.state::<Shared>().lock().map_err(err)?.windows.values().map(|w| w.root.clone()).collect::<Vec<_>>();
+        let roots = app.state::<Shared>().lock().map_err(err)?.session();
         config::save_session(&p, Some(enabled), &roots)?;
     }
     Ok(config::load_session(&p).0)
@@ -356,9 +367,17 @@ fn startup_roots(explicit: Option<PathBuf>, session: (bool, Vec<Option<PathBuf>>
         vec![last.filter(|p| p.is_dir())]
     }
 }
+/// The app is quitting: windows torn down from here on stay in the session.
 fn prepare_exit(app: &tauri::AppHandle) {
-    app.state::<Shared>().lock().unwrap().exiting = true;
+    app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).exiting = true;
     persist_session(app);
+}
+
+/// Every Quit or Exit item, on every platform: macOS "Quit marco", Windows "&Exit", and
+/// Linux "Quit". They all go through `quit-app`.
+fn is_quit(text: &str) -> bool {
+    let t = text.replace('&', "");
+    t.starts_with("Quit") || t.starts_with("Exit")
 }
 fn main() {
     let session = config::path().map(|p| config::load_session(&p)).unwrap_or_default();
@@ -397,11 +416,11 @@ fn main() {
             } else {
                 menu.append(&SubmenuBuilder::new(app, "File").items(&[&new_item, &reopen_item]).build()?)?;
             }
-            // Freeze the session before native Cmd/Ctrl+Q can tear down windows.
+            // Mark the quit before native Quit/Exit can tear down windows.
             for submenu in menu.items()?.into_iter().filter_map(|i| i.as_submenu().cloned()) {
                 for item in submenu.items()? {
                     if let Some(predefined) = item.as_predefined_menuitem()
-                        && predefined.text()?.starts_with("Quit")
+                        && is_quit(&predefined.text()?)
                     {
                         submenu.remove(&item)?;
                         submenu.append(&tauri::menu::MenuItem::with_id(app, "quit-app", "Quit marco", true, Some("CmdOrCtrl+Q"))?)?;
@@ -450,19 +469,30 @@ fn main() {
             if let tauri::WindowEvent::Resized(_) = event {
                 window_buttons(window.clone());
             }
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).close_requested(window.label());
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 let app = window.app_handle();
                 let save = {
                     let shared = app.state::<Shared>();
-                    let mut state = shared.lock().unwrap();
-                    state.close(window.label());
-                    if let Some(root) = app.state::<Mutex<watch::Watching>>().lock().unwrap().remove(window.label()) {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let save = state.destroyed(window.label(), std::time::Instant::now());
+                    if let Some(root) = app.state::<Mutex<watch::Watching>>().lock().unwrap_or_else(|e| e.into_inner()).remove(window.label()) {
                         app.state::<windows::Projects>().get(&root).invalidate();
                     }
-                    !state.windows.is_empty() && !state.exiting
+                    save
                 };
-                if save {
-                    persist_session(app);
+                // A single close leaves the session once the grace passes with no other close.
+                if save == windows::Save::Later {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(windows::GRACE);
+                        let changed = app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).expire(std::time::Instant::now());
+                        if changed {
+                            persist_session(&app);
+                        }
+                    });
                 }
             }
         })
@@ -488,6 +518,16 @@ mod tests {
         assert_eq!(startup_roots(None, (true, session.clone()), None), session);
         assert_eq!(startup_roots(Some("/explicit".into()), (true, session), None), vec![Some("/explicit".into())]);
         assert_eq!(startup_roots(None, (false, vec![]), Some("/missing-marco-folder".into())), vec![None]);
+    }
+
+    #[test]
+    fn every_platform_quit_item_is_routed_through_quit_app() {
+        for text in ["Quit marco", "Quit", "&Exit", "Exit"] {
+            assert!(is_quit(text), "{text}");
+        }
+        for text in ["Close Window", "New Window", "Reopen Closed Window", "Hide marco"] {
+            assert!(!is_quit(text), "{text}");
+        }
     }
 
     #[test]

@@ -54,3 +54,18 @@ export function live(s: { mode: string; dataset: Graph | null }): Comparison | n
  * about the same code: editing a transition again is a new change. */
 export const changeKey = (c: Change) =>
   JSON.stringify([c.m, c.kind, c.text, c.t ?? null, c.file ?? null]);
+
+/** Whether the shown folder's changes reach the page, from the backend. */
+export type WatchStatus = {
+  state: "pending" | "watching" | "polling" | "off";
+  message?: string;
+};
+
+/** What the status line says about watching, if anything; `off` is an error
+ * with a Retry and is shown as one. */
+export const watchNote = (w: WatchStatus | null) =>
+  w?.state === "pending"
+    ? "Starting live updates…"
+    : w?.state === "polling"
+      ? (w.message ?? "Checking for changes on a timer")
+      : null;
