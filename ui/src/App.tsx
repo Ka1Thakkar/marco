@@ -1,7 +1,17 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "./api";
 import { useAppearance } from "./appearance";
-import { changeKey, edited, live, liveComparison, nextRun, type Pending } from "./autoindex";
+import {
+  changeKey,
+  edited,
+  live,
+  liveComparison,
+  newerWatch,
+  nextRun,
+  watchNote,
+  type Pending,
+  type WatchReport,
+} from "./autoindex";
 import { Canvas, type CanvasAPI } from "./Canvas";
 import { Explorer } from "./Explorer";
 import { FlowView } from "./FlowView";
@@ -30,8 +40,25 @@ export function App() {
     canvas = useRef<CanvasAPI>(null),
     /** Counts folder loads; only the latest one may show its result. */
     loads = useRef(0),
+    lastAttempt = useRef<{command:string;args?:Record<string,unknown>;refresh:boolean} | null>(null),
     patch = (value: Partial<AppState>) => dispatch({ type: "patch", value });
   useAppearance();
+  const [restore, setRestore] = useState(false);
+  const [watchError, setWatchError] = useState<string | null>(null);
+  const [watchStatus, setWatchStatus] = useState<WatchReport | null>(null);
+  const showWatch = (w: WatchReport) => {
+    const root = latest.current.root;
+    if (w.root !== root) return;
+    setWatchStatus((shown) => newerWatch(shown, w, root));
+    setWatchError(w.state === "off" ? (w.message ?? "Live updates are off") : null);
+  };
+  const [lastRefresh, setLastRefresh] = useState<number | null>(null);
+  useEffect(() => {
+    void invoke<boolean>("restoration").then(setRestore).catch(() => {});
+    const off = window.__TAURI__?.event?.listen("projects-changed", () => { void refreshProjects(); });
+    return () => { void off?.then(f => f()); };
+  }, []);
+
   const model = useMemo(
     () => (s.dataset ? buildModel(s.dataset, s.mode) : null),
     [s.dataset, s.mode],
@@ -48,11 +75,13 @@ export function App() {
     refresh = false,
   ): Promise<Graph | null> {
     const n = ++loads.current;
+    lastAttempt.current = {command,args,refresh};
     patch({ busy: refresh ? "Updating…" : "Indexing…", error: null });
     try {
       const graph = normalize(await invoke<Graph>(command, args));
       if (n !== loads.current) return null;
       dispatch({ type: refresh ? "refresh" : "workspace", graph });
+      setLastRefresh(graph.indexedAt ?? Date.now());
       const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
       if (n === loads.current) patch({ refs });
       void refreshProjects();
@@ -105,7 +134,7 @@ export function App() {
     const before = live(s) ?? (s.dataset && liveComparison(s.dataset, new Date())),
       shown = live(s) ? (model?.changes ?? []) : [];
     try {
-      const graph = await load("open_workspace", { path, reindex: true }, true);
+      const graph = await load("open_workspace", { path, reindex: !auto }, true);
       if (!graph) return;
       if (c?.baseRef.id && c.headRef.id) await compare(c.baseRef.id, c.headRef.id);
       else if (auto && s.follow && before) follow(graph, before, shown);
@@ -163,8 +192,20 @@ export function App() {
   const root = s.dataset?.workspace.root;
   useEffect(() => {
     cancelAuto();
-    if (root) void invoke("watch", { path: root }).catch(() => {});
+    setWatchError(null);
+    setWatchStatus(null);
+    if (root) void invoke<WatchReport>("watch", { path: root }).then(showWatch).catch(e => setWatchError(String(e)));
   }, [root]);
+  useEffect(() => {
+    // Large folders take a while to watch; the backend reports when it is ready.
+    const off = window.__TAURI__?.event?.listen<WatchReport>(
+      "watch-status",
+      (e) => {
+        if (e.payload.root === latest.current.root) showWatch(e.payload);
+      },
+    );
+    return () => void off?.then((f) => f());
+  }, []);
   useEffect(() => {
     const off = window.__TAURI__?.event?.listen<string>(
       "workspace-changed",
@@ -358,7 +399,7 @@ export function App() {
       try {
         const g = await invoke<Graph | null>("workspace");
         if (!latest()) return;
-        if (g) dispatch({ type: "workspace", graph: normalize(g) });
+        if (g) { dispatch({ type: "workspace", graph: normalize(g) }); setLastRefresh(g.indexedAt ?? Date.now()); }
         else set({ busy: null });
         const refs = await invoke<AppState["refs"]>("refs").catch(() => null);
         if (latest()) set({ refs });
@@ -405,9 +446,22 @@ export function App() {
         browse={() => void open()}
       />
     ) : null;
+  const windowControls = <div className="window-controls">
+    <button onClick={() => void invoke("new_window").catch(e => patch({error:String(e)}))}>New window</button>
+    <button onClick={() => void invoke("reopen_window").catch(e => patch({error:String(e)}))}>Reopen closed window</button>
+    <label><input type="checkbox" checked={restore} onChange={e => { const enabled=e.target.checked; void invoke<boolean>("restoration", {enabled}).then(setRestore).catch(e => patch({error:String(e)})); }} /> Restore windows at startup</label>
+    <span role="status">{s.busy ?? (s.error || watchError || watchNote(watchStatus) || (lastRefresh ? `Updated ${new Date(lastRefresh).toLocaleTimeString()}` : "Ready"))}</span>
+    {(s.error || watchError) && <button onClick={() => {
+      if(s.error && lastAttempt.current) { const a=lastAttempt.current; void load(a.command, {...a.args,reindex:true}, a.refresh); }
+      else if(root) { void invoke<WatchReport>("watch", {path:root}).then(showWatch).catch(e=>setWatchError(String(e))); void reindex(); }
+      else if(s.projects?.current) void load("open_workspace", {path:s.projects.current,reindex:true});
+      else void open();
+    }}>Retry</button>}
+  </div>;
   if (s.error && !s.dataset)
     return (
       <ErrorScreen message={s.error} open={() => void open()}>
+        {windowControls}
         {startList}
       </ErrorScreen>
     );
@@ -418,6 +472,7 @@ export function App() {
         open={() => void open()}
       >
         <p>{s.busy ?? "Open a folder to see its state machines."}</p>
+        {windowControls}
         {startList}
       </BootScreen>
     );
@@ -448,6 +503,7 @@ export function App() {
         compare={(b, h) => void compare(b, h)}
         pick={pick}
       />
+      {windowControls}
       <main
         className="body"
         style={{
@@ -504,7 +560,7 @@ export function App() {
         </div>
         <Handle name="right" />
         <Pane name="right">
-          <Inspector key={machine.name} machine={machine} />
+          <Inspector key={`${root}:${machine.name}`} machine={machine} />
         </Pane>
       </main>
       {s.settings && <ShortcutSheet save={save} />}

@@ -1,4 +1,4 @@
-//! marco desktop app: one window over one workspace. The engine is linked in
+//! marco desktop app: independent project windows with shared analysis. The engine is linked in
 //! directly; the page in `ui/` talks to it through the commands below.
 //!
 //! `marco-app [FOLDER]` opens FOLDER; without it the folder opened last is
@@ -9,6 +9,7 @@
 mod config;
 mod git;
 mod watch;
+mod windows;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,61 +17,13 @@ use std::sync::Mutex;
 
 use marco_graph::Graph;
 use serde_json::{Value, json};
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 /// Files larger than this are not sent to the page.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 /// The error of an indexing run overtaken by a later request; the page ignores it.
 const SUPERSEDED: &str = "superseded by a later folder";
-/// Folders indexed this session whose datasets are kept, so switching back is instant.
-const MAX_OPEN: usize = 8;
-
-#[derive(Default)]
-struct Workspace {
-    root: Option<PathBuf>,
-    /// Datasets indexed this session, the most recently shown first.
-    open: Vec<(PathBuf, Value)>,
-    /// Counts requests to show a folder; an indexing run that finishes after a
-    /// later request keeps its dataset but does not take over the window.
-    request: u64,
-}
-
-impl Workspace {
-    fn dataset(&self) -> Option<&Value> {
-        let root = self.root.as_ref()?;
-        self.open.iter().find(|(r, _)| r == root).map(|(_, d)| d)
-    }
-
-    /// Show `root` again if it was indexed this session, moving it first.
-    fn raise(&mut self, root: &Path) -> Option<Value> {
-        let i = self.open.iter().position(|(r, _)| r == root)?;
-        let entry = self.open.remove(i);
-        let d = entry.1.clone();
-        self.open.insert(0, entry);
-        self.root = Some(root.to_path_buf());
-        Some(d)
-    }
-
-    /// Keep a dataset indexed for a request that was overtaken, behind the shown
-    /// one; a folder already kept has a dataset at least as new, so it stays.
-    fn keep(&mut self, root: PathBuf, d: Value) {
-        if self.open.iter().any(|(r, _)| *r == root) {
-            return;
-        }
-        self.open.insert(self.open.len().min(1), (root, d));
-        self.open.truncate(MAX_OPEN);
-    }
-
-    /// Show `root`, keeping its dataset first among the open ones.
-    fn show(&mut self, root: PathBuf, d: Value) {
-        self.open.retain(|(r, _)| *r != root);
-        self.open.insert(0, (root.clone(), d));
-        self.open.truncate(MAX_OPEN);
-        self.root = Some(root);
-    }
-}
-
-type Shared = Mutex<Workspace>;
+type Shared = Mutex<windows::Windows>;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -109,6 +62,7 @@ fn dataset(root: &Path, name: &str) -> Result<Value, String> {
     }
     v["sources"] = json!(sources);
     v["workspace"]["name"] = json!(name);
+    v["indexedAt"] = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_millis() as u64);
     Ok(v)
 }
 
@@ -130,67 +84,78 @@ fn folder_name(root: &Path) -> String {
     root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string())
 }
 
-/// The open workspace's dataset, indexing it first if needed; `None` when no
-/// folder is open yet.
 #[tauri::command]
-async fn workspace(ws: State<'_, Shared>) -> Result<Option<Value>, String> {
-    let root = {
-        let w = ws.lock().map_err(err)?;
-        if let Some(d) = w.dataset() {
-            return Ok(Some(d.clone()));
-        }
-        match &w.root {
-            Some(r) => r.clone(),
-            None => return Ok(None),
-        }
-    };
-    open_root(root, ws).await.map(Some)
-}
-
-/// Watch the folder the page shows; edits to it emit `workspace-changed`. A
-/// folder that cannot be watched is still shown, only without live updates.
-#[tauri::command]
-fn watch(path: String, app: tauri::AppHandle, watching: State<'_, Mutex<watch::Watching>>) -> Result<(), String> {
-    watching.lock().map_err(err)?.set(app, Path::new(&path)).map_err(err)
-}
-
-/// Open a folder, indexing it unless it was indexed this session; `reindex`
-/// indexes it again regardless.
-#[tauri::command]
-async fn open_workspace(path: String, reindex: Option<bool>, ws: State<'_, Shared>) -> Result<Value, String> {
-    let root = PathBuf::from(path);
-    if !reindex.unwrap_or(false) {
-        let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-        let raised = {
-            let mut w = ws.lock().map_err(err)?;
-            w.request += 1;
-            w.raise(&root)
-        };
-        if let Some(d) = raised {
-            remember(&root);
-            return Ok(d);
-        }
+async fn workspace(window: tauri::Window, ws: State<'_, Shared>, projects: State<'_, windows::Projects>) -> Result<Option<Value>, String> {
+    let root = ws.lock().map_err(err)?.windows.get(window.label()).and_then(|w| w.root.clone());
+    match root {
+        Some(root) => open_root(root, false, window, ws, projects).await.map(Some),
+        None => Ok(None),
     }
-    open_root(root, ws).await
 }
 
-async fn open_root(root: PathBuf, ws: State<'_, Shared>) -> Result<Value, String> {
-    let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-    let request = {
-        let mut w = ws.lock().map_err(err)?;
-        w.request += 1;
-        w.request
-    };
-    let r = root.clone();
-    let d = tauri::async_runtime::spawn_blocking(move || dataset(&r, &folder_name(&r))).await.map_err(err)??;
-    let mut w = ws.lock().map_err(err)?;
-    if w.request != request {
-        w.keep(root, d);
+/// Async so it runs off the main thread; the watcher itself is built on its
+/// own thread and reported in `watch-status`.
+#[tauri::command]
+async fn watch(
+    path: String,
+    window: tauri::Window,
+    ws: State<'_, Shared>,
+    watching: State<'_, Mutex<watch::Watching>>,
+) -> Result<watch::Report, String> {
+    let root = PathBuf::from(path).canonicalize().map_err(err)?;
+    let state = ws.lock().map_err(err)?;
+    if state.windows.get(window.label()).and_then(|w| w.root.as_ref()) != Some(&root) {
         return Err(SUPERSEDED.into());
     }
-    w.show(root.clone(), d.clone());
-    drop(w);
+    Ok(watching.lock().map_err(err)?.set(window.app_handle().clone(), window.label(), &root))
+}
+
+#[tauri::command]
+async fn open_workspace(
+    path: String,
+    reindex: Option<bool>,
+    window: tauri::Window,
+    ws: State<'_, Shared>,
+    projects: State<'_, windows::Projects>,
+) -> Result<Value, String> {
+    open_root(PathBuf::from(path), reindex.unwrap_or(false), window, ws, projects).await
+}
+
+async fn open_root(
+    root: PathBuf,
+    force: bool,
+    window: tauri::Window,
+    ws: State<'_, Shared>,
+    projects: State<'_, windows::Projects>,
+) -> Result<Value, String> {
+    let root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    if !root.is_dir() {
+        return Err("Choose a project folder".into());
+    }
+    let request = ws.lock().map_err(err)?.begin(window.label(), root.clone())?;
+    let project = projects.get(&root);
+    let r = root.clone();
+    let d = tauri::async_runtime::spawn_blocking(move || project.index(force, || dataset(&r, &folder_name(&r)))).await.map_err(err)??;
+    // All navigation/subscription changes use Shared -> Watching. Closing uses
+    // the same order, so a completed index cannot resubscribe a dead window.
+    let active = {
+        let mut state = ws.lock().map_err(err)?;
+        let watching = window.state::<Mutex<watch::Watching>>();
+        let mut watching = watching.lock().map_err(err)?;
+        if !state.commit(window.label(), request, root.clone()) {
+            if !watching.contains(&root) {
+                projects.get(&root).invalidate();
+            }
+            return Err(SUPERSEDED.into());
+        }
+        watching.set(window.app_handle().clone(), window.label(), &root);
+        state.windows.values().filter_map(|w| w.root.clone()).collect::<Vec<_>>()
+    };
+    window.set_title(&format!("{} — marco — {}", folder_name(&root), root.display())).map_err(err)?;
+    projects.prune(&active);
     remember(&root);
+    let _ = window.app_handle().emit("projects-changed", ());
+    persist_session(window.app_handle());
     Ok(d)
 }
 
@@ -206,46 +171,35 @@ fn remember(root: &Path) {
 /// The folders indexed this session (switching to them is instant) and the
 /// ones opened before, most recent first; `current` is the one shown.
 #[tauri::command]
-fn projects(ws: State<'_, Shared>) -> Result<Value, String> {
-    let w = ws.lock().map_err(err)?;
-    let entry = |path: &Path| json!({ "name": folder_name(path), "path": path.to_string_lossy() });
-    let open: Vec<Value> = w.open.iter().map(|(r, _)| entry(r)).collect();
+fn projects(window: tauri::Window, ws: State<'_, Shared>, datasets: State<'_, windows::Projects>) -> Result<Value, String> {
+    let root = ws.lock().map_err(err)?.windows.get(window.label()).and_then(|w| w.root.clone());
+    let roots = datasets.roots();
+    let open: Vec<Value> = roots.iter().map(|r| json!({"name":folder_name(r),"path":r})).collect();
     let recent: Vec<Value> = config::path()
         .map(|p| config::load_projects(&p).recent)
         .unwrap_or_default()
         .iter()
-        .map(PathBuf::from)
-        .filter(|r| !w.open.iter().any(|(o, _)| o == r))
-        .map(|r| {
-            let mut e = entry(&r);
-            e["exists"] = json!(r.is_dir());
-            e
-        })
+        .filter(|r| !roots.contains(&PathBuf::from(r)))
+        .map(|r| json!({"name":folder_name(Path::new(r)),"path":r,"exists":Path::new(r).is_dir()}))
         .collect();
-    Ok(json!({ "current": w.root.as_ref().map(|r| r.to_string_lossy()), "open": open, "recent": recent }))
+    Ok(json!({"current":root,"open":open,"recent":recent}))
 }
 
-/// Remove a folder from the recent projects, and drop its dataset unless it is shown.
 #[tauri::command]
-fn forget_project(path: String, ws: State<'_, Shared>) -> Result<(), String> {
-    let mut w = ws.lock().map_err(err)?;
-    let root = PathBuf::from(&path);
-    if w.root.as_ref() != Some(&root) {
-        w.open.retain(|(r, _)| *r != root);
-    }
-    drop(w);
-    let p = config::path().ok_or("no config folder: set MARCO_CONFIG_FILE")?;
-    config::forget_project(&p, &path)
+fn forget_project(path: String, app: tauri::AppHandle) -> Result<(), String> {
+    let p = config::path().ok_or("no config folder")?;
+    config::forget_project(&p, &path)?;
+    app.emit("projects-changed", ()).map_err(err)
 }
 
-fn root_of(ws: &State<'_, Shared>) -> Result<PathBuf, String> {
-    ws.lock().map_err(err)?.root.clone().ok_or_else(|| "no folder is open".into())
+fn root_of(ws: &State<'_, Shared>, label: &str) -> Result<PathBuf, String> {
+    ws.lock().map_err(err)?.windows.get(label).and_then(|w| w.root.clone()).ok_or_else(|| "no folder is open".into())
 }
 
 /// Branches and recent commits to compare, or `null` outside a git repository.
 #[tauri::command]
-async fn refs(ws: State<'_, Shared>) -> Result<Option<git::Refs>, String> {
-    let root = root_of(&ws)?;
+async fn refs(window: tauri::Window, ws: State<'_, Shared>) -> Result<Option<git::Refs>, String> {
+    let root = root_of(&ws, window.label())?;
     tauri::async_runtime::spawn_blocking(move || git::refs(&root)).await.map_err(err)
 }
 
@@ -253,8 +207,8 @@ async fn refs(ws: State<'_, Shared>) -> Result<Option<git::Refs>, String> {
 /// other ref is a branch or commit, extracted with `git archive` and indexed by
 /// this same build, so only the code differs between the two sides.
 #[tauri::command]
-async fn compare(base: String, head: String, ws: State<'_, Shared>) -> Result<Value, String> {
-    let root = root_of(&ws)?;
+async fn compare(base: String, head: String, window: tauri::Window, ws: State<'_, Shared>) -> Result<Value, String> {
+    let root = root_of(&ws, window.label())?;
     let name = folder_name(&root);
     tauri::async_runtime::spawn_blocking(move || {
         let side = |r: &str| -> Result<(Value, Value), String> {
@@ -262,7 +216,7 @@ async fn compare(base: String, head: String, ws: State<'_, Shared>) -> Result<Va
                 return Ok((json!("self"), json!({ "kind": "worktree", "name": "Working tree", "detail": "the folder on disk" })));
             }
             let (dir, info) = git::extract(&root, r)?;
-            Ok((dataset(&dir, &name)?, json!({ "kind": info.kind, "name": info.name, "detail": info.detail })))
+            Ok((dataset(&dir, &name)?, json!({ "kind": info.kind, "name": info.name, "detail": info.detail, "commit": dir.file_name().map(|s| s.to_string_lossy().to_string()) })))
         };
         let (b, base_ref) = side(&base)?;
         let (h, head_ref) = side(&head)?;
@@ -301,16 +255,218 @@ fn window_buttons(window: tauri::Window) {
     }
 }
 
+/// Held from reading the session to writing it, so writes land in the order
+/// their sessions were read and an older one never overwrites a newer. Taken
+/// before `Shared`, never while holding it.
+static SESSION_WRITE: Mutex<()> = Mutex::new(());
+
+/// Write the window session through to the config file. It is written on every window open,
+/// close and project switch, so no quit route has to save it at the last moment: Dock Quit,
+/// logout, Windows Exit and a SIGTERM all find it already on disk. The file is replaced by a
+/// rename, so an interrupted write leaves the previous session.
+fn persist_session(app: &tauri::AppHandle) {
+    let _order = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    // Copied out, so the window handlers never wait on the disk.
+    let roots = app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).session();
+    if roots.is_empty() {
+        return;
+    }
+    if let Some(p) = config::path()
+        && let Err(e) = config::save_session(&p, None, &roots)
+    {
+        eprintln!("Could not save session: {e}");
+    }
+}
+
+fn create_window(app: &tauri::AppHandle, root: Option<PathBuf>) -> Result<(), String> {
+    let state = app.state::<Shared>();
+    let label = {
+        let mut s = state.lock().map_err(err)?;
+        s.next += 1;
+        let label = format!("project-{}", s.next);
+        s.windows.insert(label.clone(), windows::Window { root, ..Default::default() });
+        s.opened();
+        label
+    };
+    let builder = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App("index.html".into()))
+        .title("marco — Open project")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(720.0, 480.0);
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).traffic_light_position(tauri::LogicalPosition::new(14.0, 21.0));
+    if let Err(e) = builder.build() {
+        state.lock().map_err(err)?.windows.remove(&label);
+        return Err(err(e));
+    }
+    persist_session(app);
+    Ok(())
+}
+#[tauri::command]
+async fn new_window(path: Option<String>, app: tauri::AppHandle) -> Result<(), String> {
+    let root = path.map(|p| PathBuf::from(p).canonicalize().map_err(err)).transpose()?;
+    if root.as_ref().is_some_and(|r| !r.is_dir()) {
+        return Err("Choose a project folder".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || create_window(&app, root)).await.map_err(err)?
+}
+#[tauri::command]
+async fn reopen_window(app: tauri::AppHandle) -> Result<(), String> {
+    let root = app.state::<Shared>().lock().map_err(err)?.closed.pop().ok_or("No closed window to reopen")?;
+    let saved = root.clone();
+    let handle = app.clone();
+    if let Err(e) = tauri::async_runtime::spawn_blocking(move || create_window(&handle, saved)).await.map_err(err)? {
+        app.state::<Shared>().lock().map_err(err)?.closed.push(root);
+        return Err(e);
+    }
+    Ok(())
+}
+#[tauri::command]
+fn restoration(enabled: Option<bool>, app: tauri::AppHandle) -> Result<bool, String> {
+    let p = config::path().ok_or("no config folder")?;
+    if let Some(enabled) = enabled {
+        let _order = SESSION_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let roots = app.state::<Shared>().lock().map_err(err)?.session();
+        config::save_session(&p, Some(enabled), &roots)?;
+    }
+    Ok(config::load_session(&p).0)
+}
+#[tauri::command]
+async fn source_links(base: Option<String>, head: Option<String>, window: tauri::Window, ws: State<'_, Shared>) -> Result<Value, String> {
+    let root = root_of(&ws, window.label())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+        };
+        let remote = run(&["remote", "get-url", "origin"]).unwrap_or_default();
+        let repository = remote
+            .strip_prefix("git@github.com:")
+            .or_else(|| remote.strip_prefix("https://github.com/"))
+            .filter(|r| !r.contains(['@', '?', '#', '\n', '\r']))
+            .map(|r| format!("https://github.com/{}", r.trim_end_matches(".git")));
+        let resolve = |reference: Option<String>| -> Option<String> {
+            let reference = reference.unwrap_or_else(|| "WORKTREE".into());
+            if reference == "WORKTREE" {
+                return None;
+            }
+            let reference = if reference == "WORKTREE" { "HEAD" } else { &reference };
+            run(&["rev-parse", "--verify", "--end-of-options", &format!("{reference}^{{commit}}")])
+        };
+        json!({"repository":repository,"baseCommit":resolve(base),"headCommit":resolve(head)})
+    })
+    .await
+    .map_err(err)
+}
+fn startup_roots(explicit: Option<PathBuf>, session: (bool, Vec<Option<PathBuf>>), last: Option<PathBuf>) -> Vec<Option<PathBuf>> {
+    if let Some(root) = explicit {
+        vec![Some(root)]
+    } else if session.0 && !session.1.is_empty() {
+        session.1
+    } else {
+        vec![last.filter(|p| p.is_dir())]
+    }
+}
+/// The app is quitting: windows torn down from here on stay in the session.
+fn prepare_exit(app: &tauri::AppHandle) {
+    app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).exiting = true;
+    persist_session(app);
+}
+
+/// Every Quit or Exit item, on every platform: macOS "Quit marco", Windows "&Exit", and
+/// Linux "Quit". They all go through `quit-app`.
+fn is_quit(text: &str) -> bool {
+    let t = text.replace('&', "");
+    t.starts_with("Quit") || t.starts_with("Exit")
+}
+/// Tells the watchers whether `window` is in front and whether it can be seen. Wayland
+/// does not say reliably whether a window is minimized, so there it counts as visible
+/// and is polled slowly rather than not at all.
+fn seen(window: &tauri::Window, focused: Option<bool>) {
+    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let minimized = !wayland && window.is_minimized().unwrap_or(false);
+    let visible = window.is_visible().unwrap_or(true) && !minimized;
+    let watching = window.app_handle().state::<Mutex<watch::Watching>>();
+    watching.lock().unwrap_or_else(|e| e.into_inner()).seen(window.label(), focused, Some(visible));
+}
+
 fn main() {
-    let root = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| {
-        let last = config::load_projects(&config::path()?).last?;
-        Some(PathBuf::from(last)).filter(|p| p.is_dir())
-    });
+    let session = config::path().map(|p| config::load_session(&p)).unwrap_or_default();
+    let explicit = std::env::args_os().nth(1).map(PathBuf::from);
+    let last = config::path().and_then(|p| config::load_projects(&p).last).map(PathBuf::from);
+    let roots = startup_roots(explicit, session, last);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(Mutex::new(Workspace { root, ..Default::default() }))
+        .manage(Shared::default())
+        .manage(windows::Projects::default())
         .manage(Mutex::new(watch::Watching::default()))
+        .setup(move |app| {
+            // Register the configured main window before its page requests data.
+            app.state::<Shared>().lock().unwrap().windows.insert("main".into(), windows::Window { root: roots[0].clone(), ..Default::default() });
+            let handle = app.handle().clone();
+            let restored = roots.iter().skip(1).cloned().collect::<Vec<_>>();
+            tauri::async_runtime::spawn_blocking(move || {
+                for root in restored {
+                    if let Err(e) = create_window(&handle, root) {
+                        eprintln!("Could not restore window: {e}");
+                    }
+                }
+            });
+            use tauri::menu::SubmenuBuilder;
+            let new_item = tauri::menu::MenuItem::with_id(app, "new-window", "New Window", true, Some("CmdOrCtrl+N"))?;
+            let reopen_item = tauri::menu::MenuItem::with_id(app, "reopen-window", "Reopen Closed Window", true, Some("CmdOrCtrl+Shift+N"))?;
+            let menu = tauri::menu::Menu::default(app.handle())?;
+            let file = menu
+                .items()?
+                .into_iter()
+                .filter_map(|i| i.as_submenu().cloned())
+                .find(|s| s.text().ok().as_deref() == Some(if cfg!(target_os = "linux") { "Window" } else { "File" }));
+            if let Some(file) = file {
+                file.append_items(&[&new_item, &reopen_item])?;
+            } else {
+                menu.append(&SubmenuBuilder::new(app, "File").items(&[&new_item, &reopen_item]).build()?)?;
+            }
+            // Mark the quit before native Quit/Exit can tear down windows.
+            for submenu in menu.items()?.into_iter().filter_map(|i| i.as_submenu().cloned()) {
+                for item in submenu.items()? {
+                    if let Some(predefined) = item.as_predefined_menuitem()
+                        && is_quit(&predefined.text()?)
+                    {
+                        submenu.remove(&item)?;
+                        submenu.append(&tauri::menu::MenuItem::with_id(app, "quit-app", "Quit marco", true, Some("CmdOrCtrl+Q"))?)?;
+                    }
+                }
+            }
+            app.set_menu(menu)?;
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "quit-app" {
+                prepare_exit(app);
+                app.exit(0);
+                return;
+            }
+            let id = event.id().as_ref().to_owned();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let result = match id.as_str() {
+                    "new-window" => new_window(None, app).await,
+                    "reopen-window" => reopen_window(app).await,
+                    _ => Ok(()),
+                };
+                if let Err(e) = result {
+                    eprintln!("Window action failed: {e}");
+                }
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             workspace,
             open_workspace,
@@ -320,21 +476,84 @@ fn main() {
             refs,
             compare,
             shortcuts,
-            save_shortcuts
+            save_shortcuts,
+            new_window,
+            reopen_window,
+            restoration,
+            source_links
         ])
         .on_page_load(|webview, _| window_buttons(webview.window()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Resized(_) = event {
                 window_buttons(window.clone());
             }
+            // Polling, where the system will not watch a folder, paces itself by what the user can see.
+            if let tauri::WindowEvent::Focused(focused) = event {
+                seen(window, Some(*focused));
+            }
+            if let tauri::WindowEvent::Resized(_) = event {
+                seen(window, None);
+            }
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                window.app_handle().state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).close_requested(window.label());
+            }
+            if let tauri::WindowEvent::Destroyed = event {
+                let app = window.app_handle();
+                let save = {
+                    let shared = app.state::<Shared>();
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let save = state.destroyed(window.label(), std::time::Instant::now());
+                    if let Some(root) = app.state::<Mutex<watch::Watching>>().lock().unwrap_or_else(|e| e.into_inner()).remove(window.label()) {
+                        app.state::<windows::Projects>().get(&root).invalidate();
+                    }
+                    save
+                };
+                // A single close leaves the session once the grace passes with no other close.
+                if save == windows::Save::Later {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(windows::GRACE);
+                        let changed = app.state::<Shared>().lock().unwrap_or_else(|e| e.into_inner()).expire(std::time::Instant::now());
+                        if changed {
+                            persist_session(&app);
+                        }
+                    });
+                }
+            }
         })
-        .run(tauri::generate_context!())
-        .expect("marco failed to start");
+        .build(tauri::generate_context!())
+        .expect("marco failed to start")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                prepare_exit(app);
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_preserves_last_project_without_affecting_explicit_picker_windows() {
+        let valid = std::env::temp_dir();
+        assert_eq!(startup_roots(None, (false, vec![Some("/ignored".into())]), Some(valid.clone())), vec![Some(valid.clone())]);
+        assert_eq!(startup_roots(None, (true, vec![]), Some(valid.clone())), vec![Some(valid)]);
+        let session = vec![Some("/a".into()), None, Some("/a".into()), Some("/b".into())];
+        assert_eq!(startup_roots(None, (true, session.clone()), None), session);
+        assert_eq!(startup_roots(Some("/explicit".into()), (true, session), None), vec![Some("/explicit".into())]);
+        assert_eq!(startup_roots(None, (false, vec![]), Some("/missing-marco-folder".into())), vec![None]);
+    }
+
+    #[test]
+    fn every_platform_quit_item_is_routed_through_quit_app() {
+        for text in ["Quit marco", "Quit", "&Exit", "Exit"] {
+            assert!(is_quit(text), "{text}");
+        }
+        for text in ["Close Window", "New Window", "Reopen Closed Window", "Hide marco"] {
+            assert!(!is_quit(text), "{text}");
+        }
+    }
 
     #[test]
     fn dataset_carries_sources_and_app_names() {
@@ -346,25 +565,5 @@ mod tests {
         let sources = d["sources"].as_object().unwrap();
         assert!(sources.keys().any(|k| k.ends_with("schema.ts")));
         assert_eq!(d["workspace"]["name"], "books");
-    }
-
-    #[test]
-    fn showing_a_folder_puts_it_first_and_caps_the_open_ones() {
-        let mut w = Workspace::default();
-        for i in 0..MAX_OPEN + 2 {
-            w.show(PathBuf::from(format!("/p/{i}")), json!(i));
-        }
-        assert_eq!(w.open.len(), MAX_OPEN);
-        w.show(PathBuf::from("/p/5"), json!("again"));
-        assert_eq!(w.open[0].0, PathBuf::from("/p/5"));
-        assert_eq!(w.open.len(), MAX_OPEN);
-        assert_eq!(w.dataset(), Some(&json!("again")));
-        assert_eq!(w.raise(Path::new("/p/7")), Some(json!(7)));
-        assert_eq!((w.open[0].0.clone(), w.root.clone()), (PathBuf::from("/p/7"), Some(PathBuf::from("/p/7"))));
-        assert_eq!(w.raise(Path::new("/p/none")), None);
-        w.keep(PathBuf::from("/p/late"), json!("late"));
-        assert_eq!((w.open[1].0.clone(), w.root.clone()), (PathBuf::from("/p/late"), Some(PathBuf::from("/p/7"))));
-        w.keep(PathBuf::from("/p/7"), json!("stale"));
-        assert_eq!((&w.open[0].0, &w.open[0].1), (&PathBuf::from("/p/7"), &json!(7)), "a newer dataset stays first");
     }
 }

@@ -175,13 +175,57 @@ pub fn save_shortcuts(path: &Path, overrides: &Value) -> Result<(), String> {
 
 /// Write the file through a sibling renamed into place, so a crash never leaves half a file.
 fn write(path: &Path, file: Map<String, Value>) -> Result<(), String> {
+    replace(path, file, || Ok(()))
+}
+
+/// `write`, with `before_rename` run once the new file is on disk and before
+/// it replaces the old one, the moment a crash or power cut would hurt most.
+fn replace(path: &Path, file: Map<String, Value>, before_rename: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let tmp = path.with_extension("json.partial");
     let text = serde_json::to_string_pretty(&Value::Object(file)).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let on = |e: std::io::Error| format!("{}: {e}", tmp.display());
+    let mut f = std::fs::File::create(&tmp).map_err(on)?;
+    f.write_all(text.as_bytes()).map_err(on)?;
+    // On disk before the rename, so a power cut cannot leave an empty file in its place.
+    f.sync_all().map_err(on)?;
+    drop(f);
+    before_rename()?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // And the rename itself, recorded in the folder.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Session roots retain duplicates and empty picker windows.
+pub fn load_session(path: &Path) -> (bool, Vec<Option<PathBuf>>) {
+    let f = read(path);
+    let enabled = f.get("restoreWindows").and_then(Value::as_bool).unwrap_or(false);
+    let roots = f
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| if v.is_null() { Some(None) } else { v.as_str().filter(|s| path_ok(s)).map(|s| Some(PathBuf::from(s))) })
+        .collect();
+    (enabled, roots)
+}
+pub fn save_session(path: &Path, enabled: Option<bool>, roots: &[Option<PathBuf>]) -> Result<(), String> {
+    let _held = lock();
+    let mut f = read(path);
+    if let Some(enabled) = enabled {
+        f.insert("restoreWindows".into(), json!(enabled));
+    }
+    f.insert("windows".into(), json!(roots));
+    write(path, f)
 }
 
 #[cfg(test)]
@@ -192,6 +236,40 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marco-config-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("config.json")
+    }
+
+    #[test]
+    fn a_write_cut_off_before_the_rename_leaves_the_saved_session_intact() {
+        let p = temp("interrupted");
+        let a = Some(std::env::temp_dir());
+        save_session(&p, Some(true), &[a.clone(), None]).unwrap();
+        let mut next = read(&p);
+        next.insert("windows".into(), json!([]));
+        let cut = replace(&p, next, || Err("power cut".into()));
+        assert_eq!(cut, Err("power cut".into()));
+        assert!(p.with_extension("json.partial").exists(), "the new file was written");
+        assert_eq!(load_session(&p), (true, vec![a.clone(), None]), "and never replaced the old one");
+        save_session(&p, None, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(load_session(&p), (true, vec![a]));
+        assert!(!p.with_extension("json.partial").exists());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_recents_and_session_updates_keep_all_sections() {
+        let p = temp("concurrent");
+        std::thread::scope(|scope| {
+            for i in 0..12 {
+                let p = &p;
+                scope.spawn(move || opened_project(p, &format!("/p/{i}")).unwrap());
+            }
+            let p = &p;
+            scope.spawn(move || save_session(p, Some(true), &[Some("/a".into()), None, Some("/a".into()), Some("/b".into())]).unwrap());
+        });
+        assert_eq!(load_projects(&p).recent.len(), 12);
+        assert_eq!(load_session(&p), (true, vec![Some("/a".into()), None, Some("/a".into()), Some("/b".into())]));
+        save_shortcuts(&p, &json!({"walk.play":"K"})).unwrap();
+        assert!(load_session(&p).0);
     }
 
     #[test]

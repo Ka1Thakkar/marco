@@ -276,6 +276,14 @@ Please run the checks above before opening a pull request.
 - **State-machine inference background:** [Mining Specifications](https://www.cs.purdue.edu/homes/xyzhang/spring07/Papers/p4-ammons.pdf) (Ammons, Bodik and Larus, POPL 2002) learns API protocol state machines from execution traces. Specification mining and the related idea of typestate inform marco's approach to recovering state-dependent behaviour. The current engine instead uses static analysis of state values, writes and guards; it does not implement the paper's trace-learning algorithm.
 - **Planned system-map evaluation:** [Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications](https://arxiv.org/abs/2412.08352) (Schneider et al., 2024) compares recovered architecture against ground truth. Its method and dataset are proposed benchmarks for marco's service and connection recovery; marco has not yet been evaluated on that dataset.
 
+## Project windows
+
+Use **File → New Window** (`Cmd/Ctrl+N`) for a fresh project picker, or **Open in New Window** beside a project in the switcher. Every window can switch projects independently. Windows on the same project share indexing and a file watcher; selections, diagrams, zoom and comparisons stay local to each window.
+
+**Reopen closed window** (`Cmd/Ctrl+Shift+N`) restores its project in a fresh view. Enable **Restore windows at startup** to reopen project windows next time; this restores projects, not selections or window positions. Missing folders show an error and can be replaced through the folder picker. Index status shows the last successful refresh; errors offer retry.
+
+The inspector's **Copy Mermaid with sources** copies Markdown for issues and reviews. Historical GitHub comparisons use commit-pinned source links; working-tree and non-GitHub sources use local VS Code links, which require the same checkout on the reader's machine.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

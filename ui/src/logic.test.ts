@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { chordValid, chordOf, bindings, IS_MAC } from "./shortcuts";
 import { THEMES, contrast, readable, themeProblems } from "./themes";
 import { filterRefs } from "./refs";
-import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, nextRun } from "./autoindex";
+import { MAX_WAIT_MS, MIN_GAP_MS, QUIET_MS, changeKey, edited, live, liveComparison, newerWatch, nextRun, watchNote, type WatchReport } from "./autoindex";
 import { buildModel, normalize, schemaDiff, lineDiff } from "./model";
 
 describe("shortcut chords", () => {
@@ -295,5 +295,32 @@ describe("following changes", () => {
     expect(changeKey({ ...a, t })).not.toBe(
       changeKey({ ...a, t: { ...t, guards: ["edited"] } as unknown as Transition }),
     );
+  });
+});
+
+describe("watch status", () => {
+  it("says when live updates are starting or degraded, and nothing once watching", () => {
+    expect(watchNote(null)).toBeNull();
+    expect(watchNote({ state: "pending" })).toBe("Starting live updates…");
+    expect(watchNote({ state: "watching" })).toBeNull();
+    expect(watchNote({ state: "polling", message: "Too many folders. Checking every few seconds instead." })).toContain("every few seconds");
+  });
+
+  it("keeps the ready event when the watch reply arrives after it", () => {
+    const reply: WatchReport = { root: "/a", seq: 1, state: "pending" };
+    const event: WatchReport = { root: "/a", seq: 2, state: "watching" };
+    const shown = newerWatch(newerWatch(null, event, "/a"), reply, "/a");
+    expect(shown).toBe(event);
+    expect(watchNote(shown)).toBeNull();
+    expect(newerWatch(newerWatch(null, reply, "/a"), event, "/a")).toBe(event);
+  });
+
+  it("ignores a late report on the folder the window left", () => {
+    const onB: WatchReport = { root: "/b", seq: 5, state: "watching" };
+    const lateForA: WatchReport = { root: "/a", seq: 9, state: "polling", message: "slow" };
+    expect(newerWatch(onB, lateForA, "/b")).toBe(onB);
+    expect(newerWatch(null, lateForA, "/b")).toBeNull();
+    // A stale report on another folder never blocks the current one.
+    expect(newerWatch(lateForA, { root: "/b", seq: 1, state: "pending" }, "/b")?.root).toBe("/b");
   });
 });
