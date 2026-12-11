@@ -4123,3 +4123,312 @@ fn route_triggers_keep_their_path_in_labels() {
     assert_eq!(crate::export::mermaid_label("POST /orders/:id/pay, mutation:x"), "POST /orders/{id}/pay, mutation x");
     assert_eq!(crate::export::mermaid_label("GET /a/:b_c"), "GET /a/{b_c}");
 }
+
+#[test]
+fn zig_enums_fields_and_guarded_writes_make_a_machine() {
+    let model = r#"
+const std = @import("std");
+
+pub const State = enum(u8) { idle, running, done, failed };
+
+const Color = enum { red, green };
+
+pub const Job = struct {
+    name: []const u8,
+    state: State = .idle,
+
+    pub fn start(self: *Job) !void {
+        if (self.state != .idle) return error.Busy;
+        self.state = .running;
+    }
+
+    pub fn finish(self: *Job, ok: bool) void {
+        switch (self.state) {
+            .running => self.state = if (ok) .done else .failed,
+            else => {},
+        }
+    }
+
+    pub fn retry(self: *Job) void {
+        if (self.state == .failed or self.state == .done) {
+            const next: State = State.idle;
+            self.state = next;
+        }
+    }
+
+    pub fn cancel(self: *Job) void {
+        if (!(self.state == .done)) {
+            self.state = .failed;
+        } else {
+            return;
+        }
+    }
+};
+
+pub fn make(name: []const u8) Job {
+    return Job{ .name = name, .state = .running };
+}
+
+pub fn force(j: *Job, s: State) void {
+    j.state = s;
+}
+
+pub fn fresh() Job {
+    return .{ .name = "", .state = .idle };
+}
+
+test "start" {
+    var j = Job{ .name = "x" };
+    j.state = .done;
+}
+"#;
+    let g = index_sources(&[("src/job.zig", model), ("zig-out/gen/job.zig", model)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let states: Vec<String> = m.states.iter().map(|s| s.value.clone()).collect();
+    assert_eq!(states, v(&["idle", "running", "done", "failed"]));
+    let pair = |trigger: &str| {
+        let ts: Vec<_> = m.transitions.iter().filter(|t| t.trigger == trigger).collect();
+        assert_eq!(ts.len(), 1, "{trigger}: one write, tests and build output skipped");
+        (ts[0].from.clone(), ts[0].to.clone())
+    };
+    assert_eq!(pair("start"), (v(&["idle"]), v(&["running"])), "an early return leaves only the other states");
+    assert_eq!(pair("finish"), (v(&["running"]), v(&["done", "failed"])), "a switch arm, and both arms of an if");
+    assert_eq!(pair("retry"), (v(&["done", "failed"]), v(&["idle"])), "`or` of checks, and a typed local");
+    assert_eq!(pair("cancel"), (v(&["idle", "running", "failed"]), v(&["failed"])), "a negated check");
+    assert_eq!(pair("make"), (v(&[]), v(&["running"])), "a struct initializer creates");
+    assert_eq!(pair("fresh"), (v(&[]), v(&["idle"])), "an anonymous initializer takes the return type");
+    assert_eq!(pair("force"), (v(&["*"]), v(&["*"])), "a parameter cannot be followed");
+    assert!(g.state_machines.iter().all(|m| m.name != "Color"), "an enum no field holds is not a machine");
+}
+
+#[test]
+fn zig_nested_enums_of_one_name_resolve_by_scope() {
+    let src = r#"
+const Lexer = struct {
+    state: State = .start,
+    const State = enum { start, word, _ };
+
+    fn step(self: *Lexer) void {
+        switch (self.state) {
+            .start => self.state = .word,
+            .word => self.state = .start,
+            else => unreachable,
+        }
+    }
+};
+
+const Parser = struct {
+    state: State = .head,
+    const State = enum { head, body };
+
+    fn step(self: *Parser) void {
+        if (self.state == .head) self.state = .body;
+    }
+};
+"#;
+    let g = index_sources(&[("src/scan.zig", src)], &[]).unwrap();
+    let states = |file_line: &str| {
+        let m = g.state_machines.iter().find(|m| m.name == "State" && m.states.iter().any(|s| s.value == file_line)).expect(file_line);
+        m.states.iter().map(|s| s.value.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(states("start"), ["start", "word"], "`_` is not a tag");
+    assert_eq!(states("head"), ["head", "body"], "each field takes the enum declared beside it");
+}
+
+#[test]
+fn zig_writes_reset_priors_and_locals_take_every_binding() {
+    let src = r#"
+const State = enum { idle, busy, done };
+
+const Job = struct {
+    state: State = .idle,
+
+    fn run(self: *Job) void {
+        if (self.state == .idle) {
+            self.state = .busy;
+            self.state = .done;
+        }
+    }
+
+    fn pick(self: *Job, flag: bool) void {
+        var next: State = .idle;
+        if (flag) next = .busy;
+        self.state = next;
+    }
+};
+
+const A = struct {
+    state: Phase = .one,
+    const Phase = enum { one, two };
+    fn go(self: *A) void { self.state = .two; }
+};
+
+const B = struct {
+    state: Phase = .x,
+    const Phase = enum { x, y };
+    fn go(self: *B) void { self.state = .y; }
+};
+"#;
+    let g = index_sources(&[("main.zig", src)], &[]).unwrap();
+    let m = machine(&g, "State");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut run: Vec<_> = m.transitions.iter().filter(|t| t.trigger == "run").map(|t| (t.from.clone(), t.to.clone())).collect();
+    run.sort();
+    assert_eq!(run, [(v(&["busy"]), v(&["done"])), (v(&["idle"]), v(&["busy"]))], "a write earlier in the block is the prior state");
+    let pick: Vec<_> = m.transitions.iter().filter(|t| t.trigger == "pick").map(|t| t.to.clone()).collect();
+    assert_eq!(pick, [v(&["idle", "busy"])], "a reassigned local may hold either value");
+    let mut ids: Vec<&str> = g.state_machines.iter().filter(|m| m.name == "Phase").map(|m| m.id.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "same-name enums in one file get distinct ids: {ids:?}");
+}
+
+#[test]
+fn zig_routes_reach_the_writes_through_calls_and_imports() {
+    // A file that is a struct: fields at the top, `Self` for its methods.
+    let job = r#"
+const Self = @This();
+pub const State = enum { queued, running, done };
+
+state: State = .queued,
+id: u64,
+
+pub fn start(self: *Self) void {
+    if (self.state != .queued) return;
+    self.state = .running;
+}
+"#;
+    let service = r#"
+const Job = @import("../model/Job.zig");
+
+pub const Service = struct {
+    jobs: []Job,
+
+    pub fn begin(self: *Service, id: usize) void {
+        self.jobs[id].start();
+        self.log(id);
+    }
+
+    fn log(self: *Service, id: usize) void {
+        _ = self;
+        _ = id;
+    }
+};
+"#;
+    let server = r#"
+const httpz = @import("httpz");
+const svc = @import("service/jobs.zig");
+
+pub fn main() !void {
+    var router = try server.router(.{});
+    router.post("/api/jobs/:id/start", startJob, .{});
+    router.get("/health", health, .{});
+}
+
+fn startJob(app: *svc.Service, req: *httpz.Request, res: *httpz.Response) !void {
+    app.begin(0);
+}
+
+fn health(req: *httpz.Request, res: *httpz.Response) !void {}
+"#;
+    let g = index_sources(&[("src/model/Job.zig", job), ("src/service/jobs.zig", service), ("src/server.zig", server)], &[]).unwrap();
+    let m = machine(&g, "State");
+    assert_eq!(m.transitions.iter().filter(|t| t.trigger == "start").count(), 1, "a file struct's field, written through `Self`");
+    let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.contains(&"endpoint:http:POST /api/jobs/:id/start"), "{ids:?}");
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("POST /api/jobs/:id/start", "src/server.zig:startJob"));
+    assert!(edge("src/server.zig:startJob", "src/service/jobs.zig:Service.begin"), "a parameter typed through an imported file");
+    assert!(edge("src/service/jobs.zig:Service.begin", "src/model/Job.zig:Job.start"), "the only method of that name");
+    assert!(g.edges.iter().any(|e| e.from.ends_with("src/model/Job.zig:Job.start") && format!("{:?}", e.kind) == "Writes"));
+    assert!(!ids.iter().any(|i| i.ends_with("Service.log")), "a call that reaches no state is pruned");
+}
+
+#[test]
+fn zig_generic_structs_and_asserts_guard_the_write() {
+    let src = r#"
+const std = @import("std");
+const assert = std.debug.assert;
+
+pub const Status = enum { normal, view_change, recovering };
+
+pub fn ReplicaType(comptime T: type) type {
+    return struct {
+        const Replica = @This();
+
+        status: Status = .recovering,
+
+        fn to_normal(self: *Replica) void {
+            assert(self.status == .view_change);
+            self.status = .normal;
+        }
+
+        fn to_view_change(self: *Replica) void {
+            std.debug.assert(self.status == .normal or self.status == .recovering);
+            self.status = .view_change;
+        }
+    };
+}
+"#;
+    let g = index_sources(&[("src/replica.zig", src), ("src/tests/replica_tests.zig", src)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(m.holders, ["holder:Replica.status"], "named by its @This() alias; tests skipped");
+    let pair = |trigger: &str| {
+        let t = m.transitions.iter().find(|t| t.trigger == trigger).expect(trigger);
+        (t.from.clone(), t.to.clone())
+    };
+    assert_eq!(pair("to_normal"), (v(&["view_change"]), v(&["normal"])));
+    assert_eq!(pair("to_view_change"), (v(&["normal", "recovering"]), v(&["view_change"])), "std.debug.assert with `or`");
+}
+
+#[test]
+fn zig_a_switch_on_the_field_as_the_value_takes_its_arms() {
+    let src = r#"
+const Status = enum { initialized, shutdown, exiting_success, exiting_failure };
+
+status: Status = .initialized,
+
+fn shutdown(server: *@This()) void {
+    server.status = .shutdown;
+}
+
+fn exit(server: *@This()) void {
+    server.status = switch (server.status) {
+        .initialized => .exiting_failure,
+        .shutdown => .exiting_success,
+        else => unreachable,
+    };
+}
+"#;
+    let g = index_sources(&[("src/Server.zig", src)], &[]).unwrap();
+    let m = machine(&g, "Status");
+    let mut arms: Vec<(Vec<String>, Vec<String>)> =
+        m.transitions.iter().filter(|t| t.trigger == "exit").map(|t| (t.from.clone(), t.to.clone())).collect();
+    arms.sort();
+    let v = |s: &str| vec![s.to_string()];
+    assert_eq!(arms, [(v("initialized"), v("exiting_failure")), (v("shutdown"), v("exiting_success"))], "one transition per arm");
+}
+
+#[test]
+fn zig_same_named_file_structs_and_qualified_receivers() {
+    let a = "const State = enum { open, done };\nstate: State = .open,\npub fn close(self: *@This()) void { self.state = .done; }\n";
+    let b = "const State = enum { idle, busy };\nstate: State = .idle,\npub fn close(self: *@This()) void { self.state = .busy; }\n";
+    let entry = r#"
+const httpz = @import("httpz");
+const jobs = @import("jobs.zig");
+fn finish(job: *jobs.Job, req: *httpz.Request) void { job.close(); }
+pub fn main() void { router.post("/finish", finish, .{}); }
+"#;
+    let jobs = "const a = @import(\"a/Job.zig\");\npub const Job = struct {\n    id: u64,\n    pub fn close(self: *Job, inner: *a) void { _ = self; inner.close(); }\n};\n";
+    let g = index_sources(&[("src/a/Job.zig", a), ("src/b/Job.zig", b), ("src/jobs.zig", jobs), ("src/entry.zig", entry)], &[]).unwrap();
+    let to = |first: &str| {
+        let m = g.state_machines.iter().find(|m| m.states.iter().any(|s| s.value == first)).expect(first);
+        m.transitions.iter().map(|t| t.to.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(to("open"), [vec!["done".to_string()]], "each file struct keeps its own enum");
+    assert_eq!(to("idle"), [vec!["busy".to_string()]]);
+    let edge = |from: &str, to: &str| g.edges.iter().any(|e| e.from.ends_with(from) && e.to.ends_with(to));
+    assert!(edge("src/entry.zig:finish", "src/jobs.zig:Job.close"), "`*jobs.Job` resolves through the import, among three `close` methods");
+}

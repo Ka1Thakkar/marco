@@ -29,6 +29,7 @@ mod syntax;
 mod types;
 mod ui;
 mod writes;
+mod zig;
 
 #[cfg(test)]
 mod tests;

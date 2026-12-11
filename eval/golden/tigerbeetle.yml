@@ -1,0 +1,13 @@
+repo: tigerbeetle
+commit: 3f5893b29b533be7265519f1b17de756736c8a05
+notes: "Source: https://github.com/tigerbeetle/tigerbeetle, Apache-2.0. Scope: the VSR replica status (Status in src/vsr/replica.zig:43), held by Replica.status (line 411, default recovering). Replica is the anonymous struct ReplicaType returns, named by `const Replica = @This();`. Written from source review before running marco. Every write sits in a transition_to_* function that first asserts the prior status: assert(self.status == .recovering) and the like, and transition_to_view_change_status admits normal, view_change or recovering. LogPrefix.status (line 178) copies the replica's status into a log line and is not part of the machine; it is left out of the expected transitions."
+machines:
+  - name: "zig:src.vsr.replica.Status"
+    states: ["normal", "view_change", "recovering", "recovering_head"]
+    initial: ["recovering"]
+    transitions:
+      - {from: ["recovering"], to: ["recovering_head"], trigger: "transition_to_recovering_head_from_recovering_status", write: {file: "src/vsr/replica.zig", line: 9972}}
+      - {from: ["recovering"], to: ["normal"], trigger: "transition_to_normal_from_recovering_status", write: {file: "src/vsr/replica.zig", line: 10012}}
+      - {from: ["recovering_head"], to: ["normal"], trigger: "transition_to_normal_from_recovering_head_status", write: {file: "src/vsr/replica.zig", line: 10091}}
+      - {from: ["view_change"], to: ["normal"], trigger: "transition_to_normal_from_view_change_status", write: {file: "src/vsr/replica.zig", line: 10133}}
+      - {from: ["normal", "view_change", "recovering"], to: ["view_change"], trigger: "transition_to_view_change_status", write: {file: "src/vsr/replica.zig", line: 10270}}
