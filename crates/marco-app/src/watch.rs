@@ -962,7 +962,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn live(root: &Path) -> (Arc<Mutex<Native>>, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::channel();
-        let n = native(root, move || drop(tx.send(())), |e| panic!("out of watches: {e}")).unwrap();
+        let n = native(
+            root,
+            move || {
+                let _ = tx.send(());
+            },
+            |e| panic!("out of watches: {e}"),
+        )
+        .unwrap();
         (n, rx)
     }
 
