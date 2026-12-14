@@ -1109,6 +1109,22 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Sets the modification time of a file or folder. Windows needs write-attribute
+    /// access for this, and a folder opens only with backup semantics.
+    fn set_mtime(p: &Path, t: SystemTime) {
+        let mut open = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            open.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(p).unwrap().set_modified(t).unwrap();
+    }
+
     /// Sets every modification time under `root` an hour back.
     fn age(root: &Path) {
         let past = SystemTime::now() - Duration::from_secs(3600);
@@ -1117,7 +1133,7 @@ mod tests {
             if p.is_dir() {
                 stack.extend(std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()));
             }
-            std::fs::File::open(&p).unwrap().set_modified(past).unwrap();
+            set_mtime(&p, past);
         }
     }
 
@@ -1148,7 +1164,7 @@ mod tests {
         let when = std::fs::metadata(&main).unwrap().modified().unwrap();
         let before = snapshot(&root, |_| {}).files;
         std::fs::write(&main, "2222\n").unwrap();
-        std::fs::File::open(&main).unwrap().set_modified(when).unwrap();
+        set_mtime(&main, when);
         assert_ne!(snapshot(&root, |_| {}).files, before);
         std::fs::remove_dir_all(&root).unwrap();
     }
