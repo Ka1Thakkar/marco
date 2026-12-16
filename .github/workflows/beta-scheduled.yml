@@ -27,6 +27,11 @@ jobs:
     name: Decide whether there is a new beta to build
     if: vars.PAUSE_BETA != 'true'
     runs-on: ubuntu-24.04
+    # GitHub lists draft releases only to tokens that can push. Without this the
+    # plan never sees a draft left by a failed run, picks its number again, and
+    # the draft job refuses it, blocking every later beta.
+    permissions:
+      contents: write
     outputs:
       build: ${{ steps.plan.outputs.build }}
       version: ${{ steps.plan.outputs.version }}

@@ -59,6 +59,7 @@ function main([command, ...rest]) {
     const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
     const version = workspaceVersion(readFileSync(resolve(root, "Cargo.toml"), "utf8"));
     // Drafts left by a failed run have no git tag yet, but their number is taken.
+    // The listing includes drafts only when the token can push (see beta-scheduled.yml).
     const releases = JSON.parse(readFileSync(0, "utf8")).map((release) => release.tagName);
     const tags = execFileSync("git", ["tag", "--list", "v*"], { cwd: root, encoding: "utf8" }).split("\n");
     return nextBetaVersion({ packageVersion: version, tags: [...tags, ...releases] });
