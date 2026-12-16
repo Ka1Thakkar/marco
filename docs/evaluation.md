@@ -505,6 +505,22 @@ The first run found only `LogPrefix.status`, a copy of the status into a log lin
 
 The one extra is the `LogPrefix` copy, a creation of any state. The other goldens are unchanged.
 
+### multi-framework-microservices: a mixed FastAPI and Express golden
+
+multi-framework-microservices (`12d6e141`) has order and user services in FastAPI with SQLAlchemy, and a product service in Express with Mongoose. They talk over HTTP and RabbitMQ. The repository has no license file, so the golden records only state names, paths and lines. Its one state is the order service's `Order.status`, a plain `String(50)` column. The golden was written from source review before marco ran on it:
+
+* `pending` is the model default and the Alembic `server_default`, but the only code that creates an order, `create_order`, writes `confirmed`. So `pending` is a state but not an initial one.
+* `cancel_order` writes `cancelled` with no test of the prior state. It runs from the RabbitMQ consumer when the product service reports `stock_unavailable`.
+* `GET /orders/cancel/{order_id}` only reads the order, so despite its name it is not a transition.
+
+The first run found no machine. A `str` field becomes a state only with a write that moves an existing object, and here that object comes from `order = get_order_by_id(...)`, a project function annotated `-> Order`. marco now takes the class of a local from the return annotation of the function that made it: a module-level function in the same file, one imported by name, or one called through an imported module (`crud.get_order_by_id(...)`). The annotation can be the class, a quoted name, `Optional[...]` or `... | None`. A `list[Order]` or a union of two classes names none.
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| multi-framework-microservices | 100.00% / 100.00% | 50.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+
+The extra initial state is the declared default `pending`, which no code path writes. healthchecks, pgqueuer and wagtail, the other Python goldens, score the same before and after.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

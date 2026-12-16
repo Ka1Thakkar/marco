@@ -1,0 +1,10 @@
+repo: multi-framework-microservices
+commit: 12d6e14191749acea51c5890bf997815b686bcdd
+notes: "Source: https://github.com/pvfarooq/multi-framework-microservices. The repository has no license file, so only facts about it (state names, paths, lines) are recorded here. Three services: order and user in FastAPI with SQLAlchemy and Alembic, product in Express with Mongoose; they talk over HTTP and RabbitMQ. Scope: the status column of the order service's Order model, the only state in the three services (the product model holds a stock count, the user model no status). status is a plain String column with no enum or CHECK, so its states are the literals the code and schema give it: 'pending' is the model default and the Alembic server_default, 'confirmed' and 'cancelled' are written by crud.py. The one code path that creates an order, create_order, sets 'confirmed' explicitly, so 'pending' is declared but never reached from code and is not an initial state. cancel_order sets 'cancelled' with no test of the prior state; it runs from the RabbitMQ consumer process_order_events when the product service reports stock_unavailable. GET /orders/cancel/{order_id} only reads the order despite its name, so it is not a transition."
+machines:
+  - name: "Order.status"
+    states: ["pending", "confirmed", "cancelled"]
+    initial: ["confirmed"]
+    transitions:
+      - {from: [], to: ["confirmed"], trigger: "create_order", write: {file: "services/order/order/crud.py", line: 13}}
+      - {from: ["*"], to: ["cancelled"], trigger: "cancel_order", write: {file: "services/order/order/crud.py", line: 23}}

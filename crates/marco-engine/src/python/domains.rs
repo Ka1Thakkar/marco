@@ -53,6 +53,8 @@ pub(super) struct Index<'t> {
     by_name: HashMap<String, Vec<usize>>,
     /// Module-level assignments: name → (file, value).
     module: HashMap<String, Vec<(usize, Node<'t>)>>,
+    /// Module-level functions with a return annotation: name → (file, annotation).
+    returns: HashMap<String, Vec<(usize, Node<'t>)>>,
     /// Per file: an imported name → the files it may come from.
     pub imports: Vec<HashMap<String, Import>>,
     /// Per class: its name and its project ancestors' names.
@@ -119,8 +121,17 @@ impl<'t> Index<'t> {
     pub fn new(files: &'t [SourceFile]) -> Self {
         let mut classes = Vec::new();
         let mut module: HashMap<String, Vec<(usize, Node<'t>)>> = HashMap::new();
+        let mut returns: HashMap<String, Vec<(usize, Node<'t>)>> = HashMap::new();
         for (fi, file) in files.iter().enumerate() {
             let src = file.text.as_str();
+            for n in named_children(file.tree_root()) {
+                let def = if n.kind() == "decorated_definition" { n.child_by_field_name("definition") } else { Some(n) };
+                if let Some(def) = def.filter(|d| d.kind() == "function_definition")
+                    && let Some(ty) = def.child_by_field_name("return_type")
+                {
+                    returns.entry(name_of(def, src).to_string()).or_default().push((fi, ty));
+                }
+            }
             for a in assignments(file.tree_root()) {
                 if let (Some(l), Some(r)) = (a.child_by_field_name("left"), a.child_by_field_name("right"))
                     && l.kind() == "identifier"
@@ -150,7 +161,7 @@ impl<'t> Index<'t> {
             by_name.entry(c.name.clone()).or_default().push(i);
         }
         let imports = files.iter().map(|f| imports(f, files)).collect();
-        let mut ix = Index { files, classes, by_name, module, imports, families: Vec::new(), lineages: Vec::new() };
+        let mut ix = Index { files, classes, by_name, module, returns, imports, families: Vec::new(), lineages: Vec::new() };
         ix.families = (0..ix.classes.len()).map(|c| ix.ancestors(c)).collect();
         ix.lineages = (0..ix.classes.len()).map(|c| ix.resolved_ancestors(c)).collect();
         ix
@@ -256,6 +267,17 @@ impl<'t> Index<'t> {
             _ => return None,
         };
         string(pick.1, self.src(pick.0))
+    }
+
+    /// The class a module-level function says it returns (`def get(...) -> Order`),
+    /// for a function defined in one of `files`.
+    fn returned(&self, files: &[usize], name: &str) -> Option<usize> {
+        let mut found = self.returns.get(name)?.iter().filter(|(f, _)| files.contains(f)).filter_map(|&(f, ty)| {
+            let class = returned_class(text(ty, self.src(f)))?;
+            self.class(class, f).filter(|&c| !self.is_enum(c, 0))
+        });
+        let first = found.next()?;
+        found.all(|c| c == first).then_some(first)
     }
 
     /// The value assigned to `name` in a class body, else at module level.
@@ -868,7 +890,9 @@ impl Writes<'_, '_> {
         None
     }
 
-    /// The class a value is an instance of, when it says.
+    /// The class a value is an instance of, when it says: a constructor, a
+    /// queryset, or a project function annotated to return the class
+    /// (`get_order(...)`, `crud.get_order(...)` for `def get_order(...) -> Order`).
     fn made_from(&self, fi: usize, value: Node, func: Node) -> Option<usize> {
         let src = self.ix.src(fi);
         if value.kind() != "call" {
@@ -880,8 +904,22 @@ impl Writes<'_, '_> {
                 let first = named_children(value.child_by_field_name("arguments")?).into_iter().next()?;
                 self.ix.class(text(first, src), fi)
             }
-            "identifier" => self.ix.class(text(function, src), fi),
-            "attribute" => self.queryset(fi, function, func).map(|(m, _)| m),
+            "identifier" => {
+                let name = text(function, src);
+                self.ix.class(name, fi).or_else(|| {
+                    // Defined in this file, or imported by name.
+                    let mut files = vec![fi];
+                    files.extend(self.ix.imports[fi].get(name).map(|i| i.files.clone()).unwrap_or_default());
+                    self.ix.returned(&files, name)
+                })
+            }
+            "attribute" => self.queryset(fi, function, func).map(|(m, _)| m).or_else(|| {
+                // A function of an imported module.
+                let module = function.child_by_field_name("object").filter(|o| o.kind() == "identifier")?;
+                let name = function.child_by_field_name("attribute")?;
+                let import = self.ix.imports[fi].get(text(module, src))?;
+                self.ix.returned(&import.modules, text(name, src))
+            }),
             _ => None,
         }
     }
@@ -1306,6 +1344,27 @@ fn str_type(t: &str) -> bool {
     };
     let parts: Vec<&str> = parts.into_iter().filter(|p| *p != "None").collect();
     matches!(parts.as_slice(), ["str"])
+}
+
+/// The one class a return annotation names: `Order`, `"Order"`, `models.Order`,
+/// `Optional[Order]` or `Order | None`. Anything else (a list, a union of two
+/// classes, a builtin) names none.
+fn returned_class(t: &str) -> Option<&str> {
+    let t = t.trim().trim_matches('"').trim_matches('\'');
+    if let Some(inner) = t.strip_prefix("Optional[").and_then(|x| x.strip_suffix(']')) {
+        return returned_class(inner);
+    }
+    let parts: Vec<&str> = match t.strip_prefix("Union[").and_then(|x| x.strip_suffix(']')) {
+        Some(inner) => top_level(inner, ','),
+        None => top_level(t, '|'),
+    };
+    let parts: Vec<&str> = parts.into_iter().map(str::trim).filter(|p| *p != "None").collect();
+    match parts.as_slice() {
+        [one] if one.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') || one.contains('.') => {
+            one.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.').then_some(*one)
+        }
+        _ => None,
+    }
 }
 
 /// Split on a separator outside brackets.

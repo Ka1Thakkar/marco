@@ -2040,6 +2040,69 @@ def lookalike(job: Job):
 }
 
 #[test]
+fn python_objects_from_functions_that_return_a_model_are_written() {
+    let models = r#"
+from sqlalchemy import Column, Integer, String
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    status = Column(String(50), default="pending", nullable=False)
+"#;
+    let crud = r#"
+from typing import Optional
+from .models import Order
+
+def create_order(session, product_id) -> Order:
+    new_order = Order(product_id=product_id, status="confirmed")
+    session.add(new_order)
+    return new_order
+
+def get_order_by_id(order_id: int, session) -> Order:
+    return session.query(Order).filter(Order.id == order_id).first()
+
+def find(order_id, session) -> Optional["Order"]:
+    return None
+
+def recent(session) -> list[Order]:
+    return []
+
+def cancel_order(order_id: int, session) -> Order:
+    order = get_order_by_id(order_id, session)
+    order.status = "cancelled"
+    session.commit()
+    return order
+"#;
+    let services = r#"
+from order import crud
+from order.crud import find, recent
+
+def ship(order_id, session):
+    order = crud.get_order_by_id(order_id, session)
+    if order.status != "confirmed":
+        return
+    order.status = "shipped"
+
+def hold(order_id, session):
+    order = find(order_id, session)
+    order.status = "held"
+
+def archive(session):
+    orders = recent(session)
+    orders.status = "archived"
+"#;
+    let g = index_sources(&[("order/models.py", models), ("order/crud.py", crud), ("order/services.py", services)], &[]).unwrap();
+    let m = machine(&g, "Order.status");
+    let t: Vec<(&str, Vec<String>, Vec<String>)> = m.transitions.iter().map(|t| (t.trigger.as_str(), t.from.clone(), t.to.clone())).collect();
+    let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert!(t.contains(&("create_order", v(&[]), v(&["confirmed"]))), "{t:?}");
+    assert!(t.contains(&("cancel_order", v(&["*"]), v(&["cancelled"]))), "a function in the same file: {t:?}");
+    assert!(t.contains(&("ship", v(&["confirmed"]), v(&["shipped"]))), "a function of an imported module: {t:?}");
+    assert!(t.contains(&("hold", v(&["*"]), v(&["held"]))), "imported by name, Optional of a quoted class: {t:?}");
+    assert!(t.iter().all(|t| t.0 != "archive"), "a list of orders is not an order: {t:?}");
+}
+
+#[test]
 fn python_str_fields_written_from_a_closed_set_are_states() {
     let src = r#"
 from sqlalchemy import Column, String
