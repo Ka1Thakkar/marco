@@ -392,6 +392,43 @@ fn local_setter_with_sequence() {
 }
 
 #[test]
+fn a_returned_object_literal_is_built_not_moved() {
+    // Built and handed back: the guard on the source row says nothing about an
+    // earlier value of the object being returned, which has none.
+    let code = r#"
+        type Change = { operation: "upsert" | "tombstone"; id: string };
+        export function fromRow(row: { operation: string; id: string }): Change {
+            if (row.operation === "tombstone") return { operation: "tombstone", id: row.id };
+            return { operation: "upsert", id: row.id };
+        }
+        export function outgoing(deleted: boolean, id: string): Change {
+            let change: Change;
+            change = deleted ? { operation: "tombstone", id } : { operation: "upsert", id };
+            return change;
+        }
+        export const echo = (c: Change): Change => (c.operation === "upsert" ? { operation: "upsert", id: c.id } : c);
+        export function retire(store: Store, c: Change) {
+            if (c.operation === "upsert") store.put(c.id, { operation: "tombstone", id: c.id });
+        }
+    "#;
+    let g = index_sources(&[("change.ts", code)], &[]).unwrap();
+    let m = machine(&g, "Change.operation");
+    let by = |trigger: &str| m.transitions.iter().filter(|t| t.trigger == trigger).collect::<Vec<_>>();
+    for trigger in ["fromRow", "outgoing", "echo"] {
+        let ts = by(trigger);
+        assert!(!ts.is_empty(), "{trigger}");
+        for t in ts {
+            assert!(t.initial && t.from.is_empty(), "{trigger}: {:?} -> {:?}", t.from, t.to);
+        }
+    }
+    // Handed to a call that may store it over an earlier value: still a move.
+    let retire = by("retire");
+    assert_eq!(retire.len(), 1);
+    assert!(!retire[0].initial);
+    assert_eq!(retire[0].from, vec!["upsert"]);
+}
+
+#[test]
 fn mermaid_export() {
     let code = r#"
         type S = { status: "idle" | "busy" };
