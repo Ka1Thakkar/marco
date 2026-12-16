@@ -115,6 +115,7 @@ Totals per engine change, same goldens and pinned commits. P is precision, R is 
 
 | Narrower argument validators, and `args.x ?? "fallback"` (2026-12-10) | 72.22% / 65.00% | 78.57% / 84.62% | 80.00% | 85.71% |
 | A patch's table from a `Doc<"t">` parameter (2026-12-10) | 73.68% / 70.00% | 80.00% / 92.31% | 80.00% | 85.71% |
+| A returned object literal is built, not moved (2026-12-16) | 84.21% / 80.00% | 85.71% / 92.31% | 93.33% | 85.71% |
 
 The shorthand row comes from `{ role }` in an object written to the database. It names a local, so marco reads it as a write of that field. When the local is a `const` declared earlier in the same function (`const role = args.role ?? "owner"`), its initializer is the written value: the argument's validator plus the fallback. Triggers rise too: leaflogue from 54.55% / 48.00% to 60.00% / 60.00%, and libredex from 71.43% / 52.63% to 76.47% / 68.42%. The other goldens are unchanged.
 
@@ -126,6 +127,8 @@ The validator row has two parts:
 Triggers rise to 64.00% / 64.00% on leaflogue and 82.35% / 73.68% on libredex. The other goldens are unchanged.
 
 **Typed patch targets.** `ctx.db.patch(current._id, ..)` where `current` is a parameter typed `Doc<"notes">` or `DocumentByName<DataModel, "notes">` now patches `notes`, as a `current` loaded by `ctx.db.query("notes")` in the same function already did. This finds `applySyncedNote`'s edit path. Triggers reach 65.38% / 68.00% on leaflogue and 83.33% / 78.95% on libredex.
+
+**Returned object literals.** An object literal that a function returns, directly, from an arrow body or as a ternary branch, or assigns to a local declared in that function (`let change: SyncedChange; change = deleted ? { operation: "tombstone", … } : { operation: "upsert", … }`), is a value being built. It has no earlier value, so its fields are initial states (`[]`), not moves from whatever an earlier guard tested. Before this, leaflogue's `SyncOperation` read about 45 such literals in `resolveSyncedState`, `syncedChangeFromState` and `#resolveOutgoingChange` as `* → upsert` or `tombstone → tombstone`. An object passed to a call is unchanged: the callee may store it over an earlier value, as OpenCode's `SessionStatus.set(id, { type: "busy" })` does, and treating those as built too cut OpenCode's transitions from 66.67% / 80.00% to 20.00% / 20.00%. Leaflogue triggers rise to 73.08% / 76.00%; libredex triggers are unchanged. The two leaflogue extras left on `SyncOperation` are objects passed to `preserveSyncConflict`. libredex's rise is `createBook`'s returned response (`status: "unread" as const`): it was an extra `* → unread` and is now `[] → unread`. The golden excludes response projections, so this is not a correct find; it only collapses into the same pair as the insert just above it, the same trigger, which pairs are scored by. actual, medusa, trigger, opencode, pg-boss, customers-orders, ftgo, multi-framework-microservices, healthchecks, pgqueuer and wagtail are unchanged.
 
 Public corpus baseline at `dc1ab60` (2026-12-09); details, pins and reproduction
 commands are in [Public corpus baseline](#public-corpus-baseline-2026-12-09).
@@ -520,6 +523,21 @@ The first run found no machine. A `str` field becomes a state only with a write 
 | multi-framework-microservices | 100.00% / 100.00% | 50.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
 
 The extra initial state is the declared default `pending`, which no code path writes. healthchecks, pgqueuer and wagtail, the other Python goldens, score the same before and after.
+
+### M1 exit check, 2026-12-16
+
+M1 asks each of five goldens to reach the default gates (states 100%, transitions at least 80% precision and 70% recall). With returned object literals read as built values, all five pass:
+
+| Golden | States P / R | Initial P / R | Transitions P / R | Triggers P / R |
+| --- | --- | --- | --- | --- |
+| leaflogue | 100.00% / 100.00% | 100.00% / 93.33% | 84.21% / 80.00% | 73.08% / 76.00% |
+| libredex | 100.00% / 100.00% | 100.00% / 85.71% | 85.71% / 92.31% | 83.33% / 78.95% |
+| customers-orders | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| ftgo | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| multi-framework-microservices | 100.00% / 100.00% | 50.00% / 100.00% | 100.00% / 100.00% | 100.00% / 100.00% |
+| All five, pooled | 100.00% / 100.00% | 96.88% / 91.18% | 91.53% / 91.53% | 86.11% / 86.11% |
+
+Before that change leaflogue failed at 73.68% transition precision, so the rule was built after the golden showed the gap and is not an independent test of it. Leaflogue's misses left are `SyncStatus.state` writes across the desktop IPC boundary and `mapOutboxEntry`'s copy of a stored operation; its extras are two conflict records passed to `preserveSyncConflict`.
 
 ## Baseline, 2026-12-08
 

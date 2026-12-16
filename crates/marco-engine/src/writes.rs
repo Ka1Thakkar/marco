@@ -71,6 +71,55 @@ pub(crate) fn is_initializer(node: Node) -> bool {
     false
 }
 
+/// True when the object literal holding this write is a value the function builds
+/// and hands back: returned (directly, from an arrow body, or as a ternary branch),
+/// or assigned to a local declared in the same function (`let change: T; change =
+/// cond ? { ... } : { ... }`). An object passed to a call is not: the callee may
+/// store it over an earlier value (`setStatus(id, { type: "busy" })`).
+fn is_built_value(write_node: Node, src: &str) -> bool {
+    let Some(mut cur) = write_node.parent().filter(|o| o.kind() == "object") else { return false };
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" => cur = parent,
+            "ternary_expression" if parent.child_by_field_name("condition").map(|c| c.id()) != Some(cur.id()) => cur = parent,
+            "return_statement" => return true,
+            "arrow_function" => return parent.child_by_field_name("body").map(|b| b.id()) == Some(cur.id()),
+            "assignment_expression" => {
+                let Some(left) = parent.child_by_field_name("left").filter(|l| l.kind() == "identifier") else { return false };
+                return parent.child_by_field_name("right").map(|r| r.id()) == Some(cur.id()) && declared_in_function(parent, text(left, src), src);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// True when `name` is declared by a `let`/`var`/`const` in the function that holds `at`,
+/// outside any nested function.
+fn declared_in_function(at: Node, name: &str, src: &str) -> bool {
+    let mut f = at.parent();
+    while let Some(x) = f.filter(|x| !is_function_kind(x.kind())) {
+        f = x.parent();
+    }
+    let Some(body) = f.and_then(|f| f.child_by_field_name("body")) else { return false };
+    let mut found = false;
+    walk_skipping_functions(body, &mut |n| {
+        if n.kind() == "variable_declarator" && n.child_by_field_name("name").is_some_and(|v| v.kind() == "identifier" && text(v, src) == name) {
+            found = true;
+        }
+    });
+    found
+}
+
+fn walk_skipping_functions<'t>(node: Node<'t>, f: &mut impl FnMut(Node<'t>)) {
+    f(node);
+    for c in children(node) {
+        if !is_function_kind(c.kind()) {
+            walk_skipping_functions(c, f);
+        }
+    }
+}
+
 /// True when a call is given a function anywhere in its arguments.
 fn wraps_function(call: Node) -> bool {
     fn any(n: Node) -> bool {
@@ -1132,7 +1181,9 @@ pub(crate) fn collect_writes(
         for a in &attributed {
             let raw = &raws[a.raw];
             let d = &mut domains[a.domain];
-            let initial = a.kind == WriteKind::Create;
+            // A value built and returned (`return { operation: "tombstone", ... }`) has no
+            // earlier holder: like a new record, it starts in the values it is given.
+            let initial = a.kind == WriteKind::Create || (a.kind == WriteKind::Produce && is_built_value(raw.node, src));
 
             let mut allowed: Option<BTreeSet<String>> = None;
             let mut excludes_self_loop = false;
