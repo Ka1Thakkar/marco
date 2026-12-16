@@ -10,6 +10,7 @@
 //! window showing the folder is minimized or hidden.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -218,6 +219,11 @@ impl Watching {
         if self.building.get(&start.root) == Some(&start.ticket) {
             self.building.remove(&start.root);
         }
+        // A watcher that lost its folder while it was built has already put a
+        // poller in its place; the finished build must not cover it up.
+        if self.slots.get(&start.root).is_some_and(|s| s.ticket == start.ticket && !matches!(s.status, Status::Pending)) {
+            return false;
+        }
         self.replace(&start.root, start.ticket, built)
     }
     /// Puts `built` in place of the watcher `ticket` made for `root`, if it is
@@ -315,7 +321,8 @@ pub struct Report {
 /// Watches with the system's notifications; where the system refuses (most
 /// often Linux out of inotify watches), checks the folder on a timer instead
 /// and says so. A watcher that runs out of watches later, as folders are
-/// added, is swapped for the timer the same way.
+/// added, or whose folder is moved or deleted, is swapped for the timer the
+/// same way.
 fn build(app: AppHandle, start: &Start) -> Built {
     let (root, ticket) = (start.root.clone(), start.ticket);
     let started = SystemTime::now();
@@ -323,7 +330,7 @@ fn build(app: AppHandle, start: &Start) -> Built {
     let (a, b) = (app.clone(), app.clone());
     let on_change = move || changed(&a, &name);
     let r = root.clone();
-    let on_full = move |e: notify::Error| {
+    let on_lost = move |e: notify::Error| {
         let built = fallback(b.clone(), &r, SystemTime::now(), why(&e));
         let report = {
             let state = b.state::<Mutex<Watching>>();
@@ -335,7 +342,7 @@ fn build(app: AppHandle, start: &Start) -> Built {
             let _ = b.emit("watch-status", report);
         }
     };
-    match native(&root, on_change, on_full) {
+    match native(&root, on_change, on_lost) {
         Ok(handle) => Built { edited: snapshot(&root, |_| {}).edited_since(started), ..Built::new(handle, Status::Watching) },
         Err(e) => fallback(app, &root, started, why(&e)),
     }
@@ -436,10 +443,15 @@ const PASSES: usize = 4;
 impl Folders {
     /// Watches folders that appeared and drops the ones that are gone or now
     /// ignored. How many it added or dropped. A folder deleted or unreadable
-    /// meanwhile is skipped; running out of system watches stops it.
+    /// meanwhile is skipped; running out of system watches stops it, and so
+    /// does a root that was moved, deleted or can't be watched.
     fn reconcile(&mut self, mut add: impl FnMut(&Path) -> notify::Result<()>, mut drop: impl FnMut(&Path)) -> notify::Result<usize> {
         let mut moved = 0;
         for _ in 0..PASSES {
+            if !self.root.is_dir() {
+                let lost = std::io::Error::new(std::io::ErrorKind::NotFound, "the folder was moved or deleted");
+                return Err(notify::Error::io(lost));
+            }
             let mut want = BTreeSet::new();
             walk(&self.root, |p, dir| {
                 if dir {
@@ -461,7 +473,7 @@ impl Folders {
                         self.watched.insert(dir);
                         pass += 1;
                     }
-                    Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => return Err(e),
+                    Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) || dir == self.root => return Err(e),
                     // Gone, or not ours to read: nothing to watch there.
                     Err(_) => {}
                 }
@@ -473,15 +485,27 @@ impl Folders {
         }
         Ok(moved)
     }
-    /// Forgets watches the system dropped: folders under a path removed or
-    /// renamed away. A folder made again at the same path is watched anew.
-    /// Whether any were dropped.
-    fn forget(&mut self, gone: &[PathBuf]) -> bool {
-        let before = self.watched.len();
+    /// Drops the watches on folders under a path removed or renamed away,
+    /// with `drop`: a deleted folder's watch is already gone, but a renamed
+    /// one still holds a system watch. A folder made again at the same path
+    /// is watched anew. Whether any were dropped.
+    fn forget(&mut self, gone: &[PathBuf], mut drop: impl FnMut(&Path)) -> bool {
+        let mut stale = Vec::new();
         for g in gone {
-            self.watched.retain(|w| !w.starts_with(g));
+            // Paths sort by component, so a folder and everything under it
+            // are one run of the set: a branch switch that deletes thousands
+            // of files costs a lookup each, not a pass over every watch.
+            let under = self.watched.range::<Path, _>((Bound::Included(g.as_path()), Bound::Unbounded));
+            stale.extend(under.take_while(|w| w.starts_with(g)).cloned());
         }
-        self.watched.len() != before
+        let mut forgot = false;
+        for w in stale {
+            if self.watched.remove(&w) {
+                drop(&w);
+                forgot = true;
+            }
+        }
+        forgot
     }
 }
 
@@ -567,13 +591,14 @@ impl Native {
     /// changed in a way the engine may see.
     fn update(&mut self, batch: &Batch) -> notify::Result<bool> {
         let Some(folders) = &mut self.folders else { return Ok(false) };
-        let forgot = if batch.rescan {
-            folders.watched.clear();
-            true
-        } else {
-            folders.forget(&batch.gone)
-        };
-        if !(forgot || batch.made || batch.ignores) {
+        // Lost events could hide anything: start every watch again.
+        let everything = [folders.root.clone()];
+        let gone = if batch.rescan { &everything[..] } else { &batch.gone };
+        let watcher = &mut self.watcher;
+        let forgot = folders.forget(gone, |dir| {
+            let _ = watcher.unwatch(dir);
+        });
+        if !(forgot || batch.rescan || batch.made || batch.ignores) {
             return Ok(false);
         }
         Ok(self.reconcile()? > 0)
@@ -581,12 +606,13 @@ impl Native {
 }
 
 /// Watches `root` with the system's notifications. `on_change` runs after
-/// each burst of changes worth an index; `on_full` once, if the system runs
-/// out of watches as folders are added, after which this watcher stops.
+/// each burst of changes worth an index; `on_lost` once, if the system runs
+/// out of watches as folders are added or the root itself is moved, deleted
+/// or can't be watched, after which this watcher stops.
 fn native(
     root: &Path,
     on_change: impl Fn() + Send + 'static,
-    on_full: impl FnOnce(notify::Error) + Send + 'static,
+    on_lost: impl FnOnce(notify::Error) + Send + 'static,
 ) -> notify::Result<Arc<Mutex<Native>>> {
     let (tx, rx) = mpsc::channel::<Batch>();
     let mut ignores = Ignores::new(root);
@@ -631,12 +657,14 @@ fn native(
                 let updated = native.lock().unwrap_or_else(|e| e.into_inner()).update(&batch);
                 match updated {
                     Ok(moved) => reindex |= moved,
-                    Err(e) if matches!(e.kind, ErrorKind::MaxFilesWatch) => {
+                    // Only running out of watches or losing the root fails a
+                    // reconcile; either way, polling takes over.
+                    Err(e) => {
+                        eprintln!("Live updates for {name} fall back to polling: {e}");
                         drop(native);
-                        on_full(e);
+                        on_lost(e);
                         return;
                     }
-                    Err(e) => eprintln!("Could not watch new folders in {name}: {e}"),
                 }
             }
             if reindex {
@@ -1042,12 +1070,69 @@ mod tests {
     fn a_folder_the_system_stopped_watching_is_watched_again() {
         let root = project("forget");
         let (mut f, _) = folders(&root);
-        assert!(!f.forget(&[root.join("src/orders/orders.ts")]), "a file had no watch");
-        assert!(f.forget(&[root.join("src")]));
+        assert!(!f.forget(&[root.join("src/orders/orders.ts")], |_| panic!("a file had no watch")));
+        let mut unwatched = BTreeSet::new();
+        assert!(f.forget(&[root.join("src")], |d| {
+            unwatched.insert(d.to_path_buf());
+        }));
+        assert_eq!(rel(&root, &unwatched), ["src", "src/orders"].map(String::from).into(), "a renamed folder's watch is released");
         let (added, dropped) = diff(&mut f);
         assert_eq!(rel(&root, &added), ["src", "src/orders"].map(String::from).into());
         assert!(dropped.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_folder_drops_only_what_is_under_it() {
+        let names = ["/r", "/r/src", "/r/src/a", "/r/src/a/b", "/r/src-old", "/r/src.d", "/r/srcs", "/r/web"];
+        let mut f = Folders { root: "/r".into(), watched: names.iter().map(PathBuf::from).collect() };
+        // A branch switch: thousands of files gone, most of them never watched.
+        let mut gone: Vec<PathBuf> = (0..20_000).map(|i| PathBuf::from(format!("/r/web/f{i}.ts"))).collect();
+        gone.push("/r/src".into());
+        let mut dropped = Vec::new();
+        assert!(f.forget(&gone, |d| dropped.push(d.to_path_buf())));
+        assert_eq!(dropped, ["/r/src", "/r/src/a", "/r/src/a/b"].map(PathBuf::from));
+        assert_eq!(f.watched, ["/r", "/r/src-old", "/r/src.d", "/r/srcs", "/r/web"].iter().map(PathBuf::from).collect());
+    }
+
+    #[test]
+    fn a_root_that_is_gone_or_cannot_be_watched_stops_the_reconcile() {
+        let root = project("lost");
+        let mut f = Folders { root: root.clone(), watched: BTreeSet::new() };
+        let refused = f.reconcile(|d| if d == root { Err(notify::Error::io(std::io::ErrorKind::PermissionDenied.into())) } else { Ok(()) }, |_| {});
+        assert!(refused.is_err(), "an unwatched root is not reported as watched");
+        let (mut f, _) = folders(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(f.reconcile(|_| Ok(()), |_| {}).is_err(), "a root moved away is no longer watched");
+    }
+
+    #[test]
+    fn a_poller_put_in_while_the_watcher_was_built_is_kept() {
+        let mut w = Watching::default();
+        let (_, start) = w.subscribe("a", Path::new("/a"));
+        let start = start.unwrap();
+        // The system ran out of watches before the build finished.
+        assert!(w.replace(Path::new("/a"), start.ticket, built(Status::Polling("full".into()))));
+        assert!(!w.finish(start, built(Status::Watching)), "the dead watcher is not installed");
+        assert_eq!(w.status(Path::new("/a")), Some(Status::Polling("full".into())));
+        assert!(w.building.is_empty());
+    }
+
+    /// Moving the project folder while it is open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moving_the_root_hands_over_to_polling() {
+        let root = project("moved");
+        let away = root.with_extension("away");
+        let _ = std::fs::remove_dir_all(&away);
+        let (tx, lost) = mpsc::channel();
+        let native = native(&root, || {}, move |e| tx.send(e.to_string()).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::rename(&root, &away).unwrap();
+        let why = lost.recv_timeout(Duration::from_secs(5)).expect("the watcher noticed its folder left");
+        assert!(why.contains("moved or deleted"), "{why}");
+        drop(native);
+        std::fs::remove_dir_all(&away).unwrap();
     }
 
     #[test]
@@ -1100,7 +1185,7 @@ mod tests {
         let save = read(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)), &["src/orders/.orders.ts.swp", "src/orders/orders.ts"]);
         assert!(!save.made && save.relevant);
         let (mut f, _) = folders(&root);
-        assert!(!f.forget(&save.gone), "a file rename drops no watch");
+        assert!(!f.forget(&save.gone, |_| {}), "a file rename drops no watch");
         for file in [".gitignore", "web/.ignore", ".git/info/exclude"] {
             assert!(read(EventKind::Modify(ModifyKind::Any), &[file]).ignores, "{file}");
         }
