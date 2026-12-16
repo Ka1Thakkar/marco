@@ -26,9 +26,9 @@ Stable stays a draft. Review the workflow, checksums, provenance and platform in
 
 ## Failures and validation
 
-Failed release builds leave an incomplete draft. A later beta uses another number. To retry a stable version, inspect and remove its failed draft first; if a tag already exists, investigate it before taking any action. The workflow refuses to overwrite a release or existing tag.
+Failed release builds leave an incomplete draft. A later beta uses another number, which is why the beta plan job needs `contents: write`: GitHub lists drafts only to tokens that can push. To retry a stable version, inspect and remove its failed draft first; if a tag already exists, investigate it before taking any action. The workflow refuses to overwrite a release or existing tag.
 
-`Quality` validates pull requests, branch pushes and version-tag pushes on Linux and macOS. Since release tags point to unstamped source commits, tag validation stamps that tag's version locally before checking the version contract. It never publishes. The quality gate includes format, clippy and workspace tests.
+`Quality` validates pull requests, branch pushes and version-tag pushes on Linux, macOS and Windows. Since release tags point to unstamped source commits, tag validation stamps that tag's version locally before checking the version contract. It never publishes. The quality gate includes format, clippy and workspace tests.
 
 For local release-script checks:
 
