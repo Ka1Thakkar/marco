@@ -65,7 +65,8 @@ struct Endpoint {
     protocol: &'static str,
     location: Location,
     attrs: BTreeMap<String, Value>,
-    handler: Option<Handler>,
+    /// One per declaration: an HTTP route several services declare has each one's handler.
+    handlers: Vec<Handler>,
 }
 
 struct Request {
@@ -77,11 +78,12 @@ struct Request {
     confidence: Confidence,
 }
 
-/// An HTTP route a server declares.
+/// An HTTP route a server declares, and where.
 struct Route {
     method: String,
     path: Vec<String>,
     endpoint: String,
+    at: Location,
 }
 
 #[derive(Default)]
@@ -145,7 +147,14 @@ fn endpoint(
     handler: Option<Handler>,
 ) -> String {
     let id = format!("endpoint:{protocol}:{key}");
-    links.endpoints.entry(id.clone()).or_insert(Endpoint { id: id.clone(), name, protocol, location, attrs, handler });
+    match links.endpoints.get_mut(&id) {
+        // The same route in another service (or file) keeps its own handler.
+        Some(e) if protocol == "http" => e.handlers.extend(handler),
+        Some(_) => {}
+        None => {
+            links.endpoints.insert(id.clone(), Endpoint { id: id.clone(), name, protocol, location, attrs, handlers: handler.into_iter().collect() });
+        }
+    }
     id
 }
 
@@ -191,6 +200,63 @@ fn import_sources(file: &SourceFile) -> HashMap<String, String> {
             }
         }
     }
+    // CommonJS: `const routes = require("./routes")`, `const { Router } = require("express")`.
+    for decl in named_children(file.tree_root()).into_iter().filter(|n| matches!(n.kind(), "lexical_declaration" | "variable_declaration")) {
+        for d in named_children(decl).into_iter().filter(|d| d.kind() == "variable_declarator") {
+            let (Some(name), Some(value)) = (d.child_by_field_name("name"), d.child_by_field_name("value")) else { continue };
+            let Some(module) = required(value, src) else { continue };
+            let names = match name.kind() {
+                "identifier" => vec![name],
+                "object_pattern" => named_children(name)
+                    .into_iter()
+                    .filter_map(|p| match p.kind() {
+                        "shorthand_property_identifier_pattern" => Some(p),
+                        "pair_pattern" => p.child_by_field_name("value"),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for n in names {
+                out.entry(text(n, src).to_string()).or_insert_with(|| module.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The module a `require("module")` call loads.
+fn required(n: Node, src: &str) -> Option<String> {
+    let n = unwrap_expr(n);
+    if n.kind() != "call_expression" || crate::syntax::callee(n).is_none_or(|f| text(f, src) != "require") {
+        return None;
+    }
+    args(n).first().and_then(|a| string_value(*a, src))
+}
+
+/// Names a file binds to an Express app or router: `const app = express()`,
+/// `const router = express.Router()`, `Router()`.
+fn express_routers(file: &SourceFile) -> BTreeSet<String> {
+    let src = file.text.as_str();
+    let mut out = BTreeSet::new();
+    if !src.contains("express") && !src.contains("Router") {
+        return out;
+    }
+    walk(file.tree_root(), &mut |n| {
+        if n.kind() == "variable_declarator"
+            && let (Some(name), Some(value)) = (n.child_by_field_name("name"), n.child_by_field_name("value"))
+            && name.kind() == "identifier"
+        {
+            let v: String = text(unwrap_expr(value), src).chars().filter(|c| !c.is_whitespace()).collect();
+            let callee = v.split('(').next().unwrap_or("");
+            if matches!(callee, "express" | "express.Router" | "Router")
+                || v.starts_with("require(\"express\").Router(")
+                || v.starts_with("require('express').Router(")
+            {
+                out.insert(text(name, src).to_string());
+            }
+        }
+    });
     out
 }
 
@@ -362,6 +428,10 @@ fn client_path(url: &str) -> Option<Vec<String>> {
         rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
     }
     let rest = rest.split(['?', '#']).next().unwrap_or("");
+    // A URL that is only an unknown value (`{?}`, `{base}`) names no path at all.
+    if !rest.contains('/') {
+        return None;
+    }
     let mut parts = segments(rest);
     if !rest.starts_with('/') {
         // `{base}/books`: only an unresolved base may come before the first slash.
@@ -424,13 +494,14 @@ fn add_route(links: &mut Links, method: &str, path: &str, location: Location, ha
     let method = if method == "ALL" { "*".to_string() } else { method };
     let route = format!("{method} {path}");
     let attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
-    let id = endpoint(links, "http", &route, route.clone(), location, attrs, handler);
-    links.routes.push(Route { method, path: segments(path), endpoint: id });
+    let id = endpoint(links, "http", &route, route.clone(), location.clone(), attrs, handler);
+    links.routes.push(Route { method, path: segments(path), endpoint: id, at: location });
 }
 
 /// Express-style routers (Express, Fastify, Hono, Koa Router): `app.get("/x", handler)`,
 /// with prefixes from `app.use("/api", router)`. A route must name a handler
-/// function, which tells it apart from a client call such as `axios.get("/x", config)`.
+/// function, which tells it apart from a client call such as `axios.get("/x", config)`,
+/// or be registered on an Express app or router.
 fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
     // Prefixes: a router mounted from another module applies to every route in
     // that module; a local router only to routes registered on its own name.
@@ -469,6 +540,7 @@ fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: 
 
     for (fi, file) in files.iter().enumerate() {
         let src = file.text.as_str();
+        let routers = express_routers(file);
         let mut found: Vec<(String, String, Node, Option<Handler>, &'static str)> = Vec::new();
         for &n in &nodes[fi].calls {
             if n.kind() != "call_expression" {
@@ -491,10 +563,16 @@ fn http_routes(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: 
                 continue;
             }
             let Some(path) = string_value(a[0], src).filter(|p| p.starts_with('/')) else { continue };
-            let Some(handler) = handler_of(fi, *a.last().unwrap(), calls) else { continue };
             let name = text(receiver, src);
+            // A handler that cannot be followed (a CommonJS module's export) still
+            // makes a route when the receiver is an Express app or router.
+            let last = *a.last().unwrap();
+            let handler = handler_of(fi, last, calls);
+            if handler.is_none() && !(matches!(unwrap_expr(last).kind(), "identifier" | "member_expression") && routers.contains(name)) {
+                continue;
+            }
             let prefix = local_prefix.get(&(fi, name.to_string())).cloned().unwrap_or_default();
-            found.push((method.to_string(), format!("{}{path}", prefix.trim_end_matches('/')), n, Some(handler), "router"));
+            found.push((method.to_string(), format!("{}{path}", prefix.trim_end_matches('/')), n, handler, "router"));
         }
         let base = prefix_of(fi);
         for (method, path, call, handler, framework) in found {
@@ -747,7 +825,7 @@ fn remix(files: &[SourceFile], nodes: &[Nodes], links: &mut Links, entries: &mut
             if url == "{?}" || !url.starts_with('/') {
                 continue;
             }
-            let Some((r, certain)) = best_route(&links.routes, &method, &url) else { continue };
+            let Some((r, certain)) = best_route(links.routes.iter(), &method, &url, false) else { continue };
             let endpoint = r.endpoint.clone();
             links.requests.push(Request {
                 file: fi,
@@ -1036,10 +1114,10 @@ pub(crate) fn append(
     mut links: Links,
     other: &[&crate::lang::HttpRoute],
     declared: &BTreeSet<&str>,
-) {
+) -> Routes {
     // Routes other languages declare take clients too.
     for r in other {
-        links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone() });
+        links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone(), at: r.location.clone() });
     }
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut entries: HashMap<usize, BTreeMap<Range, String>> = HashMap::new();
@@ -1068,32 +1146,35 @@ pub(crate) fn append(
                 provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "declared by the server side"),
             },
         );
-        let target = match &e.handler {
-            Some(Handler::Code { file, at }) => owner_at(*file, *at),
-            None => None,
-        };
-        let Some((id, name, location, kind)) = target else { continue };
-        add_node(
-            graph,
-            &mut ids,
-            GraphNode {
-                id: id.clone(),
-                kind,
-                name,
-                locations: vec![location.clone()],
+        let mut served = BTreeSet::new();
+        for Handler::Code { file, at } in &e.handlers {
+            let Some((id, name, location, kind)) = owner_at(*file, *at) else { continue };
+            // Two declarations with one handler serve it once.
+            if !served.insert(id.clone()) {
+                continue;
+            }
+            add_node(
+                graph,
+                &mut ids,
+                GraphNode {
+                    id: id.clone(),
+                    kind,
+                    name,
+                    locations: vec![location.clone()],
+                    attrs: BTreeMap::new(),
+                    provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "found in syntax"),
+                },
+            );
+            graph.edges.push(Edge {
+                id: format!("serves:{}->{id}", e.id),
+                kind: EdgeKind::Serves,
+                from: e.id.clone(),
+                to: id,
+                locations: vec![location],
                 attrs: BTreeMap::new(),
-                provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "found in syntax"),
-            },
-        );
-        graph.edges.push(Edge {
-            id: format!("serves:{}->{id}", e.id),
-            kind: EdgeKind::Serves,
-            from: e.id.clone(),
-            to: id,
-            locations: vec![location],
-            attrs: BTreeMap::new(),
-            provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "the server registers this function for the endpoint"),
-        });
+                provenance: provenance(format!("links/{}", e.protocol), Confidence::High, "the server registers this function for the endpoint"),
+            });
+        }
     }
 
     let mut seen = BTreeSet::new();
@@ -1129,10 +1210,13 @@ pub(crate) fn append(
         });
     }
 
-    link_http_calls(graph, &links.routes);
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
     graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+    Routes(links.routes)
 }
+
+/// The HTTP routes servers declare, in every language, for clients to be matched to.
+pub(crate) struct Routes(Vec<Route>);
 
 /// A URL with a literal host (`https://api.example.com/books`) may be another
 /// service's API; a local or unresolved one (`{API_URL}`, `localhost`) is ours.
@@ -1144,13 +1228,14 @@ fn names_host(url: &str) -> bool {
 }
 
 /// The one route a client call fits best (the most literal segments in common;
-/// ties are left alone), and whether the fit is certain.
-fn best_route<'r>(routes: &'r [Route], method: &str, url: &str) -> Option<(&'r Route, bool)> {
+/// ties are left alone), and whether the fit is certain. `host_known` says the
+/// URL's host was resolved to the service the routes belong to.
+fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &str, host_known: bool) -> Option<(&'r Route, bool)> {
     let path = client_path(url)?;
     let mut best: Vec<(usize, bool, &Route)> = Vec::new();
     let accepts =
         |r: &Route| r.method == "*" || method == "{?}" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD");
-    for r in routes.iter().filter(|r| accepts(r)) {
+    for r in routes.filter(|r| accepts(r)) {
         if let Some((exact, certain)) = fit(&r.path, &path) {
             match best.first().map(|b| b.0) {
                 Some(e) if e > exact => {}
@@ -1159,43 +1244,165 @@ fn best_route<'r>(routes: &'r [Route], method: &str, url: &str) -> Option<(&'r R
             }
         }
     }
-    match best.as_slice() {
-        [(_, certain, r)] => Some((r, *certain && method != "{?}" && !names_host(url))),
-        _ => None,
+    // The same route declared twice (two files, or nested layouts) is still one match.
+    let first = best.first()?;
+    if best.iter().any(|b| b.2.endpoint != first.2.endpoint) {
+        return None;
     }
+    let certain = best.iter().all(|b| b.1);
+    Some((first.2, certain && method != "{?}" && (host_known || !names_host(url))))
 }
 
-/// Point each client HTTP call at the declared route it fits, preferring the
-/// route with the most literal segments in common; ties are left alone.
-fn link_http_calls(graph: &mut Graph, routes: &[Route]) {
-    if routes.is_empty() {
-        return;
-    }
-    let route_ids: BTreeSet<&str> = routes.iter().map(|r| r.endpoint.as_str()).collect();
-    let mut moved: HashMap<String, (String, bool)> = HashMap::new();
-    for n in graph.nodes.iter().filter(|n| n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:") && !route_ids.contains(n.id.as_str())) {
-        let (Some(method), Some(url)) = (n.attrs.get("method").and_then(|m| m.as_str()), n.attrs.get("url").and_then(|u| u.as_str())) else {
-            continue;
-        };
-        if let Some((r, certain)) = best_route(routes, method, url) {
-            moved.insert(n.id.clone(), (r.endpoint.clone(), certain));
+/// A route several services declare (`GET /health` in each) becomes one
+/// endpoint per service, `endpoint:http:{service}:GET /health`, so each keeps
+/// its own handler and clients can be matched to the service they call. Which
+/// service a declaration belongs to comes from where its handler is.
+pub(crate) fn split_shared_routes(graph: &mut Graph, routes: &mut Routes, services: &crate::services::Services) {
+    let mut declared: BTreeMap<String, BTreeMap<usize, Vec<Location>>> = BTreeMap::new();
+    for r in &routes.0 {
+        if let Some(s) = services.owner(&r.at.file) {
+            declared.entry(r.endpoint.clone()).or_default().entry(s).or_default().push(r.at.clone());
         }
     }
-    if moved.is_empty() {
+    for (id, by_service) in declared {
+        let Some(rest) = id.strip_prefix("endpoint:http:") else { continue };
+        if by_service.len() < 2 {
+            continue;
+        }
+        let Some(node) = graph.nodes.iter().find(|n| n.id == id).cloned() else { continue };
+        let mut made = Vec::new();
+        for (s, locations) in &by_service {
+            let name = &services.list[*s].name;
+            let split = format!("endpoint:http:{name}:{rest}");
+            let mut n = node.clone();
+            n.id = split.clone();
+            n.name = format!("{} ({name})", node.name);
+            n.attrs.insert("service".into(), json!(name));
+            n.locations = locations.clone();
+            // Each handler serves the declaration in its own service.
+            for e in graph.edges.iter_mut().filter(|e| e.kind == EdgeKind::Serves && e.from == id) {
+                if e.locations.first().and_then(|l| services.owner(&l.file)) == Some(*s) {
+                    e.from = split.clone();
+                    e.id = format!("serves:{split}->{}", e.to);
+                }
+            }
+            for r in routes.0.iter_mut().filter(|r| r.endpoint == id && services.owner(&r.at.file) == Some(*s)) {
+                r.endpoint = split.clone();
+            }
+            made.push(n);
+        }
+        // Declarations outside every service, and handlers elsewhere, stay on the shared node.
+        if !graph.edges.iter().any(|e| e.from == id || e.to == id) && !routes.0.iter().any(|r| r.endpoint == id) {
+            graph.nodes.retain(|n| n.id != id);
+        }
+        graph.nodes.extend(made);
+    }
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// What one way of reading a client URL leads to.
+struct Reading<'r> {
+    url: String,
+    via: Vec<(String, crate::services::Setting)>,
+    /// The service the host names, and whether by name (not just a localhost port).
+    target: Option<(String, bool)>,
+    route: Option<(&'r Route, bool)>,
+}
+
+/// Point each client HTTP call at the declared route it fits. When the URL's
+/// host is set in configuration (`{env:PRODUCT_URL}` is
+/// `http://product_service:8008` for the caller's service), only routes of the
+/// service that host names are candidates; otherwise every route is, and the
+/// one with the most literal segments in common wins. Ties are left alone. A
+/// call whose host names a service but fits none of its routes keeps its URL
+/// and records the service it calls.
+pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &crate::services::Services) {
+    let routes = &routes.0;
+    let route_ids: BTreeSet<&str> = routes.iter().map(|r| r.endpoint.as_str()).collect();
+    let clients: HashMap<String, (String, String)> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:") && !route_ids.contains(n.id.as_str()))
+        .filter_map(|n| Some((n.id.clone(), (n.attrs.get("method")?.as_str()?.to_string(), n.attrs.get("url")?.as_str()?.to_string()))))
+        .collect();
+    if clients.is_empty() {
         return;
     }
-    for e in graph.edges.iter_mut().filter(|e| e.kind == EdgeKind::Requests) {
-        if let Some((to, certain)) = moved.get(&e.to) {
-            e.attrs.insert("url".into(), json!(e.to.trim_start_matches("endpoint:http:")));
-            e.to = to.clone();
-            if !certain && e.provenance.confidence == Confidence::High {
-                e.provenance.confidence = Confidence::Medium;
+    let service_of: HashMap<&str, Option<usize>> = routes.iter().map(|r| (r.endpoint.as_str(), services.owner(&r.at.file))).collect();
+    // (edge, the route it moves to and whether that is certain, how its URL was read)
+    type Change<'r> = (usize, Option<(String, bool)>, Vec<Reading<'r>>);
+    let mut changes: Vec<Change> = Vec::new();
+    for (i, e) in graph.edges.iter().enumerate().filter(|(_, e)| e.kind == EdgeKind::Requests) {
+        let Some((method, url)) = clients.get(&e.to) else { continue };
+        let file = e.locations.first().map(|l| l.file.as_str()).unwrap_or("");
+        let readings: Vec<Reading> = services
+            .expand(file, url)
+            .into_iter()
+            .map(|x| match services.target(&x.url) {
+                Some(t) => {
+                    let index = services.list.iter().position(|s| std::ptr::eq(s, t.service));
+                    let own = routes.iter().filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);
+                    let route = best_route(own, method, &x.url, true).map(|(r, certain)| (r, certain && t.by_name));
+                    Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, via: x.via }
+                }
+                None => Reading { target: None, route: best_route(routes.iter(), method, &x.url, false), url: x.url, via: x.via },
+            })
+            .collect();
+        // Every reading that fits a route must fit the same one.
+        let mut fitted: Vec<&str> = readings.iter().filter_map(|r| r.route.map(|(r, _)| r.endpoint.as_str())).collect();
+        fitted.dedup();
+        let to = match fitted.as_slice() {
+            [one] => Some((one.to_string(), readings.iter().all(|r| r.route.is_none_or(|(_, c)| c)))),
+            _ => None,
+        };
+        if to.is_some() || readings.iter().any(|r| r.target.is_some() || !r.via.is_empty()) {
+            changes.push((i, to, readings));
+        }
+    }
+    for (i, to, readings) in changes {
+        let e = &mut graph.edges[i];
+        let mut reasons = Vec::new();
+        let mut settings = Vec::new();
+        for r in &readings {
+            for (name, s) in &r.via {
+                let shown = format!("{name} is {} in {}:{}", s.value, s.at.file, s.at.line);
+                if !reasons.contains(&shown) {
+                    reasons.push(shown);
+                    settings.push(json!({"variable": name, "value": s.value, "file": s.at.file, "line": s.at.line}));
+                }
             }
-            e.provenance.reason = Some(format!("{}; matched to the route the server declares", e.provenance.reason.clone().unwrap_or_default()));
+        }
+        if !settings.is_empty() {
+            e.attrs.insert("config".into(), json!(settings));
+            let urls: BTreeSet<&str> = readings.iter().map(|r| r.url.as_str()).collect();
+            e.attrs.insert("resolvedUrl".into(), json!(urls.into_iter().collect::<Vec<_>>().join(" | ")));
+        }
+        let targets: BTreeSet<&(String, bool)> = readings.iter().filter_map(|r| r.target.as_ref()).collect();
+        if let [(service, by_name)] = targets.into_iter().collect::<Vec<_>>().as_slice() {
+            e.attrs.insert("service".into(), json!(service));
+            if !by_name {
+                reasons.push(format!("the port is the one {} publishes", service.trim_start_matches("service:")));
+            }
+        }
+        match to {
+            Some((route, certain)) => {
+                e.attrs.insert("url".into(), json!(e.to.trim_start_matches("endpoint:http:")));
+                e.to = route;
+                if !certain && e.provenance.confidence == Confidence::High {
+                    e.provenance.confidence = Confidence::Medium;
+                }
+                reasons.insert(0, "matched to the route the server declares".into());
+            }
+            None if !reasons.is_empty() => reasons.insert(0, "no declared route fits".into()),
+            None => {}
+        }
+        if !reasons.is_empty() {
+            e.provenance.reason = Some(format!("{}; {}", e.provenance.reason.clone().unwrap_or_default(), reasons.join("; ")));
         }
     }
     let used: BTreeSet<String> = graph.edges.iter().map(|e| e.to.clone()).collect();
-    graph.nodes.retain(|n| !moved.contains_key(&n.id) || used.contains(&n.id));
+    graph.nodes.retain(|n| !clients.contains_key(&n.id) || used.contains(&n.id));
 }
 
 /// `mirrors` edges between state domains in different layers that declare the

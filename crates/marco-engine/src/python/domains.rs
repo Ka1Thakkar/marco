@@ -280,6 +280,15 @@ impl<'t> Index<'t> {
         found.all(|c| c == first).then_some(first)
     }
 
+    /// The class a project function `name`, called in file `fi` (defined
+    /// there or imported), says it returns.
+    pub fn returned_by(&self, fi: usize, name: &str) -> Option<usize> {
+        match self.imports[fi].get(name) {
+            Some(imp) => self.returned(&[vec![fi], imp.files.clone()].concat(), &imp.name),
+            None => self.returned(&[fi], name),
+        }
+    }
+
     /// The value assigned to `name` in a class body, else at module level.
     fn definition(&self, fi: usize, class: Option<usize>, name: &str) -> Option<(usize, Node<'t>)> {
         if let Some(ci) = class {

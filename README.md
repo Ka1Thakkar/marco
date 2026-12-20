@@ -109,7 +109,7 @@ cargo run -p marco-app -- examples/shop
 | --- | --- | --- | --- |
 | TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch` calls |
 | Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules |
-| Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules |
+| Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
 | Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
 | Zig | enums and the struct fields they type, file structs and generics included | assignments, struct initializers, `if`/`switch`, early exits, `assert` | http.zig, tokamak, zap; calls across `@import` |
@@ -130,9 +130,18 @@ is one module implementing the `Language` trait in
    locals, branches and callers; the conditions around each write give the
    state it leaves.
 4. **Link triggers.** Routes, handlers, jobs and UI events are linked to the
-   writes through resolved calls, including client `fetch` calls to server
+   writes through resolved calls, including client HTTP calls to server
    routes.
-5. **Build the graph.** The result is one graph of machines, states,
+5. **Link services.** docker-compose files, Helm charts, Dockerfiles and package
+   manifests say what the services are and which folder each one's code is in.
+   A client URL read from the environment (`process.env.API_URL`,
+   `os.getenv("API_URL")`, a pydantic settings field) takes the value the
+   calling service's compose `environment`, Helm values or `.env` file sets,
+   and its host says which service is called. The call is then matched only
+   to that service's routes, and the link records where the value was set.
+   A route several services declare (`GET /health`) is one endpoint per
+   service.
+6. **Build the graph.** The result is one graph of machines, states,
    transitions, data shapes and `writes`, `reads` and `calls` edges. Every
    inferred fact carries a confidence and the reason it was inferred.
 

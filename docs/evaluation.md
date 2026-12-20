@@ -539,6 +539,23 @@ M1 asks each of five goldens to reach the default gates (states 100%, transition
 
 Before that change leaflogue failed at 73.68% transition precision, so the rule was built after the golden showed the gap and is not an independent test of it. Leaflogue's misses left are `SyncStatus.state` writes across the desktop IPC boundary and `mapOutboxEntry`'s copy of a stored operation; its extras are two conflict records passed to `preserveSyncConflict`.
 
+### Services and cross-service links through configuration, 2026-12-20
+
+marco now reads docker-compose files, Helm charts (`Chart.yaml` and `values*.yaml`), Dockerfiles, `.env` files and package manifests, and adds a `service` node for each service, with the folder its code is in, the host names it answers to and the ports it publishes. Python `requests`, `httpx` and `aiohttp` calls are new client calls. A URL read from the environment becomes a placeholder (`{env:PRODUCT_URL}`) that the calling service's configuration fills in, and the host in the value picks the service whose routes the call is matched to. A localhost URL is matched by a published port, at Medium confidence.
+
+These goldens score state machines, not links, so the scores are the check that nothing else moved: all 19 goldens give byte-identical reports before and after. The link changes, from indexing every evaluation checkout with both builds:
+
+| Repository | Effect |
+| --- | --- |
+| multi-framework-microservices | The order service's `validate_product_stock` (Python, `requests.get(f"{PRODUCT_SERVICE_URL}/api/products/{id}")`) now reaches the product service's `GET /api/products/:id` (Express). The host `product_service` is the compose `container_name` of `product_app`. The Express routes were missing before: the router is mounted through CommonJS `require`, and its handlers are a required module's exports, which the call index cannot follow; a route on an Express app or router now stands without a handler. |
+| trigger | 5 Remix forms and fetchers that post to a path both a layout and its `_index` route declare are now linked; two declarations of one route had counted as a tie. 2 calls now name the variable their URL comes from (`{env:SUPPORT_ASK_URL}`, `{env:WATCHDOG_API_URL}`) where they showed `{?}` or a parameter. |
+| opencode | Nine Hono sub-routers each declare `GET /` (their mount prefixes are not resolved yet); they are now one endpoint in the `opencode` package, apart from `packages/function`'s `GET /`. |
+| actual, wagtail, trigger | A URL that is only an unknown value (`fetch(url)` with `url` unknown) no longer matches a root route. These were Low-confidence guesses: 6 in actual, 6 in wagtail, 1 in trigger, and wagtail's two new Python calls to external APIs would have joined them. |
+| customers-orders, ftgo | 14 and 36 services from compose files and Dockerfiles; no HTTP clients in these repositories. |
+| the rest | No link changes. |
+
+Indexing time is unchanged (trigger, the largest checkout, takes 17.6 to 18.4 seconds with either build). Java HTTP clients (`RestTemplate`, `RestClient`, `WebClient`, Feign) and Spring `application.yml` placeholders are next; the system map view will draw these services and the links between them. Accuracy against the 2024 architecture recovery dataset (plan §7.4) is not measured yet.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

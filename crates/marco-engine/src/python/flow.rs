@@ -26,22 +26,22 @@ use crate::syntax::{loc, named_children, one_line, text, walk};
 const VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
 
 /// A function definition: its file, class (for a method), name and node.
-struct Def<'t> {
-    fi: usize,
-    class: Option<usize>,
-    name: String,
-    node: Node<'t>,
+pub(super) struct Def<'t> {
+    pub fi: usize,
+    pub class: Option<usize>,
+    pub name: String,
+    pub node: Node<'t>,
 }
 
-struct Defs<'t> {
-    all: Vec<Def<'t>>,
+pub(super) struct Defs<'t> {
+    pub all: Vec<Def<'t>>,
     /// (file, name) → module-level functions.
     top: HashMap<(usize, String), usize>,
     /// (class, name) → methods.
     methods: HashMap<(usize, String), usize>,
 }
 
-fn fn_id(file: &SourceFile, def: &Def) -> String {
+pub(super) fn fn_id(file: &SourceFile, def: &Def) -> String {
     crate::lang::fn_id(&file.rel, crate::syntax::owner_type(def.node, &file.text).as_deref(), &def.name)
 }
 
@@ -67,6 +67,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     cx.django(&mut flow);
     let tasks = cx.tasks(&mut flow);
     cx.calls(&tasks, &mut flow);
+    cx.http_clients(&mut flow);
     flow.prune(graph);
     flow
 }
@@ -166,11 +167,11 @@ fn builtin(value: Node, src: &str) -> bool {
 
 /// A function's local bindings by name: (byte where the binding takes effect,
 /// value, bound by a `for` loop).
-type Locals<'t> = HashMap<&'t str, Vec<(usize, Node<'t>, bool)>>;
+pub(super) type Locals<'t> = HashMap<&'t str, Vec<(usize, Node<'t>, bool)>>;
 
 /// The bindings a function makes in its own scope (not in nested functions,
 /// lambdas or classes), in source order.
-fn locals<'t>(func: Node<'t>, src: &'t str) -> Locals<'t> {
+pub(super) fn locals<'t>(func: Node<'t>, src: &'t str) -> Locals<'t> {
     let mut out: Locals<'t> = HashMap::new();
     let mut todo: Vec<Node<'t>> = func.child_by_field_name("body").into_iter().collect();
     while let Some(n) = todo.pop() {
@@ -209,15 +210,15 @@ fn concat(parts: &[&str]) -> String {
     format!("/{}", kept.join("/"))
 }
 
-struct Cx<'a, 't> {
-    ix: &'a Index<'t>,
-    defs: &'a Defs<'t>,
+pub(super) struct Cx<'a, 't> {
+    pub ix: &'a Index<'t>,
+    pub defs: &'a Defs<'t>,
     /// Per file, the first module-level value of each name.
-    globals: Vec<HashMap<&'t str, Node<'t>>>,
+    pub globals: Vec<HashMap<&'t str, Node<'t>>>,
 }
 
 impl<'t> Cx<'_, 't> {
-    fn src(&self, fi: usize) -> &'t str {
+    pub(super) fn src(&self, fi: usize) -> &'t str {
         self.ix.src(fi)
     }
 
@@ -396,7 +397,7 @@ impl<'t> Cx<'_, 't> {
         }
     }
 
-    fn display(&self, def: &Def) -> String {
+    pub(super) fn display(&self, def: &Def) -> String {
         match def.class {
             Some(c) => format!("{}.{}", self.ix.classes[c].name, def.name),
             None => def.name.clone(),

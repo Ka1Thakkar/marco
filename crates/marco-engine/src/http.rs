@@ -158,8 +158,26 @@ fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>)
                 value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound)
             )
         }
+        // `import.meta.env.API_URL ?? "http://localhost:8000"`: the variable, with its default.
+        "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| matches!(text(o, src), "??" | "||")) => {
+            let Some(name) = n.child_by_field_name("left").and_then(|l| env_var(unwrap_expr(l), src)) else { return "{?}".into() };
+            let fallback = value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound);
+            if fallback.contains(['{', '}']) { format!("{{env:{name}}}") } else { format!("{{env:{name}={fallback}}}") }
+        }
+        "member_expression" | "subscript_expression" => env_var(n, src).map(|name| format!("{{env:{name}}}")).unwrap_or_else(|| "{?}".into()),
         _ => "{?}".into(),
     }
+}
+
+/// The variable `process.env.NAME`, `process.env["NAME"]` or `import.meta.env.NAME` reads.
+fn env_var(n: Node, src: &str) -> Option<String> {
+    let (object, name) = match n.kind() {
+        "member_expression" => (n.child_by_field_name("object")?, text(n.child_by_field_name("property")?, src).to_string()),
+        "subscript_expression" => (n.child_by_field_name("object")?, crate::syntax::string_value(n.child_by_field_name("index")?, src)?),
+        _ => return None,
+    };
+    let object: String = text(object, src).chars().filter(|c| !c.is_whitespace()).collect();
+    (matches!(object.as_str(), "process.env" | "import.meta.env") && crate::config::env_name(&name)).then_some(name)
 }
 
 fn axios_root(n: Node<'_>, src: &str) -> bool {

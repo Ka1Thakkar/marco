@@ -111,6 +111,8 @@ pub(crate) struct HttpRoute {
     pub method: String,
     pub path: String,
     pub endpoint: String,
+    /// Where it is declared: the same route in two services is two declarations.
+    pub location: Location,
 }
 
 /// What an adapter adds to the flow graph.
@@ -227,10 +229,35 @@ impl Flow {
             }
             None => (route.clone(), route),
         };
-        let id = self.endpoint("http", &key, name, location, attrs, handler);
-        if !self.routes.iter().any(|r| r.endpoint == id) {
-            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id });
+        let id = self.endpoint("http", &key, name, location.clone(), attrs, handler);
+        if !self.routes.iter().any(|r| r.endpoint == id && r.location.file == location.file) {
+            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id, location });
         }
+    }
+
+    /// An HTTP call a client makes: a node for the URL it calls
+    /// (`endpoint:http:GET {url}`, matched to a declared route later), and the
+    /// request. Unknown URL parts are placeholders (`{id}`, `{env:API_URL}`, `{?}`).
+    pub fn http_call(&mut self, from: &str, method: &str, url: &str, location: Location, library: &str, code: String) {
+        let route = format!("{method} {url}");
+        let id = format!("endpoint:http:{route}");
+        let confidence = if url.contains("{?}") || method == "{?}" {
+            Confidence::Low
+        } else if url.contains('{') {
+            Confidence::Medium
+        } else {
+            Confidence::High
+        };
+        let reason = "Static HTTP client syntax; unresolved URL parts are placeholders";
+        self.nodes.entry(id.clone()).or_insert_with(|| GraphNode {
+            id: id.clone(),
+            kind: NodeKind::Endpoint,
+            name: route,
+            locations: vec![location.clone()],
+            attrs: BTreeMap::from([("method".into(), json!(method)), ("url".into(), json!(url))]),
+            provenance: provenance(Source::Recognizer, &format!("http/{library}"), confidence, reason),
+        });
+        self.request(from, &id, location, library, code, (confidence, reason));
     }
 
     /// `why` is how sure the link is, and the reason.
