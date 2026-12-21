@@ -4954,6 +4954,7 @@ public class Clients {
         ("DELETE {env:audit.url=http://audit:8080}/events/{id}", "java-http"),
         ("GET {env:audit.url=http://audit:8080}/search", "resttemplate"),
         ("POST {?}/{id}", "webclient"),
+        ("POST {env:ORDERS_URL}/orders/{**}", "gateway"),
         ("POST {env:billing.url=http://localhost:9000}/v1/invoices/{id}/send", "feign"),
         ("POST {env:search.url}/q", "java-http"),
         ("PUT {env:RATES_URL}/rates/{code}", "restclient"),
@@ -4962,4 +4963,171 @@ public class Clients {
     .map(|(u, v)| (u.to_string(), *v))
     .collect();
     assert_eq!(calls, want);
+}
+
+#[test]
+fn java_beans_retrofit_okhttp_and_gateway_routes() {
+    let compose = r#"
+services:
+  gateway:
+    build: ./gateway
+  orders:
+    build: ./orders
+  users:
+    build: ./users
+"#;
+    let gateway_yml = r#"
+spring:
+  cloud:
+    gateway:
+      routes:
+        - id: users
+          uri: lb://users
+          predicates:
+            - Path=/api/users/{id}
+            - Method=GET
+          filters:
+            - StripPrefix=1
+"#;
+    let gateway = r#"
+package shop.gateway;
+
+@Configuration
+public class Routes {
+    @Bean
+    public RouteLocator routes(RouteLocatorBuilder builder) {
+        return builder.routes()
+            .route("orders", r -> r.path("/api/orders/**").filters(f -> f.stripPrefix(1)).uri("http://orders:8080"))
+            .build();
+    }
+}
+"#;
+    let config = r#"
+package shop.orders;
+
+@Configuration
+public class Clients {
+    @Bean
+    public WebClient usersClient(WebClient.Builder builder, @Value("${users.url:http://users:8080}") String url) {
+        return builder.baseUrl(url).build();
+    }
+
+    @Bean
+    public RestTemplate usersTemplate(RestTemplateBuilder builder) {
+        return builder.rootUri("http://users:8080").build();
+    }
+
+    @Bean
+    public RestTemplate otherTemplate(RestTemplateBuilder builder) {
+        return builder.rootUri("http://elsewhere").build();
+    }
+
+    @Bean
+    public UsersApi usersApi() {
+        Retrofit retrofit = new Retrofit.Builder().baseUrl("http://users:8080/").build();
+        return retrofit.create(UsersApi.class);
+    }
+}
+"#;
+    let api = r#"
+package shop.orders;
+
+public interface UsersApi {
+    @GET("users/{id}")
+    Call<User> user(@Path("id") long id);
+}
+"#;
+    let service = r#"
+package shop.orders;
+
+@Service
+@RequiredArgsConstructor
+public class OrderService {
+    private final WebClient users;
+    @Qualifier("usersTemplate")
+    private final RestTemplate template;
+    private final UsersApi usersApi;
+    private final OkHttpClient http;
+
+    public void check(long id) throws Exception {
+        users.get().uri("/users/{id}", id).retrieve();
+        template.getForObject("/users/{id}", User.class, id);
+        usersApi.user(id);
+        HttpUrl url = HttpUrl.parse("http://users:8080").newBuilder().addPathSegment("users").addPathSegment(String.valueOf(id)).build();
+        http.newCall(new Request.Builder().url(url).get().build()).execute();
+    }
+}
+"#;
+    let orders = r#"
+package shop.orders;
+
+@RestController
+public class OrderController {
+    @GetMapping("/orders/{id}")
+    public Order get(@PathVariable long id) { return null; }
+}
+"#;
+    let users = r#"
+package shop.users;
+
+@RestController
+public class UserController {
+    @GetMapping("/users/{id}")
+    public User get(@PathVariable long id) { return null; }
+}
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("gateway/pom.xml", ""),
+            ("gateway/src/main/resources/application.yml", gateway_yml),
+            ("gateway/src/main/java/shop/gateway/Routes.java", gateway),
+            ("orders/pom.xml", ""),
+            ("orders/src/main/java/shop/orders/Clients.java", config),
+            ("orders/src/main/java/shop/orders/UsersApi.java", api),
+            ("orders/src/main/java/shop/orders/OrderService.java", service),
+            ("orders/src/main/java/shop/orders/OrderController.java", orders),
+            ("users/pom.xml", ""),
+            ("users/src/main/resources/application.properties", "spring.application.name=users\n"),
+            ("users/src/main/java/shop/users/UserController.java", users),
+        ],
+        &[],
+    )
+    .unwrap();
+    let requests = |from: &str| -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<_> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.contains(from))
+            .map(|e| {
+                (e.attrs["via"].as_str().unwrap_or("").to_string(), e.to.clone(), e.attrs.get("service").and_then(|s| s.as_str()).map(String::from))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let user = "endpoint:http:users:GET /users/:id".to_string();
+    let svc = Some("service:users".to_string());
+    assert_eq!(
+        requests("OrderService.check"),
+        [
+            ("okhttp".into(), user.clone(), svc.clone()),
+            ("resttemplate".into(), user.clone(), svc.clone()),
+            ("retrofit".into(), user.clone(), svc.clone()),
+            ("webclient".into(), user.clone(), svc.clone()),
+        ]
+    );
+    // The gateway's routes are its own endpoints, and forward to the service behind them.
+    let forwards = requests("endpoint:http:gateway:");
+    assert_eq!(
+        forwards,
+        [
+            ("gateway".into(), "endpoint:http:* http://orders:8080/orders/{**}".into(), Some("service:orders".into())),
+            ("gateway".into(), user.clone(), svc.clone()),
+        ],
+        "{forwards:#?}"
+    );
+    let routes: Vec<&str> =
+        g.nodes.iter().filter(|n| n.attrs.get("framework") == Some(&json!("spring-cloud-gateway"))).map(|n| n.id.as_str()).collect();
+    assert_eq!(routes, ["endpoint:http:gateway:* /api/orders/:rest*", "endpoint:http:gateway:GET /api/users/:id"]);
 }

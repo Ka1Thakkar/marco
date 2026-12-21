@@ -19,10 +19,12 @@ use tree_sitter::Node;
 use super::constants::Constants;
 use super::domains::package_of;
 use super::flow::{Class, DECLS, MAPPINGS, caller, declaration, simple_type, type_of};
+use super::gateway::Forward;
 use super::{annotations, arguments};
 use crate::lang::Flow;
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
+use marco_graph::Location;
 
 /// `RestTemplate` methods and the HTTP method each sends (`""`: given as an argument).
 const REST_TEMPLATE: [(&str, &str); 12] = [
@@ -121,6 +123,9 @@ fn method_name<'s>(n: Node, src: &'s str) -> &'s str {
     n.child_by_field_name("name").map(|v| text(v, src)).unwrap_or("")
 }
 
+/// A request a declared client method sends: (HTTP method, URL, library).
+type Request = (String, String, &'static str);
+
 pub(super) struct Http<'a, 't> {
     files: &'t [SourceFile],
     classes: &'a [Class<'t>],
@@ -130,8 +135,34 @@ pub(super) struct Http<'a, 't> {
     packages: Vec<String>,
     /// Class → its `@ConfigurationProperties` prefix.
     props: HashMap<usize, String>,
-    /// (Feign interface, method) → (HTTP method, URL) for each mapping.
-    feign: HashMap<(usize, String), Vec<(String, String)>>,
+    /// (Feign or Retrofit interface, method) → (HTTP method, URL, library) for each mapping.
+    declared: HashMap<(usize, String), Vec<Request>>,
+    /// `@Bean` methods by the simple type they return.
+    beans: HashMap<String, Vec<Bean<'t>>>,
+}
+
+/// A `@Bean` method: the bean's name and what the method returns.
+struct Bean<'t> {
+    fi: usize,
+    name: String,
+    returns: Node<'t>,
+}
+
+/// What a method returns: its last `return`, outside nested lambdas and classes.
+fn returned(method: Node) -> Option<Node> {
+    let body = method.child_by_field_name("body")?;
+    let mut found = None;
+    fn visit<'t>(n: Node<'t>, found: &mut Option<Node<'t>>) {
+        for c in named_children(n) {
+            match c.kind() {
+                "lambda_expression" | "class_body" | "class_declaration" => {}
+                "return_statement" => *found = c.named_child(0).or(*found),
+                _ => visit(c, found),
+            }
+        }
+    }
+    visit(body, &mut found);
+    found
 }
 
 impl<'a, 't> Http<'a, 't> {
@@ -148,11 +179,23 @@ impl<'a, 't> Http<'a, 't> {
             decls: classes.iter().map(|c| (c.package.as_str(), c.name.as_str())).collect(),
             packages: files.iter().map(package_of).collect(),
             props: HashMap::new(),
-            feign: HashMap::new(),
+            declared: HashMap::new(),
+            beans: HashMap::new(),
         };
         for (i, c) in classes.iter().enumerate() {
             let file = &files[c.file];
             let src = file.text.as_str();
+            for m in c.methods.values().flatten() {
+                let Some((_, a)) = annotations(*m, src).into_iter().find(|(n, _)| n == "Bean") else { continue };
+                let (Some(ty), Some(returns)) = (m.child_by_field_name("type").and_then(|t| simple_type(text(t, src))), returned(*m)) else {
+                    continue;
+                };
+                let name = arguments(a, &["value", "name"], src)
+                    .first()
+                    .and_then(|v| consts.value(c.file, *v))
+                    .unwrap_or_else(|| method_name(*m, src).to_string());
+                http.beans.entry(ty).or_default().push(Bean { fi: c.file, name, returns });
+            }
             let Some(decl) = declaration(file, c) else { continue };
             for (ann, a) in annotations(decl, src) {
                 match ann.as_str() {
@@ -166,6 +209,7 @@ impl<'a, 't> Http<'a, 't> {
                 }
             }
         }
+        http.retrofit();
         http
     }
 
@@ -173,9 +217,67 @@ impl<'a, 't> Http<'a, 't> {
         self.files[fi].text.as_str()
     }
 
-    /// The (HTTP method, URL) pairs a call to a Feign interface's method sends.
-    pub fn feign(&self, class: usize, method: &str) -> Option<&Vec<(String, String)>> {
-        self.feign.get(&(class, method.to_string()))
+    /// The (HTTP method, URL, library) a call to a Feign or Retrofit interface's method sends.
+    pub fn declared(&self, class: usize, method: &str) -> Option<&Vec<Request>> {
+        self.declared.get(&(class, method.to_string()))
+    }
+
+    /// Retrofit interfaces: `@GET("users/{id}")` on each method, and the base
+    /// URL of the `Retrofit` that makes them (`builder.baseUrl(url)...create(Api.class)`).
+    fn retrofit(&mut self) {
+        let mut found = Vec::new();
+        for (i, c) in self.classes.iter().enumerate().filter(|(_, c)| c.interface) {
+            let file = &self.files[c.file];
+            let src = file.text.as_str();
+            let Some(decl) = declaration(file, c) else { continue };
+            let Some(body) = decl.child_by_field_name("body") else { continue };
+            for m in named_children(body).into_iter().filter(|m| m.kind() == "method_declaration") {
+                for (ann, a) in annotations(m, src) {
+                    let (verb, path) = match ann.as_str() {
+                        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" => {
+                            (ann.clone(), arguments(a, &["value"], src).first().and_then(|v| self.consts.value(c.file, *v)))
+                        }
+                        "HTTP" => (
+                            arguments(a, &["method"], src).first().and_then(|v| self.consts.value(c.file, *v)).unwrap_or_else(|| "{?}".into()),
+                            arguments(a, &["path"], src).first().and_then(|v| self.consts.value(c.file, *v)),
+                        ),
+                        _ => continue,
+                    };
+                    // JAX-RS uses `@GET` too, without a path; a Retrofit method names one or takes `@Url`.
+                    let dynamic = text(m, src).contains("@Url");
+                    let Some(path) = path.or_else(|| dynamic.then(String::new)) else { continue };
+                    found.push((i, method_name(m, src).to_string(), verb, if dynamic { "{?}".to_string() } else { path }));
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        // `retrofit.create(Api.class)`: the base URL of each interface's Retrofit.
+        let mut bases: HashMap<usize, Vec<Option<String>>> = HashMap::new();
+        for (fi, file) in self.files.iter().enumerate() {
+            let src = file.text.as_str();
+            walk(file.tree_root(), &mut |n| {
+                if n.kind() != "method_invocation" || method_name(n, src) != "create" {
+                    return;
+                }
+                let Some(ty) = args(n).first().filter(|a| a.kind() == "class_literal").and_then(|a| a.named_child(0)) else { return };
+                let Some(class) = self.resolve(fi, text(ty, src)) else { return };
+                let base = n.child_by_field_name("object").and_then(|o| self.fluent(fi, o, 0).1);
+                bases.entry(class).or_default().push(base);
+            });
+        }
+        for (class, method, verb, path) in found {
+            let mut known: Vec<&Option<String>> = bases.get(&class).map(|b| b.iter().collect()).unwrap_or_default();
+            known.sort();
+            known.dedup();
+            let base = match known.as_slice() {
+                [Some(one)] => Some(one.clone()),
+                _ => None,
+            };
+            let url = if path == "{?}" { path } else { self.based(format!("/{}", path.trim_start_matches('/')), base) };
+            self.declared.entry((class, method)).or_default().push((verb, url, "retrofit"));
+        }
     }
 
     /// A Feign client's base URL is its `url`, else `http://<name>` for
@@ -217,7 +319,7 @@ impl<'a, 't> Http<'a, 't> {
                     for path in &paths {
                         for verb in &verbs {
                             let url = join(&join(&base, &placeholders(prefix)), &placeholders(path));
-                            self.feign.entry((class, name.clone())).or_default().push((verb.clone(), url));
+                            self.declared.entry((class, name.clone())).or_default().push((verb.clone(), url, "feign"));
                         }
                     }
                 }
@@ -263,11 +365,32 @@ impl<'a, 't> Http<'a, 't> {
     pub fn clients(&self, flow: &mut Flow) {
         for (fi, file) in self.files.iter().enumerate() {
             let src = file.text.as_str();
-            if !["Template", "Client", "HttpRequest", "uri("].iter().any(|w| src.contains(w)) {
+            if !["Template", "Client", "HttpRequest", "uri(", "Request.Builder"].iter().any(|w| src.contains(w)) {
                 continue;
             }
             let mut found: Vec<(Node, String, String, &str)> = Vec::new();
             walk(file.tree_root(), &mut |n| {
+                // OkHttp: `new Request.Builder().url(url).post(body).build()`
+                if n.kind() == "object_creation_expression"
+                    && n.child_by_field_name("type").is_some_and(|t| text(t, src).ends_with("Request.Builder"))
+                {
+                    let (mut url, mut verb) = (None, "GET".to_string());
+                    let mut cur = n;
+                    while let Some(p) = cur.parent().filter(|p| p.kind() == "method_invocation" && p.child_by_field_name("object") == Some(cur)) {
+                        let pa = args(p);
+                        match method_name(p, src) {
+                            "url" => url = pa.first().map(|u| self.url(fi, *u, 0)),
+                            "method" => verb = verb_arg(pa.first().copied(), src),
+                            v @ ("get" | "head" | "post" | "put" | "patch" | "delete") => verb = v.to_ascii_uppercase(),
+                            _ => {}
+                        }
+                        cur = p;
+                    }
+                    if let Some(url) = url {
+                        found.push((cur, verb, url, "okhttp"));
+                    }
+                    return;
+                }
                 if n.kind() != "method_invocation" {
                     return;
                 }
@@ -280,7 +403,8 @@ impl<'a, 't> Http<'a, 't> {
                     && let Some(url) = a.first()
                 {
                     let verb = if verb.is_empty() { verb_arg(a.get(1).copied(), src) } else { verb.to_string() };
-                    found.push((n, verb, self.url(fi, *url, 0), "resttemplate"));
+                    let url = self.based(self.url(fi, *url, 0), self.fluent(fi, object, 0).1);
+                    found.push((n, verb, url, "resttemplate"));
                     return;
                 }
                 // `client.get().uri("/orders/{id}", id)`, `client.method(HttpMethod.PUT).uri(...)`
@@ -300,14 +424,9 @@ impl<'a, 't> Http<'a, 't> {
                         return; // a Spring Cloud Gateway route forwards requests; it does not make this one
                     }
                     let Some(first) = a.first() else { return };
-                    let mut url = if first.kind() == "lambda_expression" { self.uri_lambda(fi, *first) } else { self.url(fi, *first, 0) };
+                    let url = if first.kind() == "lambda_expression" { self.uri_lambda(fi, *first) } else { self.url(fi, *first, 0) };
                     let (library, base) = self.fluent(fi, receiver, 0);
-                    match base {
-                        Some(base) if !url.contains("://") => url = join(&base, &url),
-                        // Relative to a base URL set somewhere not followed.
-                        None if url.starts_with('/') => url = format!("{{?}}{url}"),
-                        _ => {}
-                    }
+                    let url = self.based(url, base);
                     found.push((n, verb, url, library));
                     return;
                 }
@@ -336,6 +455,85 @@ impl<'a, 't> Http<'a, 't> {
                 flow.http_call(&from, &verb, &url, loc(file, n), library, one_line(text(n, src), 100));
             }
         }
+    }
+
+    /// Spring Cloud Gateway routes in the Java DSL:
+    /// `.route(r -> r.path("/orders/**").and().method("POST").filters(f -> f.stripPrefix(1)).uri(url))`,
+    /// each with the `@Bean` method that declares it.
+    pub fn gateway_routes(&self, flow: &mut Flow) -> Vec<(Forward, Location, String)> {
+        let mut out = Vec::new();
+        for (fi, file) in self.files.iter().enumerate() {
+            let src = file.text.as_str();
+            if !src.contains(".route(") {
+                continue;
+            }
+            let mut found = Vec::new();
+            walk(file.tree_root(), &mut |n| {
+                if n.kind() != "method_invocation" || method_name(n, src) != "route" {
+                    return;
+                }
+                let Some(lambda) = args(n).into_iter().rev().find(|a| a.kind() == "lambda_expression") else { return };
+                let mut route = Forward::default();
+                walk(lambda, &mut |c| {
+                    if c.kind() != "method_invocation" {
+                        return;
+                    }
+                    let a = args(c);
+                    let value = |i: usize| a.get(i).and_then(|v| self.consts.value(fi, *v));
+                    match method_name(c, src) {
+                        "path" => route.patterns.extend(a.iter().filter_map(|v| self.consts.value(fi, *v))),
+                        "method" => route.verbs.extend(a.iter().map(|v| verb_arg(Some(*v), src)).filter(|v| v != "{?}")),
+                        "stripPrefix" => route.strip = a.first().and_then(|v| text(*v, src).parse().ok()).unwrap_or(0),
+                        "prefixPath" => route.prefix = value(0),
+                        "setPath" => route.set = value(0),
+                        "rewritePath" => route.rewrite = true,
+                        "uri" => route.uri = a.first().map(|u| self.url(fi, *u, 0)).unwrap_or_default(),
+                        _ => {}
+                    }
+                });
+                if !route.uri.is_empty() && !route.patterns.is_empty() {
+                    found.push((n, route));
+                }
+            });
+            for (n, route) in found {
+                let Some(handler) = caller(file, n, flow) else { continue };
+                out.push((route, loc(file, n), handler));
+            }
+        }
+        out
+    }
+
+    /// A client URL put on the base URL its client was built with. A relative
+    /// URL whose base is set somewhere not followed gets an unknown prefix.
+    fn based(&self, url: String, base: Option<String>) -> String {
+        match base {
+            Some(base) if !url.contains("://") => join(&base, &url),
+            None if url.starts_with('/') => format!("{{?}}{url}"),
+            _ => url,
+        }
+    }
+
+    /// The `@Bean` an injection point of type `ty` gets: the only bean of the
+    /// type, else the one its `@Qualifier`, then its name, names.
+    fn bean(&self, ty: &str, qualifier: Option<String>, name: &str) -> Option<&Bean<'t>> {
+        let all = self.beans.get(ty)?;
+        let pick = |want: &str| {
+            let mut found = all.iter().filter(|b| b.name == want);
+            let one = found.next()?;
+            found.next().is_none().then_some(one)
+        };
+        match (all.as_slice(), qualifier) {
+            (_, Some(q)) => pick(&q),
+            ([one], None) => Some(one),
+            _ => pick(name),
+        }
+    }
+
+    /// The `@Qualifier("name")` on a field or parameter declaration.
+    fn qualifier(&self, fi: usize, decl: Option<Node<'t>>) -> Option<String> {
+        let src = self.src(fi);
+        let (_, a) = annotations(decl?, src).into_iter().find(|(n, _)| n == "Qualifier")?;
+        arguments(a, &["value"], src).first().and_then(|v| self.consts.value(fi, *v))
     }
 
     /// `uriBuilder -> uriBuilder.path("/orders/{id}").queryParam(...).build(id)`: the paths it adds.
@@ -376,7 +574,13 @@ impl<'a, 't> Http<'a, 't> {
             "method_invocation" => {
                 let a = args(n);
                 match method_name(n, src) {
-                    "baseUrl" => (library(text(n, src)), a.first().map(|u| self.url(fi, *u, 0))),
+                    "baseUrl" | "rootUri" => (library(text(n, src)), a.first().map(|u| self.url(fi, *u, 0))),
+                    // `.uriBuilderFactory(new DefaultUriBuilderFactory(url))`
+                    "uriBuilderFactory" | "setUriTemplateHandler"
+                        if a.first().is_some_and(|f| f.kind() == "object_creation_expression" && text(*f, src).contains("UriBuilderFactory")) =>
+                    {
+                        (library(text(n, src)), a.first().and_then(|f| args(*f).first().map(|u| self.url(fi, *u, 0))))
+                    }
                     "create" if n.child_by_field_name("object").is_some_and(|o| matches!(text(o, src), "WebClient" | "RestClient")) => {
                         (library(text(n, src)), a.first().map(|u| self.url(fi, *u, 0)))
                     }
@@ -395,21 +599,26 @@ impl<'a, 't> Http<'a, 't> {
                     "field_access" => n.child_by_field_name("field").map(|f| text(f, src)).unwrap_or(""),
                     _ => text(n, src),
                 };
-                let set = self.local(fi, n, name).map(|(f, v)| (f, Some(v))).or_else(|| self.field_value(fi, n, name));
-                let (l, base) = match set {
-                    Some((f, Some(v))) => self.fluent(f, v, depth + 1),
-                    _ => ("http-client", None),
+                // Set here, or injected: then the `@Bean` that makes it.
+                let injected = |decl: Option<Node<'t>>| {
+                    let simple = simple_type(&ty).unwrap_or_default();
+                    match self.bean(&simple, self.qualifier(fi, decl), name) {
+                        Some(b) => self.fluent(b.fi, b.returns, depth + 1),
+                        None => ("http-client", None),
+                    }
+                };
+                let (l, base) = match self.binding(fi, n, name) {
+                    Some(Ok(v)) => self.fluent(fi, v, depth + 1),
+                    Some(Err(param)) => injected(Some(param)),
+                    None => match self.field_value(fi, n, name) {
+                        Some((f, Some(v))) => self.fluent(f, v, depth + 1),
+                        _ => injected(self.field_decl(fi, n, name)),
+                    },
                 };
                 (if l == "http-client" { library(&ty) } else { l }, base)
             }
             _ => ("http-client", None),
         }
-    }
-
-    /// The initializer of the local `name` declared before `at` in the
-    /// methods and lambdas around it. `None` when it is a parameter or unset.
-    fn local(&self, fi: usize, at: Node<'t>, name: &str) -> Option<(usize, Node<'t>)> {
-        self.binding(fi, at, name).and_then(|b| b.ok()).map(|v| (fi, v))
     }
 
     /// The local or parameter `name` where `at` is: `Ok(initializer)` for a
@@ -606,6 +815,12 @@ impl<'a, 't> Http<'a, 't> {
             }
             "concat" => format!("{}{}", inner(), of(0).unwrap_or_default()),
             "create" if on == "URI" => of(0).unwrap_or_else(|| "{?}".into()),
+            // OkHttp's `HttpUrl.parse(base).newBuilder().addPathSegment("orders")`
+            "parse" | "get" if on == "HttpUrl" => of(0).unwrap_or_else(|| "{?}".into()),
+            "addPathSegment" | "addPathSegments" | "addEncodedPathSegment" | "addEncodedPathSegments" if object.is_some() => {
+                join(&inner(), &of(0).unwrap_or_default())
+            }
+            "newBuilder" | "addQueryParameter" | "addEncodedQueryParameter" | "setQueryParameter" if object.is_some() => inner(),
             "fromHttpUrl" | "fromUriString" | "fromUri" | "fromPath" => of(0).unwrap_or_else(|| "{?}".into()),
             "path" if object.is_some() => join(&inner(), &of(0).unwrap_or_default()),
             "pathSegment" if object.is_some() => (0..a.len()).fold(inner(), |acc, i| join(&acc, &of(i).unwrap_or_default())),

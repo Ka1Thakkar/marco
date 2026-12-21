@@ -204,6 +204,10 @@ impl Flow {
             attrs,
             provenance: provenance(Source::Recognizer, rule, Confidence::High, "declared by the server side"),
         });
+        // A gateway route from configuration has no function behind it.
+        if handler.is_empty() {
+            return id;
+        }
         let edge = format!("serves:{id}->{handler}");
         self.edges.entry(edge.clone()).or_insert_with(|| Edge {
             id: edge,
@@ -219,7 +223,7 @@ impl Flow {
 
     /// A route; `service` tells apart routes with one path in several
     /// services of a repository (`order-service:GET /orders/:id`).
-    pub fn http_route(&mut self, method: &str, path: &str, location: Location, handler: &str, framework: &str, service: Option<&str>) {
+    pub fn http_route(&mut self, method: &str, path: &str, location: Location, handler: &str, framework: &str, service: Option<&str>) -> String {
         let route = format!("{method} {path}");
         let mut attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
         let (key, name) = match service {
@@ -231,8 +235,35 @@ impl Flow {
         };
         let id = self.endpoint("http", &key, name, location.clone(), attrs, handler);
         if !self.routes.iter().any(|r| r.endpoint == id && r.location.file == location.file) {
-            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id, location });
+            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id.clone(), location });
         }
+        id
+    }
+
+    /// A route that forwards what it receives (a gateway route): a request
+    /// from the route's endpoint to the URL it forwards to.
+    pub fn http_forward(&mut self, route: &str, method: &str, url: &str, location: Location) {
+        let id = format!("endpoint:http:{method} {url}");
+        let confidence = if url.contains("{?}") { Confidence::Low } else { Confidence::Medium };
+        let reason = "a gateway route forwards requests to this URL";
+        self.nodes.entry(id.clone()).or_insert_with(|| GraphNode {
+            id: id.clone(),
+            kind: NodeKind::Endpoint,
+            name: format!("{method} {url}"),
+            locations: vec![location.clone()],
+            attrs: BTreeMap::from([("method".into(), json!(method)), ("url".into(), json!(url))]),
+            provenance: provenance(Source::Recognizer, "http/gateway", confidence, reason),
+        });
+        let edge = format!("requests:{route}->{id}");
+        self.edges.entry(edge.clone()).or_insert_with(|| Edge {
+            id: edge,
+            kind: EdgeKind::Requests,
+            from: route.into(),
+            to: id,
+            locations: vec![location],
+            attrs: BTreeMap::from([("via".into(), json!("gateway")), ("code".into(), json!(format!("forwards to {url}")))]),
+            provenance: provenance(Source::Recognizer, "links/http", confidence, reason),
+        });
     }
 
     /// An HTTP call a client makes: a node for the URL it calls
