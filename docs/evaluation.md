@@ -556,6 +556,21 @@ These goldens score state machines, not links, so the scores are the check that 
 
 Indexing time is unchanged (trigger, the largest checkout, takes 17.6 to 18.4 seconds with either build). Java HTTP clients (`RestTemplate`, `RestClient`, `WebClient`, Feign) and Spring `application.yml` placeholders are next; the system map view will draw these services and the links between them. Accuracy against the 2024 architecture recovery dataset (plan §7.4) is not measured yet.
 
+### Java HTTP clients and Spring configuration, 2026-12-21
+
+Java client calls are now read: `RestTemplate` methods, the fluent `WebClient` and `RestClient` (`client.get().uri(...)`, with the base URL from `WebClient.create(url)` or `builder.baseUrl(url)`), methods of `@FeignClient` interfaces, and `java.net.http.HttpRequest` builders. A URL may come from literals, `+`, constants, locals, fields set where declared or in a constructor, `String.format`, `UriComponentsBuilder` chains, `@Value("${orders.url}")` on a field or constructor parameter, a getter of a `@ConfigurationProperties` class, `System.getenv` and `environment.getProperty`. Spring `application*.yml` and `application*.properties` (outside test folders) are read as the properties of the service they are in. A property is filled in as Spring does it: an environment variable named by relaxed binding (`ORDER_DESTINATIONS_ORDERSERVICEURL` for `order.destinations.orderServiceUrl`) overrides it, and `${VAR:default}` inside it is filled from the service's environment or its default. `spring.application.name` is a host name of its service, so a Feign client named after it, or an `lb://` URL, finds it. Spring Cloud Gateway route predicates (`r.path(...).and().method("POST").uri(...)`) forward requests rather than make them and are not client calls. A fluent call whose base URL is set somewhere not followed (an injected bean, a helper method) keeps an unknown prefix, `{?}/oauth/token`, and so is Low confidence.
+
+All 19 goldens give byte-identical reports before and after. From indexing every evaluation checkout with both builds:
+
+| Repository | Effect |
+| --- | --- |
+| ftgo | The API gateway's `OrderServiceProxy.findOrderById` (`WebClient`, URL from `OrderDestinations.getOrderServiceUrl()`) now reaches `ftgo-order-service`'s `GET /orders/:orderId`, through `ORDER_DESTINATIONS_ORDERSERVICEURL` in `docker-compose.yml`. `ftgo-delivery-service` declares `spring.application.name=ftgo-order-service`, a copy of the order service's; a host two services answer to goes to the one whose own name it is. |
+| customers-orders | The API gateway's two `WebClient` proxies now reach `GET /customers/:customerId` and `GET /orders/customer/:customerId`, matched by path at Medium confidence: the order URL's property is `http://${DOCKER_HOST_IP:localhost}:8081`, a port no compose service publishes, and the customer URL is a plain constructor parameter. |
+| terrakube | 47 new client calls. The executor's `JobVersionPinner` (`HttpRequest`, URL from `@Value("${io.terrakube.api.url}")`) reaches the API's `PUT /version/v1/organization/:organizationId/job/:jobId`. Two GitLab token requests with an unknown base (`{?}/oauth/token`) match the API's own `POST /oauth/token` at Low confidence. The rest call external APIs (the Terraform registry, GitHub, GitLab, Bitbucket, Azure DevOps, Slack, Teams) and stay unlinked. |
+| the rest | No link changes. |
+
+Indexing time is unchanged within run-to-run noise (opencode took 4.4 to 6.6 seconds with either build). Not covered yet: a `RestTemplate` or `WebClient` bean built with a base URL in a `@Bean` method and injected elsewhere (the call keeps an unknown base), OkHttp, Retrofit, Spring Cloud Gateway routes as forwarding links, and `@ConfigurationProperties` on `@Bean` methods.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

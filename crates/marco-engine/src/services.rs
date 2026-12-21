@@ -41,6 +41,8 @@ pub(crate) struct Service {
     pub ports: BTreeSet<u16>,
     /// Variable → values, the most specific first.
     pub env: BTreeMap<String, Vec<Setting>>,
+    /// Spring Boot property → values, the file for every profile first.
+    pub props: BTreeMap<String, Vec<Setting>>,
     pub at: Location,
 }
 
@@ -218,6 +220,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                             hosts: BTreeSet::new(),
                             ports: BTreeSet::new(),
                             env: BTreeMap::new(),
+                            props: BTreeMap::new(),
                             at,
                         });
                         list.len() - 1
@@ -288,6 +291,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             image: None,
             ports: BTreeSet::new(),
             env: BTreeMap::new(),
+            props: BTreeMap::new(),
             at: location(&file.rel, 1, 1),
         });
     }
@@ -338,6 +342,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                     hosts: BTreeSet::new(),
                     ports: BTreeSet::new(),
                     env: BTreeMap::new(),
+                    props: BTreeMap::new(),
                     at: location(&chart.rel, doc.line, doc.column),
                 });
                 list.len() - 1
@@ -383,6 +388,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 image: None,
                 ports: BTreeSet::new(),
                 env: BTreeMap::new(),
+                props: BTreeMap::new(),
                 at: location(&manifest.unwrap_or_default(), 1, 1),
             });
         }
@@ -418,6 +424,29 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         let Some(i) = services.owner(&f.rel) else { continue };
         for l in config::dockerfile_env(&f.text) {
             services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
+        }
+    }
+    // Spring Boot properties: `spring.application.name` is the name service
+    // discovery (Eureka, Consul, Kubernetes) calls it by, and `server.port`
+    // the port it listens on when it runs on the host.
+    let mut springs: Vec<&ConfigFile> = of_kind(Kind::Spring).collect();
+    springs.sort_by_key(|f| (config::spring_profile(&f.rel) != Some(""), f.rel.clone()));
+    for f in springs {
+        let Some(i) = services.owner(&f.rel) else { continue };
+        let s = &mut services.list[i];
+        for p in config::spring_properties(&f.rel, &f.text) {
+            let at = location(&f.rel, p.line, 1);
+            match p.key.as_str() {
+                "spring.application.name" if !p.value.contains("${") && !p.value.is_empty() => {
+                    s.hosts.insert(p.value.to_ascii_lowercase());
+                }
+                "server.port" if s.source != "compose" => s.ports.extend(p.value.parse::<u16>().ok()),
+                _ => {}
+            }
+            let values = s.props.entry(p.key).or_default();
+            if !values.iter().any(|v| v.value == p.value) {
+                values.push(Setting { value: p.value, at });
+            }
         }
     }
     services
@@ -483,26 +512,14 @@ impl Services {
         let mut last = 0;
         for (start, end, name, default) in found {
             let literal = &url[last..start];
-            // Exact first; settings libraries such as pydantic match names in any case.
-            // The most specific service that sets it.
-            let (key, settings) = services
-                .iter()
-                .find_map(|s| s.env.get_key_value(name).or_else(|| s.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))))
-                .map(|(k, v)| (k.as_str(), v.clone()))
-                .unwrap_or((name, Vec::new()));
-            let settings: Vec<Setting> = settings.into_iter().filter(|s| !s.value.is_empty()).collect();
-            let choices: Vec<(String, Option<Setting>)> = if !settings.is_empty() {
-                settings.into_iter().map(|s| (s.value.clone(), Some(s))).collect()
-            } else {
-                vec![(default.map(String::from).unwrap_or_else(|| format!("{{{name}}}")), None)]
-            };
+            let values = self.values(&services, name, 0);
+            let choices: Vec<(String, Vec<(String, Setting)>)> =
+                if !values.is_empty() { values } else { vec![(default.map(String::from).unwrap_or_else(|| format!("{{{name}}}")), Vec::new())] };
             let mut next = Vec::new();
             for e in &out {
-                for (value, setting) in &choices {
+                for (value, used) in &choices {
                     let mut via = e.via.clone();
-                    if let Some(s) = setting {
-                        via.push((key.to_string(), s.clone()));
-                    }
+                    via.extend(used.iter().cloned());
                     next.push(Expanded { url: format!("{}{literal}{value}", e.url), via });
                 }
             }
@@ -513,6 +530,53 @@ impl Services {
         }
         for e in &mut out {
             e.url.push_str(&url[last..]);
+        }
+        out
+    }
+
+    /// The values a variable or Spring property has for code in `services`
+    /// (the most specific first), each with the settings that gave it.
+    /// Environment variables come first, as in Spring, where `ORDERS_URL`
+    /// overrides the `orders.url` property; a property's own `${...}`
+    /// placeholders are filled the same way, else from their defaults.
+    fn values(&self, services: &[&Service], name: &str, depth: usize) -> Vec<(String, Vec<(String, Setting)>)> {
+        if depth > 6 {
+            return Vec::new();
+        }
+        // Exact first; settings libraries such as pydantic match names in any case.
+        let relaxed = name.contains(['.', '-', '[']).then(|| config::spring_env_name(name));
+        let env = services.iter().find_map(|s| {
+            s.env
+                .get_key_value(name)
+                .or_else(|| s.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+                .or_else(|| relaxed.as_deref().and_then(|r| s.env.get_key_value(r)))
+        });
+        if let Some((key, settings)) = env {
+            let found: Vec<_> = settings.iter().filter(|s| !s.value.is_empty()).map(|s| (s.value.clone(), vec![(key.clone(), s.clone())])).collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        // Spring binds `baseUrl`, `base-url` and `base_url` to the same property.
+        let canonical = |k: &str| k.replace(['-', '_'], "").to_ascii_lowercase();
+        let want = canonical(name);
+        let Some((key, settings)) =
+            services.iter().find_map(|s| s.props.get_key_value(name).or_else(|| s.props.iter().find(|(k, _)| canonical(k) == want)))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in settings.iter().filter(|s| !s.value.is_empty()) {
+            let mut via = vec![(key.clone(), s.clone())];
+            let mut lookup = |inner: &str| {
+                let (v, used) = self.values(services, inner, depth + 1).into_iter().next()?;
+                via.extend(used);
+                Some(v)
+            };
+            let value = config::spring_interpolate(&s.value, &mut lookup, 0);
+            // `${NAME}` left unfilled reads like any other unknown.
+            let value = value.replace("${", "{");
+            out.push((value, via));
         }
         out
     }
@@ -531,9 +595,20 @@ impl Services {
         let first = host.split('.').next().unwrap_or(&host);
         let dotted = host.contains('.');
         let k8s = host.ends_with(".svc") || host.ends_with(".svc.cluster.local") || host.split('.').count() == 2;
-        let mut found = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first)));
-        let one = found.next()?;
-        found.next().is_none().then_some(Target { service: one, by_name: true })
+        let found: Vec<&Service> = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first))).collect();
+        // Two services answering to one name (a copied `spring.application.name`):
+        // the one the name is the service's own wins.
+        let one = match found.as_slice() {
+            [one] => *one,
+            _ => {
+                match found.iter().filter(|s| s.name.eq_ignore_ascii_case(&host) || s.name.eq_ignore_ascii_case(first)).collect::<Vec<_>>().as_slice()
+                {
+                    [one] => **one,
+                    _ => return None,
+                }
+            }
+        };
+        Some(Target { service: one, by_name: true })
     }
 
     /// Service nodes, and `contains` edges to the endpoints each one serves.
@@ -722,5 +797,43 @@ services:
         ]));
         let roots: Vec<&str> = s.list.iter().filter_map(|s| s.root.as_deref()).collect();
         assert_eq!(roots, ["apps/api", "apps/web"]);
+    }
+
+    #[test]
+    fn spring_properties_name_services_and_fill_urls() {
+        let s = discover(&files(&[
+            (
+                "docker-compose.yml",
+                "services:\n  orders:\n    build: ./orders\n    environment:\n      PAYMENTS_URL: http://payments:8082\n  payments:\n    build: ./payments\n",
+            ),
+            ("orders/pom.xml", ""),
+            ("payments/pom.xml", ""),
+            (
+                "orders/src/main/resources/application.yml",
+                "clients:\n  payments:\n    url: ${PAYMENTS_URL:http://localhost:8082}\n  stock:\n    base-url: http://${STOCK_HOST:stock-service}:${stock.port}\nstock.port: 9000\n",
+            ),
+            ("payments/src/main/resources/application.properties", "spring.application.name=payments-service\nserver.port=8082\n"),
+        ]));
+        let payments = s.list.iter().find(|s| s.name == "payments").unwrap();
+        assert!(payments.hosts.contains("payments-service"));
+        assert!(payments.ports.is_empty(), "a compose service's port is the container's, not the host's");
+        // The environment variable fills the property's placeholder.
+        let e = s.expand("orders/src/main/java/A.java", "{env:clients.payments.url}/pay");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].url, "http://payments:8082/pay");
+        let vars: Vec<&str> = e[0].via.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(vars, ["clients.payments.url", "PAYMENTS_URL"]);
+        // Defaults and other properties fill the rest.
+        assert_eq!(s.expand("orders/src/main/java/A.java", "{env:clients.stock.base-url}/x")[0].url, "http://stock-service:9000/x");
+        // Relaxed binding: the variable overrides the property outright.
+        let e = s.expand("orders/src/main/java/A.java", "{env:payments.url=http://x}/y");
+        assert_eq!(e[0].url, "http://payments:8082/y");
+        assert_eq!(s.target("lb://payments-service/pay").map(|t| t.service.name.as_str()), Some("payments"));
+        // A copied application name does not hide the service that is really called so.
+        let s = discover(&files(&[
+            ("docker-compose.yml", "services:\n  orders:\n    build: ./orders\n  delivery:\n    build: ./delivery\n"),
+            ("delivery/src/main/resources/application.properties", "spring.application.name=orders\n"),
+        ]));
+        assert_eq!(s.target("http://orders:8080/x").map(|t| t.service.name.as_str()), Some("orders"));
     }
 }

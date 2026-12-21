@@ -108,7 +108,7 @@ cargo run -p marco-app -- examples/shop
 | Language | States | Writes and guards | Entry points |
 | --- | --- | --- | --- |
 | TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch` calls |
-| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules |
+| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/`HttpRequest` client calls |
 | Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
 | Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
@@ -135,9 +135,14 @@ is one module implementing the `Language` trait in
 5. **Link services.** docker-compose files, Helm charts, Dockerfiles and package
    manifests say what the services are and which folder each one's code is in.
    A client URL read from the environment (`process.env.API_URL`,
-   `os.getenv("API_URL")`, a pydantic settings field) takes the value the
-   calling service's compose `environment`, Helm values or `.env` file sets,
-   and its host says which service is called. The call is then matched only
+   `os.getenv("API_URL")`, a pydantic settings field, a Spring
+   `@Value("${orders.url}")` or `@ConfigurationProperties` getter) takes the
+   value the calling service's compose `environment`, Helm values, `.env` file
+   or Spring `application.yml` sets, and its host says which service is
+   called. Spring properties follow Spring's own rules: an environment
+   variable (`ORDERS_URL`) overrides the property, `${VAR:default}` inside a
+   property is filled in, and `spring.application.name` is a host name, so a
+   Feign client or `lb://` URL finds the service it names. The call is then matched only
    to that service's routes, and the link records where the value was set.
    A route several services declare (`GET /health`) is one endpoint per
    service.

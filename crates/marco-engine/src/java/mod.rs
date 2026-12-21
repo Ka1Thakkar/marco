@@ -4,6 +4,7 @@
 mod constants;
 mod domains;
 mod flow;
+mod http;
 mod migrations;
 mod queries;
 mod shape;
