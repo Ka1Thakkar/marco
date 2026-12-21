@@ -4,6 +4,8 @@
 mod constants;
 mod domains;
 mod flow;
+mod gateway;
+mod http;
 mod migrations;
 mod queries;
 mod shape;
@@ -40,20 +42,30 @@ impl Language for Java {
             || parts.iter().any(|p| *p == "build" || *p == "target")
             || ["Test.java", "Tests.java", "IT.java", "TestCase.java"].iter().any(|t| rel.ends_with(t))
     }
-    /// Liquibase changelogs and Flyway migrations, for column defaults.
+    /// Liquibase changelogs and Flyway migrations, for column defaults;
+    /// Spring `application*.yml`, for gateway routes.
     fn resource(&self, rel: &str) -> bool {
+        if crate::config::kind(rel) == Some(crate::config::Kind::Spring) {
+            return true;
+        }
         let lower = rel.to_ascii_lowercase();
         let ext = lower.rsplit('.').next().unwrap_or("");
         matches!(ext, "xml" | "yaml" | "yml" | "sql")
             && (lower.contains("changelog") || lower.contains("liquibase") || lower.contains("db/migration") || lower.contains("flyway"))
     }
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
-        let mut found = domains::domains(&files.sources, &migrations::defaults(&files.resources));
+        let migrations: Vec<crate::source::TextFile> = files
+            .resources
+            .iter()
+            .filter(|f| crate::config::spring_profile(&f.rel).is_none())
+            .map(|f| crate::source::TextFile { rel: f.rel.clone(), text: f.text.clone() })
+            .collect();
+        let mut found = domains::domains(&files.sources, &migrations::defaults(&migrations));
         shape::attach(&files.sources, &mut found);
         found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
-        flow::flow(&files.sources, graph)
+        flow::flow(&files.sources, &files.resources, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         matches!(n.kind(), "method_declaration" | "constructor_declaration" | "compact_constructor_declaration")

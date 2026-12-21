@@ -454,6 +454,10 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
             return (client.len() > i && exact > 0).then_some((exact, false));
         }
         let c = client.get(i)?;
+        // `{**}`: a gateway forwards every path under here, which no single route is.
+        if c == "{**}" {
+            return None;
+        }
         if r.starts_with(':') {
             continue;
         }
@@ -1233,8 +1237,9 @@ fn names_host(url: &str) -> bool {
 fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &str, host_known: bool) -> Option<(&'r Route, bool)> {
     let path = client_path(url)?;
     let mut best: Vec<(usize, bool, &Route)> = Vec::new();
-    let accepts =
-        |r: &Route| r.method == "*" || method == "{?}" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD");
+    let accepts = |r: &Route| {
+        r.method == "*" || method == "{?}" || method == "*" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD")
+    };
     for r in routes.filter(|r| accepts(r)) {
         if let Some((exact, certain)) = fit(&r.path, &path) {
             match best.first().map(|b| b.0) {
@@ -1330,23 +1335,36 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
         return;
     }
     let service_of: HashMap<&str, Option<usize>> = routes.iter().map(|r| (r.endpoint.as_str(), services.owner(&r.at.file))).collect();
+    // Gateway routes forward what reaches them from outside; code in the gateway's own service does not call them.
+    let forwarding: BTreeSet<String> = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Requests && e.attrs.get("via").and_then(|v| v.as_str()) == Some("gateway"))
+        .map(|e| e.from.clone())
+        .collect();
     // (edge, the route it moves to and whether that is certain, how its URL was read)
     type Change<'r> = (usize, Option<(String, bool)>, Vec<Reading<'r>>);
     let mut changes: Vec<Change> = Vec::new();
     for (i, e) in graph.edges.iter().enumerate().filter(|(_, e)| e.kind == EdgeKind::Requests) {
         let Some((method, url)) = clients.get(&e.to) else { continue };
         let file = e.locations.first().map(|l| l.file.as_str()).unwrap_or("");
+        let caller = services.owner(file);
+        let callable = |r: &&Route| {
+            r.endpoint != e.from
+                && !(forwarding.contains(&r.endpoint) && caller.is_some() && service_of.get(r.endpoint.as_str()).copied().flatten() == caller)
+        };
         let readings: Vec<Reading> = services
             .expand(file, url)
             .into_iter()
             .map(|x| match services.target(&x.url) {
                 Some(t) => {
                     let index = services.list.iter().position(|s| std::ptr::eq(s, t.service));
-                    let own = routes.iter().filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);
+                    let own = routes.iter().filter(callable).filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);
                     let route = best_route(own, method, &x.url, true).map(|(r, certain)| (r, certain && t.by_name));
                     Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, via: x.via }
                 }
-                None => Reading { target: None, route: best_route(routes.iter(), method, &x.url, false), url: x.url, via: x.via },
+                // A gateway route never forwards to itself.
+                None => Reading { target: None, route: best_route(routes.iter().filter(callable), method, &x.url, false), url: x.url, via: x.via },
             })
             .collect();
         // Every reading that fits a route must fit the same one.

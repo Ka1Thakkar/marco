@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Dockerfile,
     /// A package or build manifest: where a module's code starts.
     Manifest,
+    /// A Spring Boot `application*.yml` or `.properties` (also `bootstrap*`).
+    Spring,
 }
 
 const MANIFESTS: [&str; 11] = [
@@ -75,7 +77,21 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     if MANIFESTS.contains(&name) {
         return Some(Kind::Manifest);
     }
+    if spring_profile(rel).is_some() && !rel.split('/').any(|p| p == "test" || p.starts_with("test-") || p.ends_with("Test")) {
+        return Some(Kind::Spring);
+    }
     None
+}
+
+/// For a Spring Boot configuration file, the profile it is for: `""` for
+/// `application.yml`, `docker` for `application-docker.properties`.
+pub(crate) fn spring_profile(rel: &str) -> Option<&str> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = [".yml", ".yaml", ".properties"].iter().find_map(|e| name.strip_suffix(e))?;
+    ["application", "bootstrap"].iter().find_map(|b| match stem.strip_prefix(b)? {
+        "" => Some(""),
+        rest => rest.strip_prefix('-').filter(|p| !p.is_empty()),
+    })
 }
 
 /// Hidden files worth reading: `.env` and its variants. Other hidden files and
@@ -385,6 +401,155 @@ fn split_words(s: &str) -> Vec<String> {
     out
 }
 
+// Spring Boot ------------------------------------------------------------------
+
+/// A property a Spring configuration file sets: its key in dotted form
+/// (`orders.base-url`, `clients[0].url`), its value, the line it is on, and
+/// the profile the file or YAML document is for (`""` for every profile).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Property {
+    pub key: String,
+    pub value: String,
+    pub line: usize,
+    pub profile: String,
+}
+
+/// The properties of an `application*.yml` or `application*.properties`.
+pub(crate) fn spring_properties(rel: &str, src: &str) -> Vec<Property> {
+    let file_profile = spring_profile(rel).unwrap_or("").to_string();
+    let mut out = Vec::new();
+    if rel.ends_with(".properties") {
+        for (key, value, line) in java_properties(src) {
+            out.push(Property { key, value, line, profile: file_profile.clone() });
+        }
+        return out;
+    }
+    for doc in yaml(src) {
+        let mut flat = Vec::new();
+        flatten(&doc, String::new(), &mut flat, 0);
+        // `spring.config.activate.on-profile: docker` (or the older `spring.profiles`) scopes a document.
+        let profile = flat
+            .iter()
+            .find(|(k, _, _)| k == "spring.config.activate.on-profile" || k == "spring.profiles")
+            .map(|(_, v, _)| v.clone())
+            .unwrap_or_else(|| file_profile.clone());
+        for (key, value, line) in flat {
+            out.push(Property { key, value, line, profile: profile.clone() });
+        }
+    }
+    out
+}
+
+fn flatten(y: &Yaml, prefix: String, out: &mut Vec<(String, String, usize)>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match &y.value {
+        Value::Map(entries) => {
+            for (k, v) in entries {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(v, key, out, depth + 1);
+            }
+        }
+        Value::List(items) => {
+            for (i, v) in items.iter().enumerate() {
+                flatten(v, format!("{prefix}[{i}]"), out, depth + 1);
+            }
+        }
+        Value::Str(s) if !prefix.is_empty() => out.push((prefix, s.clone(), y.line)),
+        _ => {}
+    }
+}
+
+/// `key=value`, `key: value` and `key value` lines, with `#` and `!` comments,
+/// `\` continuations and escapes.
+fn java_properties(src: &str) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    let mut lines = src.lines().enumerate();
+    while let Some((i, raw)) = lines.next() {
+        let mut l = raw.trim_start().to_string();
+        if l.is_empty() || l.starts_with('#') || l.starts_with('!') {
+            continue;
+        }
+        while l.ends_with('\\') && !l.ends_with("\\\\") {
+            l.pop();
+            match lines.next() {
+                Some((_, next)) => l.push_str(next.trim_start()),
+                None => break,
+            }
+        }
+        let split = l.char_indices().find(|&(j, c)| matches!(c, '=' | ':' | ' ' | '\t') && !l[..j].ends_with('\\'));
+        let (key, value) = match split {
+            Some((j, _)) => {
+                let rest = l[j..].trim_start_matches([' ', '\t']);
+                let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+                (&l[..j], rest.trim_start())
+            }
+            None => (l.as_str(), ""),
+        };
+        let unescape = |s: &str| s.replace("\\:", ":").replace("\\=", "=").replace("\\ ", " ");
+        out.push((unescape(key), unescape(value.trim_end()), i + 1));
+    }
+    out
+}
+
+/// The environment variable Spring's relaxed binding reads for a property:
+/// `orders.base-url` → `ORDERS_BASEURL`, `clients[0].url` → `CLIENTS_0_URL`.
+pub(crate) fn spring_env_name(key: &str) -> String {
+    key.replace(['.', '['], "_").replace([']', '-'], "").to_ascii_uppercase()
+}
+
+/// Spring placeholders: `${name}` and `${name:default}`, nested ones too,
+/// looked up with `lookup`. A name with no value and no default is left as written.
+pub(crate) fn spring_interpolate(value: &str, lookup: &mut dyn FnMut(&str) -> Option<String>, depth: usize) -> String {
+    if depth > 8 {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let body = &rest[i + 2..];
+        // The matching brace, past any nested `${...}` in a default.
+        let mut level = 1;
+        let mut end = None;
+        let bytes = body.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            if bytes[j] == b'$' && bytes.get(j + 1) == Some(&b'{') {
+                level += 1;
+                j += 1;
+            } else if bytes[j] == b'}' {
+                level -= 1;
+                if level == 0 {
+                    end = Some(j);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let Some(end) = end else {
+            out.push_str(&rest[i..]);
+            return out;
+        };
+        let inner = &body[..end];
+        let (name, default) = match inner.split_once(':') {
+            Some((n, d)) => (n.trim(), Some(d)),
+            None => (inner.trim(), None),
+        };
+        match lookup(name) {
+            Some(v) => out.push_str(&spring_interpolate(&v, lookup, depth + 1)),
+            None => match default {
+                Some(d) => out.push_str(&spring_interpolate(d, lookup, depth + 1)),
+                None => out.push_str(&format!("${{{inner}}}")),
+            },
+        }
+        rest = &body[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Compose-style interpolation: `${VAR}`, `${VAR:-default}`, `${VAR-default}`
 /// and `$VAR`, looked up with `lookup`. A variable with no value and no
 /// default is left as written.
@@ -484,5 +649,44 @@ mod tests {
         assert_eq!(kind("tests/fixtures/docker-compose.yml"), None);
         assert_eq!(join("deploy", "../services/order"), Some("services/order".into()));
         assert_eq!(join("", "../x"), None);
+        assert_eq!(kind("orders/src/main/resources/application.yml"), Some(Kind::Spring));
+        assert_eq!(kind("orders/src/main/resources/application-docker.properties"), Some(Kind::Spring));
+        assert_eq!(kind("orders/src/main/resources/bootstrap.yaml"), Some(Kind::Spring));
+        assert_eq!(kind("orders/src/test/resources/application.yml"), None);
+        assert_eq!(kind("orders/src/main/resources/applications.yml"), None);
+        assert_eq!(spring_profile("a/application-docker.yml"), Some("docker"));
+    }
+
+    #[test]
+    fn spring_yaml_and_properties() {
+        let y = spring_properties(
+            "r/application.yml",
+            "spring:\n  application:\n    name: orders\nclients:\n  payments:\n    url: ${PAYMENTS_URL:http://localhost:8082}\n---\nspring:\n  config:\n    activate:\n      on-profile: docker\nclients.payments.url: http://payments:8082\n",
+        );
+        let got: Vec<(&str, &str, usize, &str)> = y.iter().map(|p| (p.key.as_str(), p.value.as_str(), p.line, p.profile.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("spring.application.name", "orders", 3, ""),
+                ("clients.payments.url", "${PAYMENTS_URL:http://localhost:8082}", 6, ""),
+                ("spring.config.activate.on-profile", "docker", 11, "docker"),
+                ("clients.payments.url", "http://payments:8082", 12, "docker"),
+            ]
+        );
+        let p = spring_properties("r/application-k8s.properties", "# c\nserver.port=8081\norders.url : http://orders\\:80/\\\n  api\nflag\n");
+        let got: Vec<(&str, &str, usize, &str)> = p.iter().map(|p| (p.key.as_str(), p.value.as_str(), p.line, p.profile.as_str())).collect();
+        assert_eq!(got, [("server.port", "8081", 2, "k8s"), ("orders.url", "http://orders:80/api", 3, "k8s"), ("flag", "", 5, "k8s")]);
+    }
+
+    #[test]
+    fn spring_placeholders() {
+        let mut look = |k: &str| match k {
+            "HOST" => Some("orders".to_string()),
+            "base" => Some("http://${HOST}:${PORT:8080}".to_string()),
+            _ => None,
+        };
+        assert_eq!(spring_interpolate("${base}/x", &mut look, 0), "http://orders:8080/x");
+        assert_eq!(spring_interpolate("${MISSING:${HOST}}/${NONE}", &mut look, 0), "orders/${NONE}");
+        assert_eq!(spring_env_name("clients.payments.base-url"), "CLIENTS_PAYMENTS_BASEURL");
     }
 }

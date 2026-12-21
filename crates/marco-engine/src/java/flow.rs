@@ -15,29 +15,33 @@ use tree_sitter::Node;
 
 use super::constants::Constants;
 use super::domains::{enclosing_method, package_of, trigger_of};
+use super::gateway::{self, Forward};
+use super::http::Http;
 use super::{annotations, arguments};
 use crate::lang::Flow;
 use crate::source::SourceFile;
+use crate::source::TextFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
+use marco_graph::Location;
 
-const DECLS: [&str; 4] = ["class_declaration", "interface_declaration", "record_declaration", "enum_declaration"];
+pub(super) const DECLS: [&str; 4] = ["class_declaration", "interface_declaration", "record_declaration", "enum_declaration"];
 
-struct Class<'t> {
-    file: usize,
-    package: String,
-    name: String,
-    interface: bool,
+pub(super) struct Class<'t> {
+    pub file: usize,
+    pub package: String,
+    pub name: String,
+    pub interface: bool,
     /// Simple names of the superclass and the interfaces.
     supers: Vec<String>,
     /// Field name → simple type name.
-    fields: HashMap<String, String>,
+    pub fields: HashMap<String, String>,
     /// Method name → declarations with a body.
-    methods: HashMap<String, Vec<Node<'t>>>,
+    pub methods: HashMap<String, Vec<Node<'t>>>,
     constructors: bool,
 }
 
 /// `List<Order>` → `List`, `a.b.Order[]` → `Order`; `None` for `var` and primitives.
-fn simple_type(ty: &str) -> Option<String> {
+pub(super) fn simple_type(ty: &str) -> Option<String> {
     let base = ty.split('<').next()?.trim_end_matches("[]").trim();
     let name = base.rsplit('.').next()?.trim();
     name.chars().next().filter(|c| c.is_ascii_uppercase()).map(|_| name.to_string())
@@ -142,7 +146,7 @@ fn service(rel: &str) -> Option<&str> {
     Some(rel[..at].rsplit('/').next().unwrap_or(&rel[..at]))
 }
 
-const MAPPINGS: [(&str, &str); 6] = [
+pub(super) const MAPPINGS: [(&str, &str); 6] = [
     ("GetMapping", "GET"),
     ("PostMapping", "POST"),
     ("PutMapping", "PUT"),
@@ -161,9 +165,20 @@ fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
 
 /// Spring MVC routes: `@RequestMapping` on the class gives the prefix, a
 /// mapping annotation on a method gives the method and path.
-fn routes(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: &mut Flow) {
-    // (verb, path, location, handler, module) for every route, before the ids are named.
-    let mut found = Vec::new();
+/// Spring Cloud Gateway routes are routes too, each forwarding to a URL.
+fn routes<'f>(files: &'f [SourceFile], classes: &[Class], consts: &Constants, gateways: &'f [(Forward, Location, String)], flow: &mut Flow) {
+    // (verb, path, location, handler, module, forwarded URL) for every route, before the ids are named.
+    #[allow(clippy::type_complexity)]
+    let mut found: Vec<(String, String, Location, String, Option<&str>, Option<(String, String)>)> = Vec::new();
+    for (route, at, handler) in gateways {
+        let verbs = if route.verbs.is_empty() { vec!["*".to_string()] } else { route.verbs.clone() };
+        for pattern in &route.patterns {
+            for verb in &verbs {
+                let forward = (verb.clone(), route.url(pattern));
+                found.push((verb.clone(), spring_path("", pattern), at.clone(), handler.clone(), service(&at.file), Some(forward)));
+            }
+        }
+    }
     for class in classes.iter().filter(|c| !c.interface) {
         let file = &files[class.file];
         let src = file.text.as_str();
@@ -190,7 +205,7 @@ fn routes(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: &mu
                     for prefix in &prefixes {
                         for path in paths(args, class.file, src, consts) {
                             for verb in &verbs {
-                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel)));
+                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel), None));
                             }
                         }
                     }
@@ -201,13 +216,17 @@ fn routes(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: &mu
     // Several services in one repository each serve their own routes.
     let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).collect();
     let qualify = services.len() > 1;
-    for (verb, path, at, id, service) in found {
-        flow.http_route(&verb, &path, at, &id, "spring", service.filter(|_| qualify));
+    for (verb, path, at, id, service, forward) in found {
+        let framework = if forward.is_some() { "spring-cloud-gateway" } else { "spring" };
+        let route = flow.http_route(&verb, &path, at.clone(), &id, framework, service.filter(|_| qualify));
+        if let Some((method, url)) = forward {
+            flow.http_forward(&route, &method, &url, at);
+        }
     }
 }
 
 /// The syntax node that declares `class`.
-fn declaration<'t>(file: &'t SourceFile, class: &Class) -> Option<Node<'t>> {
+pub(super) fn declaration<'t>(file: &'t SourceFile, class: &Class) -> Option<Node<'t>> {
     let mut found = None;
     walk(file.tree_root(), &mut |n| {
         if found.is_none() && DECLS.contains(&n.kind()) && n.child_by_field_name("name").is_some_and(|v| text(v, &file.text) == class.name) {
@@ -318,7 +337,7 @@ fn listeners(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: 
 }
 
 /// The method a call sits in, as a flow function.
-fn caller(file: &SourceFile, n: Node, flow: &mut Flow) -> Option<String> {
+pub(super) fn caller(file: &SourceFile, n: Node, flow: &mut Flow) -> Option<String> {
     let m = enclosing_method(n)?;
     let (id, name) = fn_id(file, m);
     flow.function(&id, &name, loc(file, m));
@@ -382,7 +401,14 @@ fn publishers(files: &[SourceFile], events: &BTreeSet<String>, topics: &BTreeSet
 
 /// The simple type a name has where `at` is: a local, a parameter, or a field
 /// of the class around it (or one of its superclasses).
-fn type_of(name: &str, at: Node, src: &str, class: Option<&Class>, by_name: &HashMap<&str, Vec<usize>>, classes: &[Class]) -> Option<String> {
+pub(super) fn type_of(
+    name: &str,
+    at: Node,
+    src: &str,
+    class: Option<&Class>,
+    by_name: &HashMap<&str, Vec<usize>>,
+    classes: &[Class],
+) -> Option<String> {
     // Locals and parameters of the enclosing methods and lambdas.
     let mut cur = at.parent();
     while let Some(scope) = cur {
@@ -475,7 +501,7 @@ fn targets<'t>(ty: usize, method: &str, classes: &'t [Class<'t>], by_name: &Hash
     out
 }
 
-fn calls(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
+fn calls(files: &[SourceFile], classes: &[Class], http: &Http, flow: &mut Flow) {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, c) in classes.iter().enumerate() {
         by_name.entry(c.name.as_str()).or_default().push(i);
@@ -540,6 +566,14 @@ fn calls(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
                 _ => return,
             };
             let Some(ty) = ty else { return };
+            // A method of a Feign or Retrofit interface sends an HTTP request.
+            if let Some(requests) = http.declared(ty, &method) {
+                let Some(from) = caller(file, n, flow) else { return };
+                for (verb, url, library) in requests {
+                    flow.http_call(&from, verb, url, loc(file, n), library, one_line(text(n, src), 100));
+                }
+                return;
+            }
             let found = targets(ty, &method, classes, &by_name);
             if found.is_empty() || found.len() > 3 {
                 return;
@@ -563,14 +597,18 @@ fn calls(files: &[SourceFile], classes: &[Class], flow: &mut Flow) {
     }
 }
 
-pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
+pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) -> Flow {
     let mut flow = Flow::default();
     let classes = classes(files);
     let consts = Constants::new(files);
-    routes(files, &classes, &consts, &mut flow);
+    let http = Http::new(files, &classes, &consts);
+    let mut gateways: Vec<(Forward, Location, String)> = gateway::configured(resources).into_iter().map(|(f, at)| (f, at, String::new())).collect();
+    gateways.extend(http.gateway_routes(&mut flow));
+    routes(files, &classes, &consts, &gateways, &mut flow);
     let (events, topics) = listeners(files, &classes, &consts, &mut flow);
     publishers(files, &events, &topics, &consts, &mut flow);
-    calls(files, &classes, &mut flow);
+    http.clients(&mut flow);
+    calls(files, &classes, &http, &mut flow);
     flow.prune(graph);
     flow
 }
