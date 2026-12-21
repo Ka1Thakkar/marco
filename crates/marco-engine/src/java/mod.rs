@@ -10,6 +10,9 @@ mod migrations;
 mod queries;
 mod shape;
 
+pub(crate) use flow::{MAPPINGS, service, spring_path};
+pub(crate) use http::{REST_TEMPLATE, VERBS, format_spec, join, placeholders};
+
 use ast_grep_language::SupportLang;
 use marco_graph::Graph;
 use tree_sitter::Node;

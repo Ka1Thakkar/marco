@@ -5162,3 +5162,171 @@ public class Client {
     let calls: Vec<&str> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.as_str()).collect();
     assert_eq!(calls, ["endpoint:http:GET {env:clients.orders.url}/orders"]);
 }
+
+#[test]
+fn kotlin_clients_and_routes_link_across_services() {
+    let compose = r#"
+services:
+  orders:
+    build: ./orders
+    environment:
+      USERS_URL: http://users:8080
+  users:
+    build: ./users
+  stock:
+    build: ./stock
+"#;
+    let orders = r#"
+package shop.orders
+
+@ConfigurationProperties("clients.stock")
+data class StockProps(val baseUrl: String)
+
+@FeignClient(name = "users")
+interface UsersClient {
+    @GetMapping("/users/{id}")
+    fun find(@PathVariable("id") id: Long): User
+}
+
+interface StockApi {
+    @GET("stock/{sku}")
+    suspend fun stock(@Path("sku") sku: String): Stock
+}
+
+@Configuration
+class Clients {
+    @Bean
+    fun stockApi(props: StockProps): StockApi = Retrofit.Builder().baseUrl(props.baseUrl).build().create(StockApi::class.java)
+}
+
+@Service
+class OrderService(
+    private val rest: RestTemplate,
+    private val users: UsersClient,
+    private val stock: StockApi,
+    @Value("\${users.url}") private val usersUrl: String,
+) {
+    private val ktor = HttpClient(CIO) { defaultRequest { url("http://stock:9000") } }
+    private val web = WebClient.create(usersUrl)
+
+    suspend fun place(id: Long, sku: String) {
+        rest.getForObject("$usersUrl/users/$id", User::class.java)
+        users.find(id)
+        stock.stock(sku)
+        ktor.get("/stock/$sku")
+        web.get().uri("/users/{id}", id).retrieve()
+        val request = Request.Builder().url("${usersUrl}/users/${id}").get().build()
+    }
+}
+"#;
+    let users = r#"
+package shop.users
+
+@RestController
+@RequestMapping("/users")
+class UserController {
+    @GetMapping("/{id}")
+    fun get(@PathVariable id: Long): User? = null
+}
+"#;
+    let stock = r#"
+package shop.stock
+
+fun Application.module() {
+    routing {
+        route("/stock") {
+            get("/{sku}") { call.respond("ok") }
+        }
+    }
+}
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("orders/build.gradle.kts", ""),
+            (
+                "orders/src/main/resources/application.yml",
+                "users:\n  url: ${USERS_URL:http://localhost:8080}\nclients:\n  stock:\n    base-url: http://stock:9000/\n",
+            ),
+            ("orders/src/main/kotlin/shop/orders/Orders.kt", orders),
+            ("users/build.gradle.kts", ""),
+            ("users/src/main/kotlin/shop/users/UserController.kt", users),
+            ("stock/build.gradle.kts", ""),
+            ("stock/src/main/kotlin/shop/stock/Routes.kt", stock),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut requests: Vec<(String, String)> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.ends_with("OrderService.place"))
+        .map(|e| (e.attrs["via"].as_str().unwrap_or("").to_string(), e.to.clone()))
+        .collect();
+    requests.sort();
+    let (user, stock) = ("endpoint:http:users:GET /users/:id".to_string(), "endpoint:http:stock:GET /stock/:sku".to_string());
+    assert_eq!(
+        requests,
+        [
+            ("feign".to_string(), user.clone()),
+            ("ktor".into(), stock.clone()),
+            ("okhttp".into(), user.clone()),
+            ("resttemplate".into(), user.clone()),
+            ("retrofit".into(), stock.clone()),
+            ("webclient".into(), user.clone()),
+        ],
+        "{:#?}",
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| (&e.to, &e.attrs)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ktor_routes_in_route_extension_functions_take_their_callers_prefixes() {
+    let app = r#"
+package conf
+
+fun Application.module() {
+    routing {
+        get("/healthz") { call.respond("ok") }
+        route("/{year}") { yearRoutes() }
+        route("/v2") { userRoutes() }
+    }
+}
+
+private fun Route.yearRoutes() {
+    userRoutes()
+    route("/votes") { get { call.respond("ok") } }
+}
+
+fun Route.userRoutes() {
+    post("sign") { call.respond("ok") }
+}
+
+fun Route.orphanRoutes() {
+    get("/orphan/list") { call.respond("ok") }
+}
+
+class Images(private val client: HttpClient, private val imagesUrl: String) {
+    suspend fun fetch(imageId: String) = client.get("$imagesUrl/$imageId")
+}
+"#;
+    let g = index_sources(&[("build.gradle.kts", ""), ("src/main/kotlin/conf/App.kt", app)], &[]).unwrap();
+    let mut routes: Vec<&str> = g.nodes.iter().filter(|n| n.id.starts_with("endpoint:http:") && !n.id.contains('{')).map(|n| n.id.as_str()).collect();
+    routes.sort();
+    assert_eq!(
+        routes,
+        [
+            "endpoint:http:GET /:year/votes",
+            "endpoint:http:GET /healthz",
+            "endpoint:http:GET /orphan/list",
+            "endpoint:http:POST /:year/sign",
+            "endpoint:http:POST /v2/sign",
+        ]
+    );
+    // Only unknowns where `/healthz` has a literal: not a call to it.
+    assert!(
+        !g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Requests && e.to == "endpoint:http:GET /healthz"),
+        "{:#?}",
+        g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect::<Vec<_>>()
+    );
+}

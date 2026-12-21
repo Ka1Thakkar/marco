@@ -114,7 +114,7 @@ fn classes(files: &[SourceFile]) -> Vec<Class<'_>> {
 }
 
 /// `{id}` and `{id:\d+}` → `:id`; `**` → `:rest*`; leading slash, no trailing one.
-fn spring_path(prefix: &str, path: &str) -> String {
+pub(crate) fn spring_path(prefix: &str, path: &str) -> String {
     let mut out = String::new();
     for part in format!("{prefix}/{path}").split('/').filter(|p| !p.is_empty()) {
         out.push('/');
@@ -141,12 +141,12 @@ fn paths(args: Option<Node>, fi: usize, src: &str, consts: &Constants) -> Vec<St
 
 /// The module a file belongs to: the folder that holds its `src/` (a Maven
 /// or Gradle module), or `None` at the repository root.
-fn service(rel: &str) -> Option<&str> {
+pub(crate) fn service(rel: &str) -> Option<&str> {
     let at = rel.find("/src/")?;
     Some(rel[..at].rsplit('/').next().unwrap_or(&rel[..at]))
 }
 
-pub(super) const MAPPINGS: [(&str, &str); 6] = [
+pub(crate) const MAPPINGS: [(&str, &str); 6] = [
     ("GetMapping", "GET"),
     ("PostMapping", "POST"),
     ("PutMapping", "PUT"),
