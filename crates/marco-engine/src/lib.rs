@@ -5,6 +5,7 @@
 
 mod build;
 mod callers;
+mod config;
 mod defaults;
 mod domains;
 mod explicit;
@@ -20,6 +21,7 @@ mod prisma;
 mod python;
 mod recognize;
 mod rust;
+mod services;
 mod shape;
 pub mod snippet;
 mod source;
@@ -78,7 +80,9 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     }
     let files = sources
         .iter()
-        .filter(|(rel, _)| !rel.ends_with(".prisma") && !rel.ends_with(".rs") && !rel.ends_with(".sql") && !claimed.contains(rel))
+        .filter(|(rel, _)| {
+            !rel.ends_with(".prisma") && !rel.ends_with(".rs") && !rel.ends_with(".sql") && !claimed.contains(rel) && config::kind(rel).is_none()
+        })
         .map(|(rel, text)| SourceFile::parse(rel, text.to_string()))
         .collect();
     let ws = Workspace {
@@ -88,6 +92,11 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         schemas,
         sql,
         langs,
+        configs: sources
+            .iter()
+            .filter(|(rel, _)| config::kind(rel).is_some())
+            .map(|(rel, text)| config::ConfigFile { rel: rel.to_string(), text: text.to_string() })
+            .collect(),
     };
     analyze("(memory)".into(), ws, &types::TypeIndex::default())
 }
@@ -137,8 +146,14 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let flows: Vec<lang::Flow> = langs.iter().map(|(l, files)| l.flow(files, &graph)).collect();
     let routes: Vec<&lang::HttpRoute> = flows.iter().flat_map(|f| &f.routes).collect();
     let declared: BTreeSet<&str> = flows.iter().flat_map(|f| f.nodes.keys()).filter(|id| id.starts_with("endpoint:")).map(String::as_str).collect();
-    links::append(&mut graph, &ws.files, &facts, links, &routes, &declared);
+    let mut routes = links::append(&mut graph, &ws.files, &facts, links, &routes, &declared);
     lang::merge(&mut graph, flows);
+    // Clients in every language are matched once all routes are in, through
+    // the services the configuration declares.
+    let services = services::discover(&ws.configs);
+    links::split_shared_routes(&mut graph, &mut routes, &services);
+    links::link_http_calls(&mut graph, &routes, &services);
+    services.append(&mut graph);
     links::mirrors(&mut graph, &domains);
     lap("graph");
     flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);

@@ -4,6 +4,7 @@
 
 mod domains;
 mod flow;
+mod http;
 mod shape;
 
 use ast_grep_language::SupportLang;

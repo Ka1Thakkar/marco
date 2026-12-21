@@ -1,0 +1,726 @@
+//! Services: the deployable units of a workspace and how they find each other.
+//!
+//! A service is a docker-compose service, a folder with a Dockerfile, a Helm
+//! chart, or (when nothing else covers it) a folder with a package manifest.
+//! Each has the folder its code is in, the host names other services reach it
+//! by (compose service name, `container_name`, `hostname`, network aliases,
+//! chart names), the ports it publishes on the host, and its environment
+//! (compose `environment` and `env_file`, Helm values, `.env` files in its
+//! folder, Dockerfile `ENV`), every value with the line that sets it.
+//!
+//! Client code names a URL through a placeholder (`{env:PRODUCT_URL}`); the
+//! service the code runs in says what that variable is set to, and the host in
+//! the value says which service is called. Nothing is run and nothing is
+//! guessed beyond what the files say.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
+use serde_json::json;
+
+use crate::config::{self, ConfigFile, Kind, Yaml, dir, join};
+
+/// A value set for a variable, and where.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Setting {
+    pub value: String,
+    pub at: Location,
+}
+
+#[derive(Debug)]
+pub(crate) struct Service {
+    pub name: String,
+    /// The folder the service's code is in (`""` is the workspace root);
+    /// `None` for a service that only runs an image.
+    pub root: Option<String>,
+    /// What declared it: `compose`, `dockerfile`, `helm` or `package`.
+    pub source: &'static str,
+    pub image: Option<String>,
+    pub hosts: BTreeSet<String>,
+    /// Ports published on the host machine (`8001:8000` publishes 8001).
+    pub ports: BTreeSet<u16>,
+    /// Variable → values, the most specific first.
+    pub env: BTreeMap<String, Vec<Setting>>,
+    pub at: Location,
+}
+
+impl Service {
+    pub fn id(&self) -> String {
+        format!("service:{}", self.name)
+    }
+
+    fn set(&mut self, key: &str, value: String, at: Location) {
+        let values = self.env.entry(key.to_string()).or_default();
+        if !values.iter().any(|s| s.value == value) {
+            values.push(Setting { value, at });
+        }
+    }
+
+    fn owns(&self, rel: &str) -> Option<usize> {
+        let root = self.root.as_deref()?;
+        if root.is_empty() {
+            Some(0)
+        } else if rel.starts_with(root) && rel.as_bytes().get(root.len()) == Some(&b'/') {
+            Some(root.len())
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Services {
+    pub list: Vec<Service>,
+}
+
+/// A URL a client may call, with the settings that gave its placeholders values.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Expanded {
+    pub url: String,
+    pub via: Vec<(String, Setting)>,
+}
+
+/// The service a URL's host names, and whether the match is by name (`true`)
+/// or only by a published port on localhost (`false`).
+pub(crate) struct Target<'s> {
+    pub service: &'s Service,
+    pub by_name: bool,
+}
+
+fn location(rel: &str, line: usize, column: usize) -> Location {
+    Location { file: rel.into(), line, column }
+}
+
+fn yaml_at(rel: &str, y: &Yaml) -> Location {
+    location(rel, y.line, y.column)
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A host port from a compose port: `"8001:8000"`, `"127.0.0.1:8001:8000"`,
+/// `{published: 8001}`. A bare container port publishes no fixed host port.
+fn published(port: &Yaml) -> Option<u16> {
+    if let Some(p) = port.get("published") {
+        return p.str()?.parse().ok();
+    }
+    let s = port.str()?;
+    let s = s.split('/').next()?;
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    parts[parts.len() - 2].parse().ok()
+}
+
+/// Settings from a compose `environment`: a list of `KEY=value` or a map.
+/// A key with no value comes from the shell and is skipped.
+fn environment(env: &Yaml) -> Vec<(String, String, &Yaml)> {
+    let mut out = Vec::new();
+    for item in env.items() {
+        if let Some((k, v)) = item.str().and_then(|s| s.split_once('=')) {
+            out.push((k.trim().to_string(), v.to_string(), item));
+        }
+    }
+    for (k, v) in env.entries() {
+        if let Some(s) = v.str() {
+            out.push((k.clone(), s.to_string(), v));
+        }
+    }
+    out
+}
+
+const ENV_KEYS: [&str; 9] = ["env", "extraEnv", "extraEnvs", "environment", "envVars", "extraEnvVars", "envs", "variables", "configMap"];
+
+/// Variables a Helm values file sets: maps of `KEY: value` and lists of
+/// `{name, value}` under keys named like `env`, at any depth.
+fn helm_env<'y>(values: &'y Yaml, out: &mut Vec<(String, String, &'y Yaml)>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    for (k, v) in values.entries() {
+        if ENV_KEYS.iter().any(|e| e.eq_ignore_ascii_case(k)) {
+            for item in v.items() {
+                if let (Some(name), Some(value)) = (item.get("name").and_then(Yaml::str), item.get("value"))
+                    && let Some(s) = value.str()
+                {
+                    out.push((name.to_string(), s.to_string(), value));
+                }
+            }
+            for (name, value) in v.entries() {
+                if let Some(s) = value.str()
+                    && config::env_name(name)
+                {
+                    out.push((name.clone(), s.to_string(), value));
+                }
+            }
+        }
+        helm_env(v, out, depth + 1);
+    }
+}
+
+/// How specific a `.env` file is: the real file first, then local and
+/// environment variants, then templates and examples.
+fn env_rank(rel: &str) -> u8 {
+    let name = basename(rel).to_ascii_lowercase();
+    if name == ".env" {
+        0
+    } else if name.contains("example") || name.contains("sample") || name.contains("template") || name.contains("dist") {
+        3
+    } else if name.contains("local") || name.contains("dev") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Discover the services of a workspace from its configuration files.
+pub(crate) fn discover(files: &[ConfigFile]) -> Services {
+    let by_rel: BTreeMap<&str, &ConfigFile> = files.iter().map(|f| (f.rel.as_str(), f)).collect();
+    let of_kind = |k: Kind| files.iter().filter(move |f| config::kind(&f.rel) == Some(k));
+    let mut list: Vec<Service> = Vec::new();
+
+    // docker-compose: override files after the files they override, so a
+    // service keeps its base file's location.
+    // Dockerfiles a compose `build` names, so they are not services a second time.
+    let mut built: BTreeSet<String> = BTreeSet::new();
+    let mut composes: Vec<&ConfigFile> = of_kind(Kind::Compose).collect();
+    composes.sort_by_key(|f| (f.rel.contains("override"), f.rel.clone()));
+    for file in composes {
+        let base = dir(&file.rel);
+        // Compose reads `.env` beside the compose file for `${VAR}` interpolation.
+        let dotenv: Vec<config::Line> =
+            by_rel.get(join(base, ".env").unwrap_or_default().as_str()).map(|f| config::dotenv(&f.text)).unwrap_or_default();
+        let lookup = |k: &str| dotenv.iter().find(|l| l.key == k).map(|l| l.value.clone());
+        for doc in config::yaml(&file.text) {
+            let Some(services) = doc.get("services") else { continue };
+            for (key, svc) in services.entries() {
+                let build = svc.get("build");
+                let context = build.and_then(|b| b.str().or_else(|| b.get("context").and_then(Yaml::str)));
+                let root = context.and_then(|c| join(base, &config::interpolate(c, &lookup)));
+                if let Some(r) = &root {
+                    let dockerfile = build.and_then(|b| b.get("dockerfile")).and_then(Yaml::str).unwrap_or("Dockerfile");
+                    built.extend(join(r, dockerfile));
+                }
+                let at = location(&file.rel, svc.line, svc.column);
+                let existing = list.iter().position(|s| s.source == "compose" && s.hosts.contains(&key.to_ascii_lowercase()));
+                let i = match existing {
+                    Some(i) if root.is_none() || list[i].root.is_none() || list[i].root == root => i,
+                    other => {
+                        // The same name in another compose project: qualify it with that project's folder.
+                        let name = if other.is_some() { format!("{}/{key}", basename(base)) } else { key.clone() };
+                        list.push(Service {
+                            name,
+                            root: None,
+                            source: "compose",
+                            image: None,
+                            hosts: BTreeSet::new(),
+                            ports: BTreeSet::new(),
+                            env: BTreeMap::new(),
+                            at,
+                        });
+                        list.len() - 1
+                    }
+                };
+                let s = &mut list[i];
+                if s.root.is_none() {
+                    s.root = root;
+                }
+                if let Some(image) = svc.get("image").and_then(Yaml::str) {
+                    s.image.get_or_insert_with(|| image.to_string());
+                }
+                s.hosts.insert(key.to_ascii_lowercase());
+                for k in ["container_name", "hostname"] {
+                    if let Some(h) = svc.get(k).and_then(Yaml::str) {
+                        s.hosts.insert(config::interpolate(h, &lookup).to_ascii_lowercase());
+                    }
+                }
+                if let Some(networks) = svc.get("networks") {
+                    for (_, n) in networks.entries() {
+                        for alias in n.get("aliases").map(Yaml::items).unwrap_or_default() {
+                            if let Some(a) = alias.str() {
+                                s.hosts.insert(a.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                for p in svc.get("ports").map(Yaml::items).unwrap_or_default() {
+                    if let Some(port) = published(p) {
+                        s.ports.insert(port);
+                    }
+                }
+                if let Some(env) = svc.get("environment") {
+                    for (k, v, y) in environment(env) {
+                        s.set(&k, config::interpolate(&v, &lookup), yaml_at(&file.rel, y));
+                    }
+                }
+                let env_files: Vec<&Yaml> = match svc.get("env_file") {
+                    Some(y) if y.str().is_some() => vec![y],
+                    Some(y) => y.items().iter().collect(),
+                    None => Vec::new(),
+                };
+                for f in env_files {
+                    let Some(path) = f.str().or_else(|| f.get("path").and_then(Yaml::str)) else { continue };
+                    let Some(rel) = join(base, path) else { continue };
+                    if let Some(env) = by_rel.get(rel.as_str()) {
+                        for l in config::dotenv(&env.text) {
+                            s.set(&l.key, l.value, location(&rel, l.line, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A folder with a Dockerfile that no compose service builds.
+    for file in of_kind(Kind::Dockerfile) {
+        let root = dir(&file.rel).to_string();
+        if built.contains(&file.rel) || list.iter().any(|s| s.root.as_deref() == Some(root.as_str())) {
+            continue;
+        }
+        let name = if root.is_empty() { "app".to_string() } else { basename(&root).to_string() };
+        list.push(Service {
+            hosts: BTreeSet::from([name.to_ascii_lowercase()]),
+            name,
+            root: Some(root),
+            source: "dockerfile",
+            image: None,
+            ports: BTreeSet::new(),
+            env: BTreeMap::new(),
+            at: location(&file.rel, 1, 1),
+        });
+    }
+
+    // Helm charts: joined to the service they deploy by name or image, else
+    // services of their own that other services can still call by host.
+    for chart in of_kind(Kind::Chart) {
+        let base = dir(&chart.rel);
+        let Some(doc) = config::yaml(&chart.text).into_iter().next() else { continue };
+        let Some(name) = doc.get("name").and_then(Yaml::str).map(String::from) else { continue };
+        let mut hosts = BTreeSet::from([name.to_ascii_lowercase()]);
+        let mut images = BTreeSet::new();
+        let mut settings = Vec::new();
+        let values: Vec<&ConfigFile> = of_kind(Kind::Values).filter(|v| dir(&v.rel) == base).collect();
+        for v in values {
+            for doc in config::yaml(&v.text) {
+                for k in ["fullnameOverride", "nameOverride"] {
+                    if let Some(h) = doc.get(k).and_then(Yaml::str).filter(|h| !h.is_empty()) {
+                        hosts.insert(h.to_ascii_lowercase());
+                    }
+                }
+                if let Some(repo) = doc.get("image").and_then(|i| i.get("repository")).and_then(Yaml::str) {
+                    images.insert(basename(repo).to_ascii_lowercase());
+                }
+                let mut env = Vec::new();
+                helm_env(&doc, &mut env, 0);
+                settings.extend(env.into_iter().map(|(k, val, y)| (k, val, yaml_at(&v.rel, y))));
+            }
+        }
+        let matches = |s: &Service| {
+            let names: BTreeSet<String> = s
+                .hosts
+                .iter()
+                .cloned()
+                .chain([s.name.to_ascii_lowercase()])
+                .chain(s.root.as_deref().map(|r| basename(r).to_ascii_lowercase()))
+                .collect();
+            hosts.iter().chain(&images).any(|h| names.contains(h))
+        };
+        let i = match list.iter().position(|s| s.root.is_some() && matches(s)) {
+            Some(i) => i,
+            None => {
+                list.push(Service {
+                    name: name.clone(),
+                    root: None,
+                    source: "helm",
+                    image: None,
+                    hosts: BTreeSet::new(),
+                    ports: BTreeSet::new(),
+                    env: BTreeMap::new(),
+                    at: location(&chart.rel, doc.line, doc.column),
+                });
+                list.len() - 1
+            }
+        };
+        let s = &mut list[i];
+        s.hosts.extend(hosts);
+        for (k, v, at) in settings {
+            s.set(&k, v, at);
+        }
+    }
+
+    // Package manifests not inside a deployable service: frontends deployed as
+    // static files, libraries. The workspace root counts only when nothing else does.
+    let mut manifests: Vec<String> = of_kind(Kind::Manifest).map(|f| dir(&f.rel).to_string()).collect::<BTreeSet<_>>().into_iter().collect();
+    // A service built from the workspace root (a monorepo image) does not hide the packages in it.
+    manifests.retain(|m| {
+        !list.iter().any(|s| {
+            s.root.as_deref() == Some(m.as_str()) || (s.root.as_deref().is_some_and(|r| !r.is_empty()) && s.owns(&format!("{m}/x")).is_some())
+        })
+    });
+    // Outermost first: a manifest inside another uncovered manifest folder belongs to it.
+    let mut kept: Vec<String> = Vec::new();
+    for m in manifests.iter().filter(|m| !m.is_empty()) {
+        if !kept.iter().any(|k| m.starts_with(&format!("{k}/"))) {
+            kept.push(m.clone());
+        }
+    }
+    let code_services = list.iter().filter(|s| s.root.is_some()).count();
+    if kept.is_empty() && code_services == 0 && manifests.iter().any(|m| m.is_empty()) {
+        kept.push(String::new());
+    }
+    // One package alone is the whole application, not a system of services.
+    if code_services + kept.len() > 1 || code_services > 0 {
+        for root in kept {
+            let name = if root.is_empty() { "app".to_string() } else { basename(&root).to_string() };
+            let manifest = files.iter().find(|f| config::kind(&f.rel) == Some(Kind::Manifest) && dir(&f.rel) == root).map(|f| f.rel.clone());
+            list.push(Service {
+                hosts: BTreeSet::from([name.to_ascii_lowercase()]),
+                name,
+                root: Some(root),
+                source: "package",
+                image: None,
+                ports: BTreeSet::new(),
+                env: BTreeMap::new(),
+                at: location(&manifest.unwrap_or_default(), 1, 1),
+            });
+        }
+    }
+
+    // Names are ids: the same name twice is told apart by folder, then by number.
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    for s in &mut list {
+        if !taken.contains(&s.name) {
+            taken.insert(s.name.clone());
+            continue;
+        }
+        let by_folder = s.root.as_deref().filter(|r| !r.is_empty()).map(|r| r.replace('/', "-"));
+        let name = by_folder
+            .filter(|n| !taken.contains(n))
+            .unwrap_or_else(|| (2..).map(|i| format!("{}-{i}", s.name)).find(|n| !taken.contains(n)).unwrap_or_default());
+        taken.insert(name.clone());
+        s.name = name;
+    }
+
+    let mut services = Services { list };
+
+    // `.env` files in a service's folder, the real file before templates.
+    let mut envs: Vec<&ConfigFile> = of_kind(Kind::Env).collect();
+    envs.sort_by_key(|f| (env_rank(&f.rel), f.rel.clone()));
+    for f in envs {
+        let Some(i) = services.owner(&f.rel) else { continue };
+        for l in config::dotenv(&f.text) {
+            services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
+        }
+    }
+    for f in of_kind(Kind::Dockerfile) {
+        let Some(i) = services.owner(&f.rel) else { continue };
+        for l in config::dockerfile_env(&f.text) {
+            services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
+        }
+    }
+    services
+}
+
+/// `{env:NAME}` or `{env:NAME=default}` markers in a URL, as (start, end, name, default).
+fn markers(url: &str) -> Vec<(usize, usize, &str, Option<&str>)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = url[from..].find("{env:").map(|i| i + from) {
+        let Some(end) = url[i..].find('}').map(|e| e + i) else { break };
+        let body = &url[i + 5..end];
+        let (name, default) = match body.split_once('=') {
+            Some((n, d)) => (n, Some(d)),
+            None => (body, None),
+        };
+        out.push((i, end + 1, name, default));
+        from = end + 1;
+    }
+    out
+}
+
+/// The host and port of a URL, lowercased.
+fn host_port(url: &str) -> Option<(String, Option<u16>)> {
+    let rest = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse().ok()),
+        _ => (authority, None),
+    };
+    (!host.is_empty() && !host.contains('{')).then(|| (host.to_ascii_lowercase(), port))
+}
+
+impl Services {
+    /// The service whose folder holds `rel`: the most specific one.
+    pub fn owner(&self, rel: &str) -> Option<usize> {
+        self.list.iter().enumerate().filter_map(|(i, s)| s.owns(rel).map(|depth| (depth, i))).max().map(|(_, i)| i)
+    }
+
+    pub fn of_file(&self, rel: &str) -> Option<&Service> {
+        self.owner(rel).map(|i| &self.list[i])
+    }
+
+    /// The services whose folders hold `rel`, the most specific first: a
+    /// package, then the monorepo image built around it.
+    fn enclosing(&self, rel: &str) -> Vec<&Service> {
+        let mut found: Vec<(usize, &Service)> = self.list.iter().filter_map(|s| s.owns(rel).map(|d| (d, s))).collect();
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// The URLs a client URL may be in code at `rel`, each `{env:...}` marker
+    /// replaced by a value the service's environment gives it, or by its
+    /// default in code. A marker with neither is left as `{NAME}`.
+    pub fn expand(&self, rel: &str, url: &str) -> Vec<Expanded> {
+        let found = markers(url);
+        if found.is_empty() {
+            return vec![Expanded { url: url.into(), via: Vec::new() }];
+        }
+        let services = self.enclosing(rel);
+        let mut out = vec![Expanded { url: String::new(), via: Vec::new() }];
+        let mut last = 0;
+        for (start, end, name, default) in found {
+            let literal = &url[last..start];
+            // Exact first; settings libraries such as pydantic match names in any case.
+            // The most specific service that sets it.
+            let (key, settings) = services
+                .iter()
+                .find_map(|s| s.env.get_key_value(name).or_else(|| s.env.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))))
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .unwrap_or((name, Vec::new()));
+            let settings: Vec<Setting> = settings.into_iter().filter(|s| !s.value.is_empty()).collect();
+            let choices: Vec<(String, Option<Setting>)> = if !settings.is_empty() {
+                settings.into_iter().map(|s| (s.value.clone(), Some(s))).collect()
+            } else {
+                vec![(default.map(String::from).unwrap_or_else(|| format!("{{{name}}}")), None)]
+            };
+            let mut next = Vec::new();
+            for e in &out {
+                for (value, setting) in &choices {
+                    let mut via = e.via.clone();
+                    if let Some(s) = setting {
+                        via.push((key.to_string(), s.clone()));
+                    }
+                    next.push(Expanded { url: format!("{}{literal}{value}", e.url), via });
+                }
+            }
+            // A variable set many ways multiplies the choices; a few are enough.
+            next.truncate(8);
+            out = next;
+            last = end;
+        }
+        for e in &mut out {
+            e.url.push_str(&url[last..]);
+        }
+        out
+    }
+
+    /// The service a URL calls, from its host: a host name a service answers
+    /// to, or a port a service publishes on localhost.
+    pub fn target(&self, url: &str) -> Option<Target<'_>> {
+        let (host, port) = host_port(url)?;
+        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "host.docker.internal") {
+            let port = port?;
+            let mut found = self.list.iter().filter(|s| s.ports.contains(&port));
+            let one = found.next()?;
+            return found.next().is_none().then_some(Target { service: one, by_name: false });
+        }
+        // Kubernetes names: `orders`, `orders.shop`, `orders.shop.svc.cluster.local`.
+        let first = host.split('.').next().unwrap_or(&host);
+        let dotted = host.contains('.');
+        let k8s = host.ends_with(".svc") || host.ends_with(".svc.cluster.local") || host.split('.').count() == 2;
+        let mut found = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first)));
+        let one = found.next()?;
+        found.next().is_none().then_some(Target { service: one, by_name: true })
+    }
+
+    /// Service nodes, and `contains` edges to the endpoints each one serves.
+    pub fn append(&self, graph: &mut Graph) {
+        if self.list.is_empty() {
+            return;
+        }
+        let provenance = |reason: &str| Provenance {
+            source: Source::Config,
+            rule: Some("services".into()),
+            confidence: Confidence::High,
+            reason: Some(reason.into()),
+        };
+        let mut edges = Vec::new();
+        for n in graph.nodes.iter().filter(|n| n.kind == NodeKind::Endpoint && (n.attrs.contains_key("path") || graph_serves(graph, &n.id))) {
+            let Some(at) = n.locations.first() else { continue };
+            if let Some(s) = self.of_file(&at.file) {
+                edges.push(Edge {
+                    id: format!("contains:{}->{}", s.id(), n.id),
+                    kind: EdgeKind::Contains,
+                    from: s.id(),
+                    to: n.id.clone(),
+                    locations: vec![at.clone()],
+                    attrs: BTreeMap::new(),
+                    provenance: provenance("the endpoint's code is in the service's folder"),
+                });
+            }
+        }
+        for s in &self.list {
+            let mut attrs = BTreeMap::from([("source".into(), json!(s.source)), ("hosts".into(), json!(s.hosts))]);
+            if let Some(root) = &s.root {
+                attrs.insert("root".into(), json!(root));
+            }
+            if let Some(image) = &s.image {
+                attrs.insert("image".into(), json!(image));
+            }
+            if !s.ports.is_empty() {
+                attrs.insert("ports".into(), json!(s.ports));
+            }
+            graph.nodes.push(GraphNode {
+                id: s.id(),
+                kind: NodeKind::Service,
+                name: s.name.clone(),
+                locations: vec![s.at.clone()],
+                attrs,
+                provenance: provenance(&format!("declared by {}", s.source)),
+            });
+        }
+        graph.edges.extend(edges);
+        graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+}
+
+/// Does the endpoint have a handler (a route a server declares, not a URL a client calls)?
+fn graph_serves(graph: &Graph, endpoint: &str) -> bool {
+    graph.edges.iter().any(|e| e.kind == EdgeKind::Serves && e.from == endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(list: &[(&str, &str)]) -> Vec<ConfigFile> {
+        list.iter().map(|(rel, text)| ConfigFile { rel: rel.to_string(), text: text.to_string() }).collect()
+    }
+
+    const COMPOSE: &str = r#"
+services:
+  order_app:
+    build:
+      context: ./services/order
+    container_name: order_service
+    ports: ["8001:8001"]
+    environment:
+      PRODUCT_URL: http://product_service:${PRODUCT_PORT:-8008}
+    env_file: ./services/order/.env
+  product_app:
+    build: ./services/product
+    container_name: product_service
+    ports:
+      - "127.0.0.1:8008:8008"
+  db:
+    image: postgres:15
+"#;
+
+    #[test]
+    fn compose_services_hosts_ports_and_env() {
+        let s = discover(&files(&[
+            ("docker-compose.yml", COMPOSE),
+            ("services/order/.env.example", "PRODUCT_URL=http://localhost:8008\nTIMEOUT=5\n"),
+            ("services/order/Dockerfile", "FROM python\nENV TIMEOUT=10\n"),
+            ("services/product/package.json", "{}"),
+            ("web/package.json", "{}"),
+        ]));
+        let names: Vec<(&str, &str)> = s.list.iter().map(|s| (s.name.as_str(), s.source)).collect();
+        assert_eq!(names, [("order_app", "compose"), ("product_app", "compose"), ("db", "compose"), ("web", "package")]);
+        let order = &s.list[0];
+        assert_eq!(order.root.as_deref(), Some("services/order"));
+        assert!(order.hosts.contains("order_service"));
+        assert_eq!(order.ports, BTreeSet::from([8001]));
+        let urls: Vec<&str> = order.env["PRODUCT_URL"].iter().map(|s| s.value.as_str()).collect();
+        assert_eq!(urls, ["http://product_service:8008", "http://localhost:8008"]);
+        assert_eq!(order.env["PRODUCT_URL"][0].at, location("docker-compose.yml", 9, 20));
+        let timeouts: Vec<&str> = order.env["TIMEOUT"].iter().map(|s| s.value.as_str()).collect();
+        assert_eq!(timeouts, ["5", "10"]);
+        assert_eq!(s.list[1].ports, BTreeSet::from([8008]));
+        assert_eq!(s.list[2].image.as_deref(), Some("postgres:15"));
+        assert_eq!(s.of_file("services/order/app/main.py").map(|s| s.name.as_str()), Some("order_app"));
+        assert!(s.of_file("scripts/x.py").is_none());
+    }
+
+    #[test]
+    fn urls_expand_through_the_callers_environment() {
+        let s = discover(&files(&[("docker-compose.yml", COMPOSE)]));
+        let e = s.expand("services/order/a.py", "{env:PRODUCT_URL}/api/products/{id}");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].url, "http://product_service:8008/api/products/{id}");
+        assert_eq!(e[0].via[0].0, "PRODUCT_URL");
+        let t = s.target(&e[0].url).unwrap();
+        assert_eq!((t.service.name.as_str(), t.by_name), ("product_app", true));
+        // Not set for this service: the default in code, else the name.
+        assert_eq!(s.expand("services/product/a.js", "{env:PRODUCT_URL=http://localhost:8008}/x")[0].url, "http://localhost:8008/x");
+        assert_eq!(s.expand("services/product/a.js", "{env:PRODUCT_URL}/x")[0].url, "{PRODUCT_URL}/x");
+        let t = s.target("http://localhost:8008/x").unwrap();
+        assert_eq!((t.service.name.as_str(), t.by_name), ("product_app", false));
+        assert!(s.target("https://api.example.com/x").is_none());
+        assert!(s.target("http://localhost:9999/x").is_none());
+    }
+
+    #[test]
+    fn helm_charts_join_the_service_they_deploy() {
+        let s = discover(&files(&[
+            ("orders/Dockerfile", "FROM x\n"),
+            ("deploy/charts/orders/Chart.yaml", "apiVersion: v2\nname: orders\n"),
+            (
+                "deploy/charts/orders/values.yaml",
+                "image:\n  repository: registry/orders\nenv:\n  - name: PAYMENTS_URL\n    value: http://payments.shop.svc.cluster.local:8080\nextraEnv:\n  LOG_LEVEL: info\n",
+            ),
+            ("deploy/charts/payments/Chart.yaml", "name: payments\n"),
+        ]));
+        let names: Vec<(&str, &str)> = s.list.iter().map(|s| (s.name.as_str(), s.source)).collect();
+        assert_eq!(names, [("orders", "dockerfile"), ("payments", "helm")]);
+        let e = s.expand("orders/src/client.ts", "{env:PAYMENTS_URL}/charge");
+        assert_eq!(e[0].url, "http://payments.shop.svc.cluster.local:8080/charge");
+        assert_eq!(e[0].via[0].1.at, location("deploy/charts/orders/values.yaml", 5, 12));
+        assert_eq!(s.target(&e[0].url).unwrap().service.name, "payments");
+        assert_eq!(s.list[0].env["LOG_LEVEL"][0].value, "info");
+    }
+
+    #[test]
+    fn a_monorepo_image_keeps_its_packages_and_names_stay_unique() {
+        let compose = "services:\n  web:\n    build:\n      context: ../..\n      dockerfile: deploy/web/Dockerfile\n    environment:\n      API_URL: http://api:8000\n";
+        let s = discover(&files(&[
+            ("deploy/web/compose.yaml", compose),
+            ("deploy/web/Dockerfile", "FROM node\n"),
+            ("apps/web/package.json", "{}"),
+            ("apps/server/package.json", "{}"),
+            ("docs/package.json", "{}"),
+            ("apps/docs/package.json", "{}"),
+        ]));
+        let names: Vec<(&str, Option<&str>)> = s.list.iter().map(|s| (s.name.as_str(), s.root.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("web", Some("")),
+                ("docs", Some("apps/docs")),
+                ("server", Some("apps/server")),
+                ("apps-web", Some("apps/web")),
+                ("docs-2", Some("docs"))
+            ]
+        );
+        // A package's code reads the environment of the image built around it.
+        assert_eq!(s.expand("apps/server/src/client.ts", "{env:API_URL}/x")[0].url, "http://api:8000/x");
+        assert_eq!(s.of_file("apps/server/src/client.ts").map(|s| s.name.as_str()), Some("server"));
+    }
+
+    #[test]
+    fn a_single_package_is_not_a_system() {
+        assert!(discover(&files(&[("package.json", "{}")])).list.is_empty());
+        let s = discover(&files(&[
+            ("package.json", "{}"),
+            ("apps/web/package.json", "{}"),
+            ("apps/api/package.json", "{}"),
+            ("apps/api/sub/package.json", "{}"),
+        ]));
+        let roots: Vec<&str> = s.list.iter().filter_map(|s| s.root.as_deref()).collect();
+        assert_eq!(roots, ["apps/api", "apps/web"]);
+    }
+}

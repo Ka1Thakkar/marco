@@ -102,6 +102,8 @@ pub(crate) struct Workspace {
     pub sql: Vec<TextFile>,
     /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
     pub langs: Vec<crate::lang::LangFiles>,
+    /// Deployment configuration and package manifests (`config::kind`).
+    pub configs: Vec<crate::config::ConfigFile>,
 }
 
 const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
@@ -113,12 +115,21 @@ enum Loaded {
     Sql(TextFile),
     Lang((usize, crate::lang::Claim)),
     Source(SourceFile),
+    Config(crate::config::ConfigFile),
 }
 
 /// Walk `root` in order, then read and parse every file in parallel.
 pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut paths = Vec::new();
-    for entry in ignore::WalkBuilder::new(root).build() {
+    // Hidden files are skipped, except `.env` files: they set the URLs services call.
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            e.depth() == 0 || !name.starts_with('.') || (e.file_type().is_some_and(|t| t.is_file()) && crate::config::hidden_wanted(&name))
+        })
+        .build();
+    for entry in walker {
         paths.push(entry?.into_path());
     }
     let loaded: Vec<Vec<Loaded>> = paths.par_iter().map(|path| load_path(root, path)).collect();
@@ -129,6 +140,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
         schemas: Vec::new(),
         sql: Vec::new(),
         langs: crate::lang::files(),
+        configs: Vec::new(),
     };
     for item in loaded.into_iter().flatten() {
         match item {
@@ -140,11 +152,13 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             Loaded::Sql(f) => ws.sql.push(f),
             Loaded::Lang(c) => crate::lang::keep(&mut ws.langs, c),
             Loaded::Source(f) => ws.files.push(f),
+            Loaded::Config(f) => ws.configs.push(f),
         }
     }
     ws.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.sql.sort_by(|a, b| a.rel.cmp(&b.rel));
+    ws.configs.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut ws.langs {
         files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
         files.resources.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -154,15 +168,28 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
 
 fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
     let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    let mut out = Vec::new();
+    if let Some(kind) = crate::config::kind(&rel) {
+        // A manifest only marks where a module starts; its text is not needed.
+        let text = if kind == crate::config::Kind::Manifest {
+            Some(String::new())
+        } else {
+            std::fs::read_to_string(path).ok().filter(|t| t.len() <= 1_000_000)
+        };
+        if let Some(text) = text {
+            out.push(Loaded::Config(crate::config::ConfigFile { rel: rel.clone(), text }));
+        }
+    }
     if path.file_name().and_then(|n| n.to_str()) == Some("package.json") && !rel.contains("node_modules/") {
         let deps = std::fs::read_to_string(path).map(|text| package_dependencies(&text)).unwrap_or_default();
-        return vec![Loaded::Package(deps)];
+        out.push(Loaded::Package(deps));
+        return out;
     }
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return Vec::new() };
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return out };
     if ext == "prisma" && !is_excluded(&rel) {
-        return std::fs::read_to_string(path).map(|text| Loaded::Schema(TextFile { rel, text })).into_iter().collect();
+        out.extend(std::fs::read_to_string(path).map(|text| Loaded::Schema(TextFile { rel, text })));
+        return out;
     }
-    let mut out = Vec::new();
     // A Java adapter may also keep migrations as resources, so this does not claim the file.
     if ext == "sql"
         && !is_excluded(&rel)
@@ -190,6 +217,9 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
 /// Whether indexing reads `rel`, a `/`-separated path under the root. A change
 /// to any other file cannot change the graph. Ignore files are not consulted.
 pub fn reads(rel: &str) -> bool {
+    if crate::config::kind(rel).is_some() {
+        return true;
+    }
     if rel == "package.json" || rel.ends_with("/package.json") {
         return !rel.contains("node_modules/");
     }

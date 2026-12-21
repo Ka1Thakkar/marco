@@ -245,6 +245,7 @@ mod tests {
             schemas: Vec::new(),
             sql: Vec::new(),
             langs: Vec::new(),
+            configs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let transitions: Vec<_> = graph.state_machines.iter().flat_map(|m| &m.transitions).collect();
@@ -276,6 +277,7 @@ mod tests {
             schemas: Vec::new(),
             sql: Vec::new(),
             langs: Vec::new(),
+            configs: Vec::new(),
         };
         let graph = crate::analyze("fixture".into(), ws, &types).unwrap();
         let writes: Vec<_> =

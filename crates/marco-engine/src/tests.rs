@@ -2832,6 +2832,239 @@ class Both(A, B):
 }
 
 #[test]
+fn a_python_client_reaches_the_service_its_host_names() {
+    // The compose host `product_service` is the product service; the catalog
+    // service declares the same route, so only the host tells them apart.
+    let compose = r#"
+services:
+  order_app:
+    build: ./services/order
+  product_app:
+    build:
+      context: ./services/product
+    container_name: product_service
+  catalog:
+    build: ./services/catalog
+  db:
+    image: postgres:15
+"#;
+    let constants = r#"PRODUCT_SERVICE_URL = "http://product_service:8008""#;
+    let client = r#"
+import requests
+
+from core.constants import PRODUCT_SERVICE_URL
+
+
+def validate_product_stock(order: dict):
+    url = f"{PRODUCT_SERVICE_URL}/api/products/{order['product_id']}"
+    return requests.get(url, headers={})
+"#;
+    let server = r#"
+const express = require('express');
+const productRoutes = require('./routes/product.route.js');
+const app = express();
+app.use("/api/products", productRoutes);
+const cache = new Map();
+cache.get("/api/products/cached", fallback);
+"#;
+    let routes = r#"
+const express = require('express');
+const productController = require('../controllers/product.controller');
+const router = express.Router();
+router.get('/:id', productController.getProductById);
+module.exports = router;
+"#;
+    let catalog = r#"
+import express from "express";
+const app = express();
+app.get("/api/products/:id", async (req, res) => res.json({}));
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("services/order/core/constants.py", constants),
+            ("services/order/order/services.py", client),
+            ("services/product/server.js", server),
+            ("services/product/routes/product.route.js", routes),
+            ("services/catalog/index.ts", catalog),
+        ],
+        &["express"],
+    )
+    .unwrap();
+    let request =
+        g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.ends_with("services.py:validate_product_stock")).unwrap();
+    assert_eq!(request.to, "endpoint:http:product_app:GET /api/products/:id", "{request:?}");
+    assert_eq!(request.attrs["service"], json!("service:product_app"));
+    // Both services declare the route: one endpoint each, in its own service.
+    let contains = edges(&g, marco_graph::EdgeKind::Contains);
+    assert!(contains.contains(&("service:product_app", "endpoint:http:product_app:GET /api/products/:id")), "{contains:?}");
+    assert!(contains.contains(&("service:catalog", "endpoint:http:catalog:GET /api/products/:id")));
+    // A route whose CommonJS handler cannot be followed is still a route; a `Map` is not a router.
+    assert!(!g.nodes.iter().any(|n| n.id.contains("/api/products/cached")));
+    let services: Vec<(&str, &serde_json::Value)> =
+        g.nodes.iter().filter(|n| n.kind == marco_graph::NodeKind::Service).map(|n| (n.name.as_str(), &n.attrs["source"])).collect();
+    assert_eq!(services.len(), 4, "{services:?}");
+}
+
+#[test]
+fn client_urls_resolve_through_environment_and_settings() {
+    let compose = r#"
+services:
+  orders:
+    build: ./orders
+    environment:
+      - PAYMENTS_URL=http://payments:8000
+      - APP_INVENTORY_URL=http://inventory:8000
+  payments:
+    build: ./payments
+  inventory:
+    build: ./inventory
+"#;
+    let settings = r#"
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="APP_")
+    inventory_url: str = "http://localhost:9000"
+
+
+settings = Settings()
+"#;
+    let clients = r#"
+import os
+import httpx
+from app.settings import settings
+
+PAYMENTS = os.getenv("PAYMENTS_URL", "http://localhost:8001")
+
+
+async def charge(order_id: str):
+    async with httpx.AsyncClient(base_url=PAYMENTS) as client:
+        return await client.post(f"/charges/{order_id}")
+
+
+def reserve(sku):
+    return httpx.put(settings.inventory_url + "/stock/" + sku)
+
+
+class Shipping:
+    def __init__(self):
+        self.http = httpx.Client(base_url=os.environ["SHIPPING_URL"])
+
+    def ship(self, order_id):
+        return self.http.post("/shipments", json={"order": order_id})
+"#;
+    let payments = r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.post("/charges/{order_id}")
+async def create_charge(order_id: str):
+    return {}
+
+@app.put("/stock/{sku}")
+async def not_the_inventory(sku: str):
+    return {}
+"#;
+    let inventory = r#"
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.put("/stock/{sku}")
+async def reserve_stock(sku: str):
+    return {}
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("orders/app/settings.py", settings),
+            ("orders/app/clients.py", clients),
+            ("payments/main.py", payments),
+            ("inventory/main.py", inventory),
+        ],
+        &[],
+    )
+    .unwrap();
+    let to = |from: &str| {
+        g.edges
+            .iter()
+            .find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from == format!("fn:orders/app/clients.py:{from}"))
+            .unwrap_or_else(|| panic!("no request from {from}: {:#?}", edges(&g, marco_graph::EdgeKind::Requests)))
+    };
+    let charge = to("charge");
+    assert_eq!(charge.to, "endpoint:http:POST /charges/:order_id");
+    assert_eq!(charge.attrs["resolvedUrl"], json!("http://payments:8000/charges/{order_id}"));
+    assert_eq!(charge.attrs["config"][0]["variable"], json!("PAYMENTS_URL"));
+    assert_eq!(charge.attrs["config"][0]["file"], json!("docker-compose.yml"));
+    assert!(charge.provenance.reason.as_deref().unwrap().contains("PAYMENTS_URL is http://payments:8000 in docker-compose.yml:6"), "{charge:?}");
+    // A pydantic settings field reads `APP_` + its name; both services declare
+    // `PUT /stock/{sku}`, and the configured host picks the inventory one.
+    let reserve = to("reserve");
+    assert_eq!(reserve.to, "endpoint:http:inventory:PUT /stock/:sku", "{reserve:?}");
+    assert_eq!(reserve.attrs["config"][0]["variable"], json!("APP_INVENTORY_URL"));
+    // Not set anywhere: the call keeps its placeholder and matches nothing.
+    let ship = to("Shipping.ship");
+    assert_eq!(ship.to, "endpoint:http:POST {env:SHIPPING_URL}/shipments");
+    assert!(!ship.attrs.contains_key("service"));
+}
+
+#[test]
+fn a_frontend_reaches_its_backend_through_a_published_port() {
+    let compose = r#"
+services:
+  api:
+    build: ./api
+    ports:
+      - "8001:8000"
+  admin:
+    build: ./admin
+    ports: ["8002:8000"]
+"#;
+    let api = r#"
+import express from "express";
+const app = express();
+app.get("/health", (req, res) => res.send("ok"));
+app.get("/books", (req, res) => res.json([]));
+"#;
+    let admin = r#"
+import express from "express";
+const app = express();
+app.get("/health", (req, res) => res.send("ok"));
+"#;
+    let web = r#"
+const API = import.meta.env.VITE_API_URL ?? "http://localhost:3000";
+export const health = () => fetch(`${API}/health`);
+export const books = () => fetch(API + "/books");
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("api/server.ts", api),
+            ("admin/server.ts", admin),
+            ("web/package.json", "{}"),
+            ("web/.env.example", "VITE_API_URL=http://localhost:8001\n"),
+            ("web/src/api.ts", web),
+        ],
+        &["express"],
+    )
+    .unwrap();
+    let requests = edges(&g, marco_graph::EdgeKind::Requests);
+    assert!(requests.contains(&("fn:web/src/api.ts:health", "endpoint:http:api:GET /health")), "{requests:#?}");
+    // Each service keeps its own `GET /health`, served by its own handler.
+    let serves = edges(&g, marco_graph::EdgeKind::Serves);
+    assert!(serves.contains(&("endpoint:http:admin:GET /health", "fn:admin/server.ts:GET /health")), "{serves:#?}");
+    assert!(requests.contains(&("fn:web/src/api.ts:books", "endpoint:http:GET /books")));
+    let health = g.edges.iter().find(|e| e.from == "fn:web/src/api.ts:health").unwrap();
+    assert_eq!(health.attrs["service"], json!("service:api"));
+    assert!(health.provenance.reason.as_deref().unwrap().contains("the port is the one api publishes"), "{health:?}");
+    // Matched by a localhost port, not a host name: likely, not certain.
+    assert_eq!(health.provenance.confidence, Confidence::Medium);
+    let web = g.nodes.iter().find(|n| n.id == "service:web").unwrap();
+    assert_eq!(web.attrs["source"], json!("package"));
+}
+
+#[test]
 fn a_script_with_a_runtime_base_reaches_a_django_route() {
     let js = r#"
 function submitForm() {
