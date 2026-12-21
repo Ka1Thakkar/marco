@@ -5131,3 +5131,34 @@ public class UserController {
         g.nodes.iter().filter(|n| n.attrs.get("framework") == Some(&json!("spring-cloud-gateway"))).map(|n| n.id.as_str()).collect();
     assert_eq!(routes, ["endpoint:http:gateway:* /api/orders/:rest*", "endpoint:http:gateway:GET /api/users/:id"]);
 }
+
+#[test]
+fn configuration_properties_bound_by_a_bean_method() {
+    let code = r#"
+package shop;
+
+public class OrdersProps {
+    private String url;
+    public String getUrl() { return url; }
+}
+
+@Configuration
+class Config {
+    @Bean
+    @ConfigurationProperties(prefix = "clients.orders")
+    public OrdersProps ordersProps() { return new OrdersProps(); }
+}
+
+public class Client {
+    private final OrdersProps props;
+    private final RestTemplate rest;
+
+    void load() {
+        rest.getForObject(props.getUrl() + "/orders", String.class);
+    }
+}
+"#;
+    let g = index_sources(&[("app/src/main/java/shop/Client.java", code)], &[]).unwrap();
+    let calls: Vec<&str> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.as_str()).collect();
+    assert_eq!(calls, ["endpoint:http:GET {env:clients.orders.url}/orders"]);
+}

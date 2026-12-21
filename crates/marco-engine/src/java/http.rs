@@ -194,6 +194,13 @@ impl<'a, 't> Http<'a, 't> {
                     .first()
                     .and_then(|v| consts.value(c.file, *v))
                     .unwrap_or_else(|| method_name(*m, src).to_string());
+                // `@Bean @ConfigurationProperties(prefix = "clients.orders") OrdersProps ordersProps()`
+                if let Some((_, cp)) = annotations(*m, src).into_iter().find(|(n, _)| n == "ConfigurationProperties")
+                    && let Some(prefix) = arguments(cp, &["prefix", "value"], src).first().and_then(|v| consts.value(c.file, *v))
+                    && let Some(class) = http.resolve(c.file, &ty)
+                {
+                    http.props.entry(class).or_insert(prefix);
+                }
                 http.beans.entry(ty).or_default().push(Bean { fi: c.file, name, returns });
             }
             let Some(decl) = declaration(file, c) else { continue };
@@ -486,7 +493,7 @@ impl<'a, 't> Http<'a, 't> {
                         "stripPrefix" => route.strip = a.first().and_then(|v| text(*v, src).parse().ok()).unwrap_or(0),
                         "prefixPath" => route.prefix = value(0),
                         "setPath" => route.set = value(0),
-                        "rewritePath" => route.rewrite = true,
+                        "rewritePath" => route.rewrite = value(0).zip(value(1)),
                         "uri" => route.uri = a.first().map(|u| self.url(fi, *u, 0)).unwrap_or_default(),
                         _ => {}
                     }
