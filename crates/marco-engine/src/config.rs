@@ -139,6 +139,46 @@ pub(crate) fn jvm_build(rel: &str) -> bool {
     matches!(rel.rsplit('/').next(), Some("pom.xml" | "build.gradle" | "build.gradle.kts"))
 }
 
+/// Gradle code without its comments, every line kept. Quoted text is no comment
+/// (`"**/*.java"`).
+fn uncommented(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c, chars.peek()) {
+            (None, '/', Some('*')) => {
+                chars.next();
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                    if c == '\n' {
+                        out.push(c);
+                    }
+                }
+                continue;
+            }
+            (None, '/', Some('/')) => {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+            (None, '"' | '\'', _) => quote = Some(c),
+            (Some(_), '\\', Some(_)) => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            (Some(q), _, _) if c == q || c == '\n' => quote = None,
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The libraries a Maven or Gradle build file declares, by artifact name, each
 /// with its line. Commented ones, managed versions, and what
 /// tests and build plugins use are left out.
@@ -167,15 +207,8 @@ pub(crate) fn libraries(rel: &str, text: &str) -> Vec<(String, usize)> {
             out.push((name.trim().to_string(), line));
         }
     } else if jvm_build(rel) {
-        let mut commented = false;
-        for (n, line) in text.lines().enumerate() {
+        for (n, line) in uncommented(text).lines().enumerate() {
             let line = line.trim();
-            // Only where a line starts with it: `"**/*.java"` opens no comment.
-            commented |= line.starts_with("/*");
-            if commented {
-                commented = !line.contains("*/");
-                continue;
-            }
             let word = line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
             if !matches!(word, "compile" | "implementation" | "api" | "runtime" | "runtimeOnly") {
                 continue;
@@ -741,8 +774,11 @@ mod tests {
     fn build_files_declare_libraries() {
         let pom = "<project>\n<artifactId>self</artifactId>\n<!-- <dependency><artifactId>old</artifactId></dependency>\n-->\n<dependencyManagement><dependencies><dependency><artifactId>managed</artifactId></dependency></dependencies></dependencyManagement>\n<dependencies>\n<dependency>\n<groupId>g</groupId>\n<artifactId>used</artifactId>\n<exclusions><exclusion><artifactId>left-out</artifactId></exclusion></exclusions>\n</dependency>\n<dependency><artifactId>checks</artifactId><scope>test</scope></dependency>\n</dependencies>\n<build><plugins><plugin><dependencies><dependency><artifactId>tool</artifactId></dependency></dependencies></plugin></plugins></build></project>";
         assert_eq!(libraries("a/pom.xml", pom), [("used".to_string(), 9)]);
-        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies { exclude '**/*.x'\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n  /*\n  api 'g:six'\n  */\n  api 'g:seven'\n}";
-        assert_eq!(libraries("build.gradle", gradle), [("one".to_string(), 3), ("two".to_string(), 4), ("seven".to_string(), 11)]);
+        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies { exclude '**/*.x'\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n  /*\n  api 'g:six'\n  */\n  /* mq */ api 'g:seven' // it's needed\n  foo { /* off:\n  api 'g:eight'\n */ }\n  api 'g:nine'\n}";
+        assert_eq!(
+            libraries("build.gradle", gradle),
+            [("one".to_string(), 3), ("two".to_string(), 4), ("seven".to_string(), 11), ("nine".to_string(), 15)]
+        );
         // Malformed: no panic, nothing made up.
         for text in ["<!-- <dependency>", "<dependency><artifactId>é", "<dependency>\r\n</dependency>", "<build>"] {
             assert!(libraries("pom.xml", text).is_empty());

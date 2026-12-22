@@ -1341,37 +1341,64 @@ fn hosts_in(key: &str, value: &str) -> Hosts {
     out
 }
 
-/// A connection string with its secrets hidden: `user:secret@host` ->
-/// `user:***@host`, `token@host` after a scheme -> `***@host`, in each of a
-/// comma-separated list, and the values of `password=`, `token=` and the like.
+/// A setting with its secrets hidden: `user:secret@host` -> `user:***@host`,
+/// `token@host` after a scheme -> `***@host`, wherever they are in the value, and
+/// the values of `password=`, `token=` and the like. In doubt it hides too much;
+/// only a `/` left unescaped after digits (`user:1/x@host`) reads as a path.
 fn redact(value: &str) -> String {
     let mut out = String::new();
-    for (i, part) in value.split(',').enumerate() {
+    for (i, part) in value.split("://").enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push_str("://");
         }
-        let start = part.find("://").map_or(0, |i| i + 3);
-        let (scheme, rest) = part.split_at(start);
-        let rest_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        // A password may hold a `/` that is not escaped: then what precedes it is no port.
-        let path = rest[..rest_end].find(['/', '?']).unwrap_or(rest_end);
-        let port = rest[..path].rsplit_once(':').is_none_or(|(_, p)| p.chars().all(|c| c.is_ascii_digit()));
-        let end = if port || rest[..path].contains('@') { path } else { rest_end };
-        out.push_str(scheme);
-        match rest[..end].rfind('@').map(|at| (at, rest[..at].find(':'))) {
-            Some((at, Some(colon))) => {
-                out.push_str(&rest[..colon + 1]);
-                out.push_str("***");
-                out.push_str(&rest[at..]);
-            }
-            Some((at, None)) if !scheme.is_empty() => {
-                out.push_str("***");
-                out.push_str(&rest[at..]);
-            }
-            _ => out.push_str(rest),
-        }
+        hide_userinfo(part, i > 0, &mut out);
     }
     hide_parameters(&out)
+}
+
+/// Hide the credentials of each address in `rest`, a list like
+/// `user:secret@host:1/path,host:2`. After a scheme (`url`) a lone name before
+/// the `@` is a token.
+fn hide_userinfo(mut rest: &str, mut url: bool, out: &mut String) {
+    let quote = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
+    let ends = |c: char| quote(c) || matches!(c, ',' | ';');
+    let host_ends = |c: char| ends(c) || matches!(c, '/' | '?' | '#');
+    // Up to the end of an address, its separator included.
+    let upto = |text: &str, from: usize| text[from..].char_indices().find(|(_, c)| ends(*c)).map_or(text.len(), |(i, c)| from + i + c.len_utf8());
+    while !rest.is_empty() {
+        let host = &rest[..rest.find(host_ends).unwrap_or(rest.len())];
+        let end = upto(rest, host.len());
+        // `host` or `host:port`. A secret may hold a comma, though: then an `@` with no user follows.
+        let next = &rest[end..upto(rest, end)];
+        let split = (url || host.contains(':')) && rest[..end].ends_with(',') && next.split_once('@').is_some_and(|(user, _)| !user.contains(':'));
+        let port = host.split_once(':').is_none_or(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if split || !port || host.contains('@') {
+            let within = if url { rest } else { &rest[..rest.find(quote).unwrap_or(rest.len())] };
+            // The last `@` before the host, as a secret may hold one too.
+            let at = within.match_indices('@').map(|(i, _)| i).find(|i| {
+                let after = &within[i + 1..];
+                !after[..after.find(host_ends).unwrap_or(after.len())].contains('@')
+            });
+            if let Some(at) = at {
+                match rest[..at].find(':') {
+                    Some(colon) => {
+                        out.push_str(&rest[..colon + 1]);
+                        out.push_str("***");
+                    }
+                    None if url => out.push_str("***"),
+                    None => out.push_str(&rest[..at]),
+                }
+                let done = upto(rest, at);
+                out.push_str(&rest[at..done]);
+                url &= rest[..done].ends_with(',');
+                rest = &rest[done..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..end]);
+        url &= rest[..end].ends_with(',');
+        rest = &rest[end..];
+    }
 }
 
 /// Hide the values of secret parameters: `password=x`, `sasl.token = "x"`, and
@@ -1396,8 +1423,18 @@ fn hide_parameters(text: &str) -> String {
         let value = rest.trim_start();
         let start = i + 1 + rest.len() - value.len();
         let (start, end) = match value.chars().next() {
-            Some(q @ ('"' | '\'')) => (start + 1, value[1..].find(q).map_or(text.len(), |e| start + 1 + e)),
-            _ => (start, value.find([' ', ';', '&', ',', '"', '\'', '}']).map_or(text.len(), |e| start + e)),
+            Some(q @ ('"' | '\'')) => {
+                let mut escaped = false;
+                let close = value[1..].char_indices().find(|(_, c)| {
+                    let found = *c == q && !escaped;
+                    escaped = *c == '\\' && !escaped;
+                    found
+                });
+                (start + 1, close.map_or(text.len(), |(e, _)| start + 1 + e))
+            }
+            _ if sign == ":" => (start, value.find([',', '}']).map_or(text.len(), |e| start + e)),
+            // Anything else may be part of the secret.
+            _ => (start, value.find([' ', ';', '&']).map_or(text.len(), |e| start + e)),
         };
         if end > start {
             out.push_str(&text[last..start]);
@@ -1582,9 +1619,56 @@ services:
             ("rabbit:5672?pwd=x&ssl=true&token=y", "rabbit:5672?pwd=***&ssl=true&token=***"),
             ("Login required username=\"u\" password=\"a b\";", "Login required username=\"u\" password=\"***\";"),
             ("Password=é;Host=db;password = z", "Password=***;Host=db;password = ***"),
-            ("{\"host\": \"mq\", \"password\": \"x,y\"}", "{\"host\": \"mq\", \"password\": \"***\"}"),
+            ("{\"host\": \"mq\", \"password\": \"x,\\\"y\", \"pin\": 1}", "{\"host\": \"mq\", \"password\": \"***\", \"pin\": 1}"),
+            // Several addresses in one value, however they are separated.
+            ("-Da=amqp://app:one@mq:1 -Db=nats://app:two@mq2:2", "-Da=amqp://app:***@mq:1 -Db=nats://app:***@mq2:2"),
+            ("amqp://app:one@mq:1;amqp://app:two@mq:2", "amqp://app:***@mq:1;amqp://app:***@mq:2"),
+            ("amqp://mq:1/v,app:two@mq:2/v,app:three@mq", "amqp://mq:1/v,app:***@mq:2/v,app:***@mq"),
+            // Secrets with separators in them.
+            ("amqp://app:x,tail@mq:1,amqp://mq:2", "amqp://app:***@mq:1,amqp://mq:2"),
+            ("amqp://app:12,tail@mq:1", "amqp://app:***@mq:1"),
+            ("nats://to,ken@mq:1", "nats://***@mq:1"),
+            ("amqp://app:p@ss@mq:1", "amqp://app:***@mq:1"),
+            ("amqp://app:a b;c@mq:1", "amqp://app:***@mq:1"),
+            ("app:x,tail@mq:1", "app:***@mq:1"),
+            ("jdbc:oracle:thin:scott/tiger@db:1521", "jdbc:***@db:1521"),
+            ("mq:1?password=abc,tail", "mq:1?password=***"),
+            ("host=mq password=abc'tail x=1", "host=mq password=*** x=1"),
+            // Nothing to hide.
+            ("ops@example.com", "ops@example.com"),
+            ("jdbc:postgresql://db:5432/orders?ssl=true", "jdbc:postgresql://db:5432/orders?ssl=true"),
+            ("PLAINTEXT://kafka:9092,HOST://localhost:29092", "PLAINTEXT://kafka:9092,HOST://localhost:29092"),
+            ("-Xmx1g -Dzone=http://eureka:8761/eureka/", "-Xmx1g -Dzone=http://eureka:8761/eureka/"),
         ] {
             assert_eq!(redact(value), want);
+        }
+    }
+
+    #[test]
+    fn no_part_of_a_secret_is_shown() {
+        let plain = ["LEAK", "a,LEAK", "a;LEAK", "a@LEAK", "a:LEAK", "a/LEAK", "a?LEAK", "a#LEAK", "é%LEAK", "1,LEAK", "a}LEAK", "a=LEAK", "//LEAK"];
+        let spaced = ["a LEAK", "a'LEAK", "a\"LEAK", "a, LEAK"];
+        let urls = [
+            "amqp://app:{}@mq:5672",
+            "amqp://app:{}@mq/shop?x=1",
+            "amqp://mq:1,app:{}@mq2:2",
+            "amqp://app:{}@mq:1,app:{}@mq2:2",
+            "amqp://app:{}@mq:1;amqp://app:{}@mq2:2",
+            "-Da=http://a:1/x -Db=amqp://app:{}@mq -Dc=amqp://:{}@mq",
+        ];
+        let bare = ["app:{}@mq:5672", "app:{}@mq:5672,app:{}@mq2"];
+        let check = |template: &str, secret: &str| {
+            let shown = redact(&template.replace("{}", secret));
+            assert!(!shown.contains("LEAK") && shown.contains("mq"), "{template} with {secret}: {shown}");
+        };
+        for secret in plain {
+            urls.iter().chain(&bare).for_each(|t| check(t, secret));
+        }
+        for secret in spaced {
+            urls.iter().for_each(|t| check(t, secret));
+        }
+        for secret in ["LEAK", "a,LEAK", "a'LEAK", "a\"LEAK", "a}LEAK", "a@LEAK", "a:LEAK", "a=LEAK"] {
+            ["mq:1?password={}", "host=mq;Password={};x=1", "amqp://mq?token={}&x=1", "host=mq api_key = {}"].iter().for_each(|t| check(t, secret));
         }
     }
 
