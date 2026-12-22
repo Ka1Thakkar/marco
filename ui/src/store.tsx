@@ -66,7 +66,7 @@ export interface AppState {
   /** On the system map: the service, topic or link (`from->to`) picked. */
   mapFocus: string | null;
   /** What the system map shows: protocols, confidence, services with no links. */
-  mapOptions: MapOptions;
+  mapFilters: MapOptions;
   /** The flow node a transition's "Show flow" points at, highlighted with its path. */
   flowFocus: string | null;
   walk: { steps: WalkStep[]; i: number } | null;
@@ -119,7 +119,7 @@ export function initialState(): AppState {
     flow: params.get("flow") ?? storage.get("flow", "choices"),
     view: params.get("view") === "flow" ? "flow" : params.get("view") === "map" ? "map" : "states",
     mapFocus: null,
-    mapOptions: storage.get("mapOptions", DEFAULT_OPTIONS),
+    mapFilters: storage.get("mapFilters", DEFAULT_OPTIONS),
     flowFocus: null,
     walk: null,
     flowWalk: null,

@@ -563,7 +563,7 @@ pub(crate) fn interpolate(value: &str, lookup: &dyn Fn(&str) -> Option<String>) 
             out.push('$');
             rest = stripped;
         } else if let Some(body) = after.strip_prefix('{')
-            && let Some(end) = body.find('}')
+            && let Some(end) = closing(body)
         {
             let inner = &body[..end];
             let (name, default) = match inner.find([':', '-', '?']) {
@@ -573,7 +573,8 @@ pub(crate) fn interpolate(value: &str, lookup: &dyn Fn(&str) -> Option<String>) 
                 }
                 None => (inner, None),
             };
-            match lookup(name).or_else(|| default.map(String::from)) {
+            // A default can hold variables of its own: `${URL:-http://${HOST:-db}}`.
+            match lookup(name).or_else(|| default.map(|d| interpolate(d, lookup))) {
                 Some(v) => out.push_str(&v),
                 None => out.push_str(&format!("${{{inner}}}")),
             }
@@ -593,6 +594,20 @@ pub(crate) fn interpolate(value: &str, lookup: &dyn Fn(&str) -> Option<String>) 
     }
     out.push_str(rest);
     out
+}
+
+/// Where the `}` that closes a `${` is, past any nested `${…}`.
+fn closing(body: &str) -> Option<usize> {
+    let mut depth = 0;
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some(i),
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -632,6 +647,8 @@ mod tests {
         let look = |k: &str| (k == "HOST").then(|| "orders".to_string());
         assert_eq!(interpolate("http://${HOST}:${PORT:-8000}/x", &look), "http://orders:8000/x");
         assert_eq!(interpolate("$HOST/$$/${MISSING}", &look), "orders/$/${MISSING}");
+        // Defaults nest, and keep what they cannot fill.
+        assert_eq!(interpolate("${URL:-http://${USER:-app}:${PASS}@${HOST}:1}/x", &look), "http://app:${PASS}@orders:1/x");
     }
 
     #[test]

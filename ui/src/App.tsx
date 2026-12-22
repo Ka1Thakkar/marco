@@ -432,10 +432,10 @@ export function App() {
       "imported",
       "flow",
       "follow",
-      "mapOptions",
+      "mapFilters",
     ] as const)
       storage.set(k, s[k]);
-  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow, s.mapOptions]);
+  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow, s.mapFilters]);
   useEffect(() => {
     if (!s.playing || view !== "states") return;
     const timer = setInterval(() => step(1), stepDelay(s.speed));

@@ -115,7 +115,7 @@ it("filters by protocol and confidence, and hides services with no links unless 
   const all = filterMap(map, DEFAULT_OPTIONS);
   expect(all.nodes.map((n) => n.name).sort()).toEqual(["OrderPlaced", "billing", "orders", "users", "web"]);
   expect(all.hidden).toBe(1);
-  const http = filterMap(map, { ...DEFAULT_OPTIONS, protocols: ["http"] });
+  const http = filterMap(map, { ...DEFAULT_OPTIONS, hidden: ["event", "data", "other"] });
   expect(http.nodes.map((n) => n.name).sort()).toEqual(["orders", "users", "web"]);
   const sure = filterMap(map, { ...DEFAULT_OPTIONS, sureOnly: true });
   expect(sure.links.some((l) => l.from === "service:web")).toBe(false);
@@ -159,6 +159,33 @@ it("survives cycles, and draws a link that goes back as a loop underneath", () =
     b = L.placed.get(back.to)!;
   expect(a.x).toBeGreaterThan(b.x);
   expect(mapPath(a, b).y).toBeGreaterThan(Math.max(a.y, b.y) + MAP_NODE_H);
+});
+
+it("links a service to the database its settings name, one call per setting", () => {
+  const g = graph(
+    [
+      edge("persistsTo", "service:orders", "service:postgres", "high", {
+        config: [
+          { variable: "DATABASE_URL", value: "postgres://app:***@postgres/orders", file: "docker-compose.yml", line: 12 },
+          { variable: "spring.datasource.url", value: "jdbc:postgresql://postgres/orders", file: "orders/application.yml", line: 3 },
+        ],
+      }),
+    ],
+  );
+  g.nodes = g.nodes.map((n) => (n.id === "service:postgres" ? { ...n, attrs: { ...n.attrs, datastore: "postgres" } } : n));
+  const map = systemMap(g);
+  const db = map.nodes.find((n) => n.id === "service:postgres")!;
+  expect([db.kind, db.engine]).toEqual(["datastore", "postgres"]);
+  const link = map.links.find((l) => l.to === "service:postgres")!;
+  expect([link.protocol, link.confidence]).toEqual(["data", "high"]);
+  expect(link.calls.map((c) => [c.setting, c.endpoint.name, c.client.location?.line])).toEqual([
+    [true, "DATABASE_URL", 12],
+    [true, "spring.datasource.url", 3],
+  ]);
+  // Databases sit right of the services that use them, and switch off with their protocol.
+  const L = layoutMap(filterMap(map, DEFAULT_OPTIONS));
+  expect(L.placed.get("service:postgres")!.x).toBeGreaterThan(L.placed.get("service:orders")!.x);
+  expect(filterMap(map, { ...DEFAULT_OPTIONS, hidden: ["data"] }).nodes.some((n) => n.id === "service:postgres")).toBe(false);
 });
 
 it("lights a picked service with its links and neighbours, or a picked link with its ends", () => {
