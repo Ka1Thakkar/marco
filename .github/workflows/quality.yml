@@ -1,8 +1,9 @@
 name: Quality
 on:
   pull_request:
+  # A branch is checked by its pull request; run by hand for one without.
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 permissions:
