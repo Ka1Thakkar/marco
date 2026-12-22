@@ -584,7 +584,7 @@ The system map is now scored on the dataset of Schneider et al., "Comparison of 
 | Components | 0.61 / 0.75 / 0.67 | 0.92 / 0.75 / 0.82 | 0.97 / 0.98 / 0.98 | 1.00 / 0.76 / 0.87 | |
 | Connections | 0.93 / 0.06 / 0.12 | 0.96 / 0.11 / 0.20 | 0.95 / 0.83 / 0.89 | 0.98 / 0.51 / 0.67 | none found |
 | between application services and databases only | 0.96 / 0.25 / 0.40 | 0.98 / 0.46 / 0.63 | | | |
-| Endpoints | 0.98 / 0.77 / 0.86 | 0.89 / 0.84 / 0.86 | 0.87 / 0.54 / 0.66 | | 0.94 / 0.68 / 0.79 |
+| Endpoints | 0.98 / 0.77 / 0.86 | 0.87 / 0.84 / 0.85 | 0.87 / 0.54 / 0.66 | | 0.94 / 0.68 / 0.79 |
 
 The other tools' scores are recomputed from the verdicts in the dataset. The paper's authors judged matches by hand; marco's were matched by a script, on names without case and separators plus six pairs set by hand. A service listed twice counts as wrong, a database link counts in either direction, and a gateway's wildcard routes are not scored as endpoints. "Before" is the state these fixes started from. They were chosen by reading this dataset's misses, so the "after" column is not an independent measurement.
 
@@ -597,7 +597,7 @@ What changed:
 - Client URLs are followed through a method of the same class, with its arguments filled in, and through a local set in branches when only one branch gives a known URL. `RestOperations` and `OAuth2RestOperations` count as clients.
 - `@RepositoryRestResource(path = "items")` declares the routes Spring Data REST serves.
 
-Endpoint precision fell because of the last one: 15 of the 17 endpoints counted as wrong are item and search routes (`/items/{id}`, `/items/search/findByName`) that Spring Data REST serves and the ground truth does not list. The other two lack the service's context path (`/uaa/users`).
+Endpoint precision fell because of the last one: 18 of the 20 endpoints counted as wrong are item and search routes (`/items/{id}`, `/items/search/findByName`) that Spring Data REST serves and the ground truth does not list. The other two lack the service's context path (`/uaa/users`).
 
 Of the 341 connections still missed, 292 involve a config server, a registry, monitoring, tracing or logs, a message broker, an external site or the "user", which the map does not draw. The other 49 are mostly gateways with no route marco reads (Zuul routing by registry name alone, Apache configuration), token checks against an auth server, and databases that no compose file declares.
 
