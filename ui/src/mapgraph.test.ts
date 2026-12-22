@@ -1,0 +1,184 @@
+import { expect, it } from "vitest";
+import { DEFAULT_OPTIONS, filterMap, layoutMap, lit, mapDiff, mapPath, systemMap, MAP_NODE_H } from "./mapgraph";
+import type { Graph } from "./types";
+
+const high = { source: "config" as const, confidence: "high" as const };
+type N = Graph["nodes"][number];
+type E = Graph["edges"][number];
+const service = (name: string, attrs: Record<string, unknown>): N => ({
+  id: `service:${name}`,
+  kind: "service",
+  name,
+  locations: [{ file: "docker-compose.yml", line: 1 }],
+  attrs: { hosts: [name], ...attrs },
+  provenance: high,
+});
+const node = (id: string, kind: string, file: string): N => ({
+  id,
+  kind,
+  name: id.startsWith("endpoint:") ? id.replace(/^endpoint:\w+:(?:[\w-]+:)?/, "") : id.split(":").pop()!,
+  locations: [{ file, line: 3 }],
+  provenance: high,
+});
+const edge = (kind: string, from: string, to: string, confidence: "high" | "low" = "high", attrs?: Record<string, unknown>, line = 7): E => ({
+  id: `${kind}:${from}->${to}`,
+  kind,
+  from,
+  to,
+  locations: [{ file: "x", line }],
+  attrs,
+  provenance: { source: "recognizer", confidence },
+});
+
+/** orders calls users over HTTP and publishes OrderPlaced, which billing handles; web calls something unknown. */
+function graph(extra: E[] = [], nodes: N[] = []): Graph {
+  return {
+    schemaVersion: "0.2",
+    workspace: { root: ".", files: 1, recognizers: [] },
+    nodes: [
+      service("orders", { root: "orders", source: "compose", ports: [8080] }),
+      service("users", { root: "users" }),
+      service("billing", { root: "billing" }),
+      service("web", { root: "" }),
+      service("postgres", { image: "postgres" }),
+      node("fn:orders/src/Orders.java:OrderService.place", "function", "orders/src/Orders.java"),
+      node("endpoint:http:users:GET /users/:id", "endpoint", "users/src/Users.java"),
+      node("fn:users/src/Users.java:UserController.get", "function", "users/src/Users.java"),
+      node("endpoint:event:OrderPlaced", "endpoint", "billing/src/Billing.java"),
+      node("fn:billing/src/Billing.java:Billing.on", "function", "billing/src/Billing.java"),
+      node("endpoint:http:GET {?}/stats", "endpoint", "web/app.ts"),
+      node("fn:web/app.ts:load", "function", "web/app.ts"),
+      node("fn:users/src/Users.java:UserController.self", "function", "users/src/Users.java"),
+      node("endpoint:schedule:nightly", "endpoint", "users/src/Users.java"),
+      ...nodes,
+    ],
+    edges: [
+      edge("contains", "service:users", "endpoint:http:users:GET /users/:id"),
+      edge("serves", "endpoint:http:users:GET /users/:id", "fn:users/src/Users.java:UserController.get"),
+      edge("requests", "fn:orders/src/Orders.java:OrderService.place", "endpoint:http:users:GET /users/:id", "high", {
+        via: "feign",
+        config: [{ variable: "USERS_URL", value: "http://users:8080", file: "docker-compose.yml", line: 9 }],
+      }),
+      edge("requests", "fn:orders/src/Orders.java:OrderService.place", "endpoint:event:OrderPlaced"),
+      edge("serves", "endpoint:event:OrderPlaced", "fn:billing/src/Billing.java:Billing.on"),
+      edge("requests", "fn:web/app.ts:load", "endpoint:http:GET {?}/stats", "low", { via: "fetch" }),
+      // Within one service: not a link.
+      edge("requests", "fn:users/src/Users.java:UserController.self", "endpoint:http:users:GET /users/:id"),
+      edge("serves", "endpoint:schedule:nightly", "fn:users/src/Users.java:UserController.get"),
+      ...extra,
+    ],
+    stateMachines: [],
+  };
+}
+
+it("links services through the endpoints they serve, and events through their topic", () => {
+  const map = systemMap(graph());
+  expect(map.links.map((l) => [l.from, l.to, l.protocol, l.calls.length])).toEqual([
+    ["service:orders", "service:users", "http", 1],
+    ["service:orders", "topic:endpoint:event:OrderPlaced", "event", 1],
+    ["topic:endpoint:event:OrderPlaced", "service:billing", "event", 1],
+  ]);
+  const call = map.links[0].calls[0];
+  expect(call.client.name).toBe("OrderService.place");
+  expect(call.handler).toEqual({ name: "UserController.get", location: { file: "users/src/Users.java", line: 3 } });
+  expect(call.via).toBe("feign");
+  expect(call.config?.[0].variable).toBe("USERS_URL");
+  const users = map.nodes.find((n) => n.id === "service:users")!;
+  expect(users.endpoints.map((e) => e.name)).toEqual(["GET /users/:id"]);
+  expect(map.nodes.find((n) => n.id === "service:orders")!.ports).toEqual([8080]);
+});
+
+it("keeps calls it could not match on the calling service, owned by the deepest folder", () => {
+  const map = systemMap(graph());
+  // web's root is the whole repository, but orders' own folder is deeper.
+  expect(map.nodes.find((n) => n.id === "service:web")!.unlinked.map((c) => c.endpoint.name)).toEqual(["GET {?}/stats"]);
+  expect(map.nodes.find((n) => n.id === "service:orders")!.unlinked).toEqual([]);
+});
+
+it("counts one call once, and a link is as sure as its surest call", () => {
+  const map = systemMap(
+    graph([
+      edge("requests", "fn:orders/src/Orders.java:OrderService.place", "endpoint:http:users:GET /users/:id", "low"),
+      edge("requests", "fn:orders/src/Orders.java:OrderService.place", "endpoint:http:users:GET /users/:id", "low", undefined, 12),
+    ]),
+  );
+  const link = map.links.find((l) => l.to === "service:users")!;
+  expect(link.calls.map((c) => [c.client.location?.line, c.confidence])).toEqual([
+    [7, "high"],
+    [12, "low"],
+  ]);
+  expect(link.confidence).toBe("high");
+});
+
+it("filters by protocol and confidence, and hides services with no links unless asked", () => {
+  const map = systemMap(graph([edge("requests", "fn:web/app.ts:load", "endpoint:http:users:GET /users/:id", "low")]));
+  const all = filterMap(map, DEFAULT_OPTIONS);
+  expect(all.nodes.map((n) => n.name).sort()).toEqual(["OrderPlaced", "billing", "orders", "users", "web"]);
+  expect(all.hidden).toBe(1);
+  const http = filterMap(map, { ...DEFAULT_OPTIONS, protocols: ["http"] });
+  expect(http.nodes.map((n) => n.name).sort()).toEqual(["orders", "users", "web"]);
+  const sure = filterMap(map, { ...DEFAULT_OPTIONS, sureOnly: true });
+  expect(sure.links.some((l) => l.from === "service:web")).toBe(false);
+  const everything = filterMap(map, { ...DEFAULT_OPTIONS, isolated: true });
+  expect(everything.nodes.some((n) => n.name === "postgres")).toBe(true);
+  expect(everything.hidden).toBe(0);
+});
+
+it("lays callers left of what they call, and unlinked services below", () => {
+  const map = filterMap(systemMap(graph()), { ...DEFAULT_OPTIONS, isolated: true });
+  const L = layoutMap(map);
+  const x = (id: string) => L.placed.get(id)!.x;
+  expect(x("service:orders")).toBeLessThan(x("service:users"));
+  expect(x("topic:endpoint:event:OrderPlaced")).toBeLessThan(x("service:billing"));
+  expect(L.rank.get("service:billing")).toBe(2);
+  expect(L.placed.get("service:postgres")!.y).toBeGreaterThan(L.placed.get("service:billing")!.y);
+  expect(L.rest).not.toBeNull();
+  // No two boxes overlap.
+  const boxes = [...L.placed.values()];
+  for (const a of boxes)
+    for (const b of boxes)
+      if (a !== b) expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + MAP_NODE_H <= b.y || b.y + MAP_NODE_H <= a.y).toBe(true);
+});
+
+it("survives cycles, and draws a link that goes back as a loop underneath", () => {
+  const map = systemMap(
+    graph(
+      [
+        edge("contains", "service:orders", "endpoint:http:orders:POST /orders"),
+        edge("requests", "fn:users/src/Users.java:UserController.order", "endpoint:http:orders:POST /orders"),
+      ],
+      [
+        node("endpoint:http:orders:POST /orders", "endpoint", "orders/src/Orders.java"),
+        node("fn:users/src/Users.java:UserController.order", "function", "users/src/Users.java"),
+      ],
+    ),
+  );
+  const L = layoutMap(map);
+  const back = map.links.find((l) => l.from === "service:users" && l.to === "service:orders")!;
+  const a = L.placed.get(back.from)!,
+    b = L.placed.get(back.to)!;
+  expect(a.x).toBeGreaterThan(b.x);
+  expect(mapPath(a, b).y).toBeGreaterThan(Math.max(a.y, b.y) + MAP_NODE_H);
+});
+
+it("lights a picked service with its links and neighbours, or a picked link with its ends", () => {
+  const map = systemMap(graph());
+  expect([...lit(map, "service:orders")!.nodes].sort()).toEqual(["service:orders", "service:users", "topic:endpoint:event:OrderPlaced"]);
+  const key = "service:orders->service:users";
+  expect(lit(map, key)).toEqual({ nodes: new Set(["service:orders", "service:users"]), links: new Set([key]) });
+  expect(lit(map, "nothing")).toBeNull();
+});
+
+it("marks links added, removed and changed between refs", () => {
+  const base = systemMap(graph());
+  const head = systemMap(
+    graph([edge("requests", "fn:orders/src/Orders.java:OrderService.place", "endpoint:http:users:GET /users/:id", "high", undefined, 20)]).edges
+      .filter((e) => e.to !== "endpoint:event:OrderPlaced")
+      .reduce((g, e) => ({ ...g, edges: [...g.edges, e] }), { ...graph(), edges: [] as E[] }),
+  );
+  const diff = mapDiff(base, head);
+  const of = (key: string) => diff.links.find((l) => l.key === key)?.diff;
+  expect(of("service:orders->service:users")).toBe("chg");
+  expect(of("service:orders->topic:endpoint:event:OrderPlaced")).toBe("rem");
+  expect(diff.nodes.find((n) => n.id === "topic:endpoint:event:OrderPlaced")?.diff).toBe("rem");
+});
