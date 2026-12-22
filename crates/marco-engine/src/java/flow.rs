@@ -166,7 +166,8 @@ fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
 
 /// What a Spring Data repository offers beyond the methods it declares.
 const CRUD: [&str; 4] = ["CrudRepository", "ListCrudRepository", "JpaRepository", "MongoRepository"];
-/// Only reads the collection; before Spring Data 3 these had the rest too.
+/// Before Spring Data 3 these are CRUD repositories too; since then they only
+/// read the collection.
 const PAGING: [&str; 2] = ["PagingAndSortingRepository", "ListPagingAndSortingRepository"];
 
 /// The routes Spring Data REST serves for a repository:
@@ -180,6 +181,7 @@ fn repository_routes<'t>(
     decl: Node<'t>,
     consts: &Constants,
     base: &str,
+    old: bool,
 ) -> Vec<(&'static str, String, Node<'t>)> {
     let src = file.text.as_str();
     // `(path, exported)` of an annotation of the resource kind.
@@ -190,7 +192,7 @@ fn repository_routes<'t>(
     };
     let Some((Some(path), true)) = resource(decl) else { return Vec::new() };
     let extends = |names: &[&str]| class.supers.iter().any(|s| names.contains(&s.as_str()));
-    let crud = extends(&CRUD);
+    let crud = extends(&CRUD) || (old && extends(&PAGING));
     if !crud && !extends(&PAGING) {
         return Vec::new();
     }
@@ -257,6 +259,7 @@ fn routes<'f>(
         }
     }
     let mut bases: HashMap<Option<&str>, String> = HashMap::new();
+    let mut olds: HashMap<Option<&str>, bool> = HashMap::new();
     for class in classes.iter().filter(|c| c.interface && files[c.file].text.contains("RepositoryRestResource")) {
         let file = &files[class.file];
         let Some(decl) = declaration(file, class) else { continue };
@@ -266,7 +269,10 @@ fn routes<'f>(
             let mut set = own.flat_map(|r| config::spring_properties(&r.rel, &r.text));
             set.find(|p| matches!(p.key.as_str(), "spring.data.rest.base-path" | "spring.data.rest.basePath")).map(|p| p.value).unwrap_or_default()
         });
-        for (verb, path, at) in repository_routes(file, class, decl, consts, base) {
+        // Spring Data 3 moved from `javax.persistence` to `jakarta.persistence`.
+        let old =
+            *olds.entry(module).or_insert_with(|| files.iter().any(|f| service(&f.rel) == module && f.text.contains("import javax.persistence")));
+        for (verb, path, at) in repository_routes(file, class, decl, consts, base, old) {
             found.push((verb.to_string(), path, loc(file, at), String::new(), module, "spring-data-rest", None));
         }
     }

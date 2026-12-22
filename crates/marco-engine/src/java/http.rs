@@ -791,31 +791,41 @@ impl<'a, 't> Http<'a, 't> {
     }
 
     /// The one URL several expressions (a value per branch) give, leaving out
-    /// those that are not known. Each may branch again, so this goes a few levels deep.
+    /// those that are not known. Branches multiply, so they are followed a few
+    /// levels deep; a single value costs no more than any other step.
     fn agreed(&self, fi: usize, values: &[Node<'t>], depth: usize) -> Option<String> {
-        if values.len() > 4 {
-            return None;
-        }
-        let mut urls: Vec<String> = values.iter().map(|v| self.url(fi, *v, depth + 4)).filter(|u| !u.contains("{?}")).collect();
+        let step = match values.len() {
+            0 | 1 => 1,
+            2..=8 => 4,
+            _ => return None,
+        };
+        let mut urls: Vec<String> = values.iter().map(|v| self.url(fi, *v, depth + step)).filter(|u| !u.contains("{?}")).collect();
+        urls.sort();
         urls.dedup();
         if let [_] = urls.as_slice() { urls.pop() } else { None }
     }
 
-    /// What `helper(args)` of the class around `n` returns, its parameters filled in.
+    /// What `helper(args)` of the class around `n` returns, with each parameter
+    /// replaced by its argument, or left as `{name}` when that is not known.
     fn helper(&self, fi: usize, n: Node<'t>, name: &str, depth: usize) -> Option<String> {
         let src = self.src(fi);
         let class = self.class_at(fi, n)?;
         let [method] = self.classes[class].methods.get(name)?.as_slice() else { return None };
         let url = self.agreed(fi, &returns(*method), depth)?;
-        let params: Vec<&str> = named_children(method.child_by_field_name("parameters")?)
-            .into_iter()
-            .filter_map(|p| p.child_by_field_name("name").map(|v| text(v, src)))
-            .collect();
-        let given = args(n);
+        let code = |n: &Node| !n.kind().ends_with("comment");
+        let params: Vec<Node> = named_children(method.child_by_field_name("parameters")?).into_iter().filter(code).collect();
+        let given: Vec<Node> = args(n).into_iter().filter(code).collect();
         if params.len() != given.len() {
-            return None;
+            return Some(url); // `String... parts`
         }
-        let values: Vec<(&str, String)> = params.into_iter().zip(given.into_iter().map(|a| self.url(fi, a, depth + 4))).collect();
+        let mut values = Vec::new();
+        for (param, arg) in params.into_iter().zip(given) {
+            let Some(param) = param.child_by_field_name("name").map(|v| text(v, src)) else { continue };
+            let value = self.url(fi, arg, depth + 1);
+            if !value.contains("{?}") {
+                values.push((param, value));
+            }
+        }
         Some(fill(&url, &values))
     }
 
@@ -845,7 +855,14 @@ impl<'a, 't> Http<'a, 't> {
         // `url = url + "/x"` builds on what came before: not one value of several.
         let itself = |v: &Node<'t>| {
             let mut uses = false;
-            walk(*v, &mut |c| uses |= c.kind() == "identifier" && text(c, src) == name);
+            walk(*v, &mut |c| {
+                // Not `props.url()` or `this.url`, which only share the name.
+                let member = c.parent().is_some_and(|p| {
+                    (p.kind() == "method_invocation" && p.child_by_field_name("name") == Some(c))
+                        || (p.kind() == "field_access" && p.child_by_field_name("field") == Some(c))
+                });
+                uses |= c.kind() == "identifier" && !member && text(c, src) == name;
+            });
             uses
         };
         if found.iter().any(itself) {

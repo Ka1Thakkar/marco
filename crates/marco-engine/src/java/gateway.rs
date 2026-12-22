@@ -192,6 +192,14 @@ fn zuul(files: &[(&TextFile, String)]) -> Vec<(Forward, Location)> {
             }
         }
     }
+    // A prefix a profile sets is for the routes it does not mention too.
+    let global: Vec<String> = prefixes.keys().chain(strips.keys()).filter(|p| !p.is_empty()).cloned().collect();
+    for profile in global {
+        let shared: Vec<(String, Route)> = routes.iter().filter(|((p, _), _)| p.is_empty()).map(|((_, id), r)| (id.clone(), r.clone())).collect();
+        for (id, r) in shared {
+            routes.entry((profile.clone(), id)).or_insert(r);
+        }
+    }
     let mut out: Vec<(Forward, Location)> = Vec::new();
     for ((profile, id), r) in &routes {
         let base = routes.get(&(String::new(), id.clone())).unwrap_or(r);
@@ -254,6 +262,7 @@ pub(super) fn configured(files: &[TextFile]) -> Vec<(Forward, Location)> {
         let spring = files.iter().filter(|f| config::kind(&f.rel) == Some(config::Kind::Spring));
         names.extend(spring.flat_map(|f| config::spring_properties(&f.rel, &f.text)).filter(|p| p.key == "spring.application.name").map(|p| p.value));
     }
+    let profiles = config::profiles(files.iter().map(|f| f.rel.as_str()));
     // An application's Zuul files, by folder and application.
     #[allow(clippy::type_complexity)]
     let mut zuuls: BTreeMap<(&str, Option<String>), Vec<(&TextFile, String)>> = BTreeMap::new();
@@ -261,7 +270,7 @@ pub(super) fn configured(files: &[TextFile]) -> Vec<(Forward, Location)> {
         let (app, profile) = match config::kind(&f.rel) {
             Some(config::Kind::Spring) => (None, config::spring_profile(&f.rel).unwrap_or("").to_string()),
             Some(config::Kind::Shared) if served.iter().any(|(folder, _)| folder == config::dir(&f.rel)) => {
-                let (app, profile) = config::application(config::stem(&f.rel), names.iter().map(String::as_str));
+                let (app, profile) = config::application(config::stem(&f.rel), |n| names.iter().any(|a| a.eq_ignore_ascii_case(n)), &profiles);
                 (Some(app.to_string()), profile.to_string())
             }
             _ => continue,
@@ -393,6 +402,10 @@ mod tests {
         // The prefix is kept and the route's own part still goes.
         let kept = file("application.yml", "zuul:\n  prefix: /api\n  strip-prefix: false\n  routes:\n    orders: /orders/**\n");
         assert_eq!(urls(&[kept]), [both("/api/orders/**", "lb://orders/api/{**}")]);
+        // A prefix only a profile sets.
+        let plain = file("application.yml", "zuul.routes.orders: /orders/**\n");
+        let v2 = file("application-docker.yml", "zuul.prefix: /v2\n");
+        assert_eq!(urls(&[plain, v2]), [both("/orders/**", "lb://orders/{**}"), both("/v2/orders/**", "lb://orders/{**}")]);
         // A file no config server hands out configures nothing.
         assert!(urls(&[file("samples/example.yml", "zuul.routes.orders: /orders/**\n")]).is_empty());
     }

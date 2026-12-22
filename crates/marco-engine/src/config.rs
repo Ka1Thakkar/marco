@@ -4,7 +4,7 @@
 //! line it was set on, so a link resolved through it can show where a URL came
 //! from.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_language::SupportLang;
@@ -120,19 +120,27 @@ pub(crate) fn served_folders<'a>(files: impl Iterator<Item = (&'a str, &'a str)>
     out
 }
 
-/// The application and profile a served file's name stands for: `orders` or
-/// `orders-docker`, where `known` says which names are applications.
-pub(crate) fn application<'s>(stem: &'s str, known: impl Iterator<Item = &'s str>) -> (&'s str, &'s str) {
-    let mut best = (stem, "");
-    let mut length = 0;
-    for name in known.chain(["application"]) {
-        let Some(rest) = stem.get(..name.len()).filter(|s| s.eq_ignore_ascii_case(name)).map(|_| &stem[name.len()..]) else { continue };
-        if name.len() > length && (rest.is_empty() || rest.starts_with('-')) {
-            length = name.len();
-            best = (&stem[..name.len()], rest.trim_start_matches('-'));
-        }
+/// The application and profile a served file's name stands for: `orders`, or
+/// `orders-docker` when `docker` is one of the `profiles`. `known` names are
+/// applications whatever they end in.
+pub(crate) fn application<'s>(stem: &'s str, known: impl Fn(&str) -> bool, profiles: &BTreeSet<String>) -> (&'s str, &'s str) {
+    if let Some(profile) = stem.strip_prefix("application-") {
+        return ("application", profile);
     }
-    best
+    if known(stem) {
+        return (stem, "");
+    }
+    let mut parts = stem.match_indices('-').map(|(i, _)| (&stem[..i], &stem[i + 1..]));
+    parts.find(|(name, profile)| !name.is_empty() && profiles.contains(*profile)).unwrap_or((stem, ""))
+}
+
+/// The Spring profiles a workspace uses: the usual names, and those its
+/// `application-<profile>` files are for.
+pub(crate) fn profiles<'a>(files: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let usual =
+        ["default", "dev", "development", "docker", "k8s", "kubernetes", "local", "prod", "production", "qa", "stage", "staging", "test", "uat"];
+    let named = files.filter_map(spring_profile).filter(|p| !p.is_empty());
+    usual.into_iter().chain(named).map(str::to_string).collect()
 }
 
 /// A file's name without its folder and extension.
@@ -754,6 +762,18 @@ mod tests {
         let p = spring_properties("r/application-k8s.properties", "# c\nserver.port=8081\norders.url : http://orders\\:80/\\\n  api\nflag\n");
         let got: Vec<(&str, &str, usize, &str)> = p.iter().map(|p| (p.key.as_str(), p.value.as_str(), p.line, p.profile.as_str())).collect();
         assert_eq!(got, [("server.port", "8081", 2, "k8s"), ("orders.url", "http://orders:80/api", 3, "k8s"), ("flag", "", 5, "k8s")]);
+    }
+
+    #[test]
+    fn served_files_name_an_application_and_a_profile() {
+        let profiles = profiles(["orders/src/main/resources/application-blue.yml"].into_iter());
+        let of = |stem: &'static str| application(stem, |n| n == "orders-dev", &profiles);
+        assert_eq!(of("orders"), ("orders", ""));
+        assert_eq!(of("orders-docker"), ("orders", "docker"));
+        assert_eq!(of("orders-blue"), ("orders", "blue"));
+        assert_eq!(of("orders-history"), ("orders-history", ""));
+        assert_eq!(of("orders-dev"), ("orders-dev", ""));
+        assert_eq!(of("application-anything"), ("application", "anything"));
     }
 
     #[test]

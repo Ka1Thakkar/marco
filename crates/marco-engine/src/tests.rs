@@ -4986,6 +4986,11 @@ public interface ItemRepository extends CrudRepository<Item, Long> {
 }
 "#;
     let hidden = "package shop.items;\n@RepositoryRestResource(exported = false, path = \"hidden\")\npublic interface HiddenRepository extends CrudRepository<Hidden, Long> {}\n";
+    let paging = |package: &str| {
+        format!(
+            "package {package};\n@RepositoryRestResource(path = \"old\")\npublic interface R extends PagingAndSortingRepository<Old, Long> {{}}\n"
+        )
+    };
     let unnamed = "package shop.items;\n@RepositoryRestResource\npublic interface PersonRepository extends CrudRepository<Person, Long> {}\n";
     let client = r#"
 package shop.orders;
@@ -4996,6 +5001,7 @@ public class ItemClient {
     private OAuth2RestOperations secured;
     private String host;
     private long port;
+    private String url = "http://items";
 
     public ItemClient(@Value("${item.host:items}") String host, @Value("${item.port:8080}") long port) {
         this.host = host;
@@ -5029,6 +5035,20 @@ public class ItemClient {
 
     private String under(String path) {
         return "http://items/" + path;
+    }
+
+    private String base() { return "http://items"; }
+    private String all() { return base() + "/items"; }
+    private String single(Object id) { return all() + "/" + id; }
+
+    public Item chained(Order o) {
+        return restTemplate.getForObject(single(/* its item */ o.getItemId()), Item.class);
+    }
+
+    public Item sameName(Order o) {
+        String url;
+        url = this.url + "/items";
+        return restTemplate.getForObject(url, Item.class);
     }
 
     private String oneOf(boolean b) {
@@ -5065,6 +5085,9 @@ public class ItemClient {
             ("docker-compose.yml", compose),
             ("items/src/main/java/shop/items/ItemRepository.java", items),
             ("items/src/main/java/shop/items/HiddenRepository.java", hidden),
+            ("old/src/main/java/shop/old/OldRepository.java", &paging("shop.old")),
+            ("old/src/main/java/shop/old/Old.java", "package shop.old;\nimport javax.persistence.Entity;\n@Entity\npublic class Old {}\n"),
+            ("fresh/src/main/java/shop/fresh/FreshRepository.java", &paging("shop.fresh")),
             ("items/src/main/java/shop/items/PersonRepository.java", unnamed),
             ("orders/src/main/java/shop/orders/ItemClient.java", client),
             ("config/src/main/resources/application.yml", "spring.cloud.config.server.native.search-locations: classpath:/shared\n"),
@@ -5079,6 +5102,7 @@ public class ItemClient {
     assert_eq!(
         routes,
         [
+            "fresh:GET /old",
             "gateway:* /shop/:rest*",
             "items:GET /items",
             "items:GET /items/:id",
@@ -5087,6 +5111,12 @@ public class ItemClient {
             "items:PATCH /items/:id",
             "items:POST /items",
             "items:PUT /items/:id",
+            "old:DELETE /old/:id",
+            "old:GET /old",
+            "old:GET /old/:id",
+            "old:PATCH /old/:id",
+            "old:POST /old",
+            "old:PUT /old/:id",
         ]
     );
     let to = |from: &str| graph.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.ends_with(from)).unwrap();
@@ -5094,6 +5124,9 @@ public class ItemClient {
     assert_eq!(to("ItemClient.byCode").to, "endpoint:http:items:GET /items/search/findByCode");
     // The helper's parameter takes the argument.
     assert_eq!(to("ItemClient.filled").to, "endpoint:http:items:GET /items/:id");
+    // Helpers that call helpers; an argument that is not known leaves the parameter.
+    assert_eq!(to("ItemClient.chained").to, "endpoint:http:items:GET /items/:id");
+    assert_eq!(to("ItemClient.sameName").to, "endpoint:http:items:GET /items");
     // Two known URLs, one per branch: neither is picked.
     assert_eq!(to("ItemClient.either").to, "endpoint:http:GET {url}");
     assert_eq!(to("ItemClient.twoReturns").to, "endpoint:http:GET {?}");

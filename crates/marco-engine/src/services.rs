@@ -662,13 +662,14 @@ impl Services {
     /// `shared/application.yml` for all of them. They win over a service's own.
     fn serve(&mut self, files: &[ConfigFile]) {
         let served = config::served_folders(files.iter().map(|f| (f.rel.as_str(), f.text.as_str())));
-        let hosts: Vec<String> = self.list.iter().filter(|s| s.root.is_some()).flat_map(|s| s.hosts.iter().cloned()).collect();
+        let hosts: BTreeSet<String> = self.list.iter().filter(|s| s.root.is_some()).flat_map(|s| s.hosts.iter().cloned()).collect();
+        let profiles = config::profiles(files.iter().map(|f| f.rel.as_str()));
         // (application, profile, server, file)
         let mut found: Vec<(&str, &str, usize, &ConfigFile)> = Vec::new();
         for (folder, by) in &served {
             let Some(server) = self.owner(by) else { continue };
             for f in files.iter().filter(|f| dir(&f.rel) == folder && matches!(config::kind(&f.rel), Some(Kind::Shared | Kind::Spring))) {
-                let (name, profile) = config::application(config::stem(&f.rel), hosts.iter().map(String::as_str));
+                let (name, profile) = config::application(config::stem(&f.rel), |n| hosts.contains(&n.to_ascii_lowercase()), &profiles);
                 found.push((name, profile, server, f));
             }
         }
