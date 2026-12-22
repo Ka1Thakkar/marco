@@ -170,8 +170,8 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
     let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
     let mut out = Vec::new();
     if let Some(kind) = crate::config::kind(&rel) {
-        // A manifest only marks where a module starts; its text is not needed.
-        let text = if kind == crate::config::Kind::Manifest {
+        // A manifest marks where a module starts; only a JVM build's text is read, for its libraries.
+        let text = if kind == crate::config::Kind::Manifest && !crate::config::jvm_build(&rel) {
             Some(String::new())
         } else {
             std::fs::read_to_string(path).ok().filter(|t| t.len() <= 1_000_000)

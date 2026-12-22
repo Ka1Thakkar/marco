@@ -134,6 +134,53 @@ pub(crate) fn application<'s>(stem: &'s str, known: impl Fn(&str) -> bool, profi
     parts.find(|(name, profile)| !name.is_empty() && profiles.contains(*profile)).unwrap_or((stem, ""))
 }
 
+/// Is this a Maven or Gradle build file?
+pub(crate) fn jvm_build(rel: &str) -> bool {
+    matches!(rel.rsplit('/').next(), Some("pom.xml" | "build.gradle" | "build.gradle.kts"))
+}
+
+/// The libraries a Maven or Gradle build file declares, by artifact name, each
+/// with its line. Commented ones, managed versions and test libraries are left out.
+pub(crate) fn libraries(rel: &str, text: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    if rel.ends_with("pom.xml") {
+        // Blank a region but keep its lines.
+        let mut text = text.to_string();
+        for (open, close) in [("<!--", "-->"), ("<dependencyManagement>", "</dependencyManagement>"), ("<exclusions>", "</exclusions>")] {
+            while let Some(i) = text.find(open) {
+                let end = text[i..].find(close).map_or(text.len(), |e| i + e + close.len());
+                let blank: String = text[i..end].chars().filter(|c| *c == '\n').collect();
+                text.replace_range(i..end, &blank);
+            }
+        }
+        for (i, _) in text.match_indices("<dependency>") {
+            let body = &text[i..text[i..].find("</dependency>").map_or(text.len(), |e| i + e)];
+            if body.contains("<scope>test</scope>") {
+                continue;
+            }
+            let Some((before, rest)) = body.split_once("<artifactId>") else { continue };
+            let Some((name, _)) = rest.split_once("</artifactId>") else { continue };
+            let line = text[..i + before.len()].matches('\n').count() + 1;
+            out.push((name.trim().to_string(), line));
+        }
+    } else if jvm_build(rel) {
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            let word = line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+            if !matches!(word, "compile" | "implementation" | "api" | "runtime" | "runtimeOnly") {
+                continue;
+            }
+            // `implementation("group:artifact:version")`
+            let quoted = line.split(['"', '\'']).nth(1).unwrap_or_default();
+            // Not `project(":module")`.
+            if let Some(name) = quoted.split(':').nth(1).filter(|_| !quoted.starts_with(':')) {
+                out.push((name.to_string(), n + 1));
+            }
+        }
+    }
+    out
+}
+
 /// The Spring profiles a workspace uses: the usual names, and those its
 /// `application-<profile>` files are for.
 pub(crate) fn profiles<'a>(files: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
@@ -679,6 +726,15 @@ fn closing(body: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_files_declare_libraries() {
+        let pom = "<project>\n<artifactId>self</artifactId>\n<!-- <dependency><artifactId>old</artifactId></dependency>\n-->\n<dependencyManagement><dependencies><dependency><artifactId>managed</artifactId></dependency></dependencies></dependencyManagement>\n<dependencies>\n<dependency>\n<groupId>g</groupId>\n<artifactId>used</artifactId>\n<exclusions><exclusion><artifactId>left-out</artifactId></exclusion></exclusions>\n</dependency>\n<dependency><artifactId>checks</artifactId><scope>test</scope></dependency>\n</dependencies></project>";
+        assert_eq!(libraries("a/pom.xml", pom), [("used".to_string(), 9)]);
+        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies {\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n}";
+        assert_eq!(libraries("build.gradle", gradle), [("one".to_string(), 3), ("two".to_string(), 4)]);
+        assert!(libraries("package.json", "{}").is_empty());
+    }
 
     #[test]
     fn yaml_follows_anchors_merges_and_both_styles() {

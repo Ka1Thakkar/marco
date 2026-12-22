@@ -150,6 +150,9 @@ pub enum EdgeKind {
     /// A holder's type, or a domain used by a holder.
     TypeOf,
     PersistsTo,
+    /// From a service to infrastructure it runs on: a config server, service
+    /// registry, message broker or monitoring (the target's `infrastructure`).
+    Uses,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

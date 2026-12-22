@@ -1,12 +1,13 @@
 import type { Diff, Graph, Location } from "./types";
 
 type Confidence = "high" | "medium" | "low";
-export type Protocol = "http" | "event" | "data" | "other";
+export type Protocol = "http" | "event" | "data" | "other" | "infra";
 export const PROTOCOLS: readonly (readonly [Protocol, string])[] = [
   ["http", "HTTP"],
   ["event", "Events"],
   ["data", "Data"],
   ["other", "Other"],
+  ["infra", "Infrastructure"],
 ];
 
 /** A service, a database, or a topic that services publish to and handle. */
@@ -16,6 +17,10 @@ export interface MapNode {
   kind: "service" | "datastore" | "topic";
   /** The database a datastore runs: postgres, redis… */
   engine?: string;
+  /** What a service is for the others when it is infrastructure: config, registry, broker or monitoring. */
+  role?: string;
+  /** The infrastructure product: kafka, eureka… */
+  product?: string;
   location?: Location;
   /** How the service was found: compose, package, helm or dockerfile. */
   source?: string;
@@ -30,7 +35,7 @@ export interface MapNode {
 
 /**
  * One call behind a link: the code that makes it, what it asks for, and the
- * code that answers. For a database link, a setting that names the database.
+ * code that answers. For a database or infrastructure link, a setting that names it.
  */
 export interface Call {
   setting?: boolean;
@@ -66,6 +71,11 @@ export interface SystemMap {
 export interface MapOptions {
   /** Protocols switched off; new ones start on. */
   hidden: Protocol[];
+  /**
+   * Draw links to config servers, registries, brokers and monitoring. Off unless
+   * asked for: nearly every service has them, and they bury the rest.
+   */
+  infra?: boolean;
   /** Leave out low-confidence calls. */
   sureOnly: boolean;
   /** Keep services that have no links. */
@@ -73,9 +83,20 @@ export interface MapOptions {
 }
 export const DEFAULT_OPTIONS: MapOptions = {
   hidden: [],
+  infra: false,
   sureOnly: false,
   isolated: false,
 };
+
+/** Is a protocol drawn? */
+export function shows(o: MapOptions, p: Protocol): boolean {
+  return p === "infra" ? !!o.infra : !o.hidden.includes(p);
+}
+/** The options with one protocol switched. */
+export function toggled(o: MapOptions, p: Protocol): MapOptions {
+  if (p === "infra") return { ...o, infra: !o.infra };
+  return { ...o, hidden: o.hidden.includes(p) ? o.hidden.filter((q) => q !== p) : [...o.hidden, p] };
+}
 
 const RANK: Record<Confidence, number> = { high: 2, medium: 1, low: 0 };
 const MESSAGES = new Set(["event", "topic", "queue", "stream", "channel", "message"]);
@@ -128,6 +149,8 @@ export function systemMap(graph: Graph): SystemMap {
       name: s.name,
       kind: typeof a.datastore === "string" ? "datastore" : "service",
       engine: typeof a.datastore === "string" ? a.datastore : undefined,
+      role: typeof a.infrastructure === "string" ? a.infrastructure : undefined,
+      product: typeof a.product === "string" ? a.product : undefined,
       location: s.locations[0],
       source: typeof a.source === "string" ? a.source : undefined,
       hosts: Array.isArray(a.hosts) ? a.hosts.map(String) : [],
@@ -149,7 +172,8 @@ export function systemMap(graph: Graph): SystemMap {
   };
   const add = (from: string, to: string, protocol: Protocol, call: Call) => {
     if (from === to) return;
-    const key = `${from}->${to}`;
+    // Kept apart from calls between the same two, so hiding it hides none of them.
+    const key = `${from}${protocol === "infra" ? "=>" : "->"}${to}`;
     let link = links.get(key);
     if (!link) links.set(key, (link = { key, from, to, protocol, calls: [], confidence: call.confidence }));
     const same = (c: Call) =>
@@ -162,12 +186,13 @@ export function systemMap(graph: Graph): SystemMap {
     if (RANK[call.confidence] > RANK[link.confidence]) link.confidence = call.confidence;
   };
 
-  // A service whose settings name a database keeps data in it: one call per setting.
+  // A service whose settings name a database keeps data in it, and one whose
+  // settings name infrastructure runs on it: one call per setting.
   for (const e of graph.edges) {
-    if (e.kind !== "persistsTo" || !nodes.has(e.from) || !nodes.has(e.to)) continue;
+    if ((e.kind !== "persistsTo" && e.kind !== "uses") || !nodes.has(e.from) || !nodes.has(e.to)) continue;
     const config = Array.isArray(e.attrs?.config) ? (e.attrs.config as NonNullable<Call["config"]>) : [];
     for (const c of config)
-      add(e.from, e.to, "data", {
+      add(e.from, e.to, e.kind === "uses" ? "infra" : "data", {
         setting: true,
         client: { name: c.value, location: { file: c.file, line: c.line } },
         endpoint: { id: e.to, name: c.variable },
@@ -230,7 +255,7 @@ export function systemMap(graph: Graph): SystemMap {
 /** The map with the options applied: protocols, confidence, and whether services with no links stay. */
 export function filterMap(map: SystemMap, o: MapOptions): SystemMap & { hidden: number } {
   const links = map.links
-    .filter((l) => !o.hidden.includes(l.protocol))
+    .filter((l) => shows(o, l.protocol))
     .map((l) => (o.sureOnly ? { ...l, calls: l.calls.filter((c) => c.confidence !== "low") } : l))
     .filter((l) => l.calls.length);
   const linked = new Set(links.flatMap((l) => [l.from, l.to]));
@@ -375,13 +400,16 @@ export function layoutMap(map: SystemMap, maxWidth = 1200) {
   return { placed, width, height: bottom, rest: rest.length ? restTop : null, rank };
 }
 
-/** The curve for a link: rightward between columns, a loop underneath when it goes back or stays in a column. */
-export function mapPath(a: PlacedNode, b: PlacedNode) {
+/**
+ * The curve for a link: rightward between columns, a loop underneath when it goes
+ * back or stays in a column. `shift` sets a second link between the same two apart.
+ */
+export function mapPath(a: PlacedNode, b: PlacedNode, shift = 0) {
   if (b.x > a.x + a.w) {
     const ax = a.x + a.w,
-      ay = a.y + MAP_NODE_H / 2,
+      ay = a.y + MAP_NODE_H / 2 + shift,
       bx = b.x,
-      by = b.y + MAP_NODE_H / 2,
+      by = b.y + MAP_NODE_H / 2 + shift,
       mx = (ax + bx) / 2;
     return { d: `M${ax} ${ay} C${mx} ${ay},${mx} ${by},${bx} ${by}`, x: mx, y: (ay + by) / 2 - 5 };
   }
@@ -389,7 +417,7 @@ export function mapPath(a: PlacedNode, b: PlacedNode) {
     bx = b.x + b.w / 2,
     ay = a.y + MAP_NODE_H,
     by = b.y + MAP_NODE_H,
-    low = Math.max(ay, by) + 30 + Math.min(80, Math.abs(ax - bx) / 5);
+    low = Math.max(ay, by) + 30 + Math.min(80, Math.abs(ax - bx) / 5) + 2 * shift;
   return { d: `M${ax} ${ay} C${ax} ${low},${bx} ${low},${bx} ${by}`, x: (ax + bx) / 2, y: low - 6 };
 }
 

@@ -337,6 +337,11 @@
           "description": "A holder's type, or a domain used by a holder.",
           "type": "string",
           "const": "typeOf"
+        },
+        {
+          "description": "From a service to infrastructure it runs on: a config server, service\nregistry, message broker or monitoring (the target's `infrastructure`).",
+          "type": "string",
+          "const": "uses"
         }
       ]
     },

@@ -552,6 +552,7 @@ a.loc { color: var(--acc); text-decoration: underline; text-decoration-color: co
 .ml.event path:not(.hit) { stroke-dasharray: 7 3; }
 .ml.other path:not(.hit) { stroke-dasharray: 2 3; stroke-linecap: round; }
 .ml.data path:not(.hit) { stroke-width: 2; }
+.ml.infra path:not(.hit) { stroke-dasharray: 1 4; stroke-linecap: round; }
 .ml.low path:not(.hit) { stroke-opacity: .5; }
 .ml:hover path:not(.hit) { stroke: var(--acc); }
 .ml text { fill: var(--muted); font: 600 10.5px var(--ui); paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; pointer-events: none; }

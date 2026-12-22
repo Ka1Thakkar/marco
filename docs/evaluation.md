@@ -603,6 +603,26 @@ Of the 341 connections still missed, 292 involve a config server, a registry, mo
 
 All 19 goldens give identical reports before and after. Across the evaluation checkouts, services change in four: terrakube's API, executor, registry and UI and trigger.dev's webapp and supervisor are now one service each instead of two, actual's `docker` folder is no longer a service of its own, and woodpecker's is now the server at the root of the repository, which owns its endpoints.
 
+### Infrastructure on the system map, 2026-12-22
+
+A service that is a config server, a service registry, a message broker or monitoring (tracing, metrics, logs) is marked as one, from its image, its compose name, or a server library in its Maven or Gradle build file. The services that run on it get a `uses` edge. The map draws these only when Infrastructure is turned on. On the same dataset, precision / recall / F1:
+
+| | without infrastructure | with it |
+| --- | --- | --- |
+| Connections | 0.96 / 0.11 / 0.20 | 0.96 / 0.62 / 0.75 |
+
+Components, endpoints and connections between application services and databases do not change. As above, the rules were chosen by reading this dataset, so this is not an independent measurement, and a `uses` edge counts in either direction (the ground truth draws a config server towards its clients and a registry both ways).
+
+Three kinds of evidence make the 207 edges found:
+
+- A setting names its host (105, high confidence): `eureka.client.serviceUrl.defaultZone`, `KAFKA_BROKERS`, `OTEL_EXPORTER_OTLP_ENDPOINT`. A setting a config server hands to every service is ignored for one whose build file has none of the product's client libraries.
+- The build file has the client library (87, medium): `spring-cloud-starter-config` with exactly one config server in the workspace, and no setting that turns it off. Maven and Gradle only.
+- Compose `depends_on` or `links` (15, medium), when neither of the others applies.
+
+Of the 11 edges counted as wrong, 7 are applications with the RabbitMQ bus library that the ground truth does not connect to RabbitMQ. Of the 147 still missed, 39 are between services and 30 involve the "user"; by application, 32 are in one whose compose file is in a `build` folder, which marco skips. Code2DFD still finds more connections (0.95 / 0.83 / 0.89). Also not read: Logback's `<destination>`, Prometheus scrape targets, Docker logging drivers, Hystrix dashboards and Turbine, and libraries inherited from a parent POM.
+
+All 19 goldens give identical reports. In the evaluation checkouts no node or existing edge changes; `uses` edges are added in four: ftgo (Kafka, Zookeeper, Zipkin), multi-framework-microservices (RabbitMQ), terrakube (Jaeger) and trigger.dev (Grafana to Prometheus).
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
