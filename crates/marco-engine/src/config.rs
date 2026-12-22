@@ -165,7 +165,24 @@ fn uncommented(text: &str) -> String {
                 while chars.next_if(|c| *c != '\n').is_some() {}
                 continue;
             }
-            (None, '"' | '\'', _) => quote = Some(c),
+            (None, '"' | '\'', _) => {
+                // `"""` runs over lines, to the next `"""`.
+                let mut rest = chars.clone();
+                if rest.next() == Some(c) && rest.next() == Some(c) {
+                    let mut run = 0;
+                    out.push(c);
+                    chars.nth(1);
+                    for q in chars.by_ref() {
+                        out.push(q);
+                        run = if q == c { run + 1 } else { 0 };
+                        if run == 3 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                quote = Some(c);
+            }
             (Some(_), '\\', Some(_)) => {
                 out.push(c);
                 out.extend(chars.next());
@@ -779,6 +796,9 @@ mod tests {
             libraries("build.gradle", gradle),
             [("one".to_string(), 3), ("two".to_string(), 4), ("seven".to_string(), 11), ("nine".to_string(), 15)]
         );
+        let text = "description = \"\"\"\n reads src/*\n\"\"\"\ndependencies {\n  api 'g:a'\n  api('g:b') { because '' }\n  api 'g:c'\n}";
+        let names: Vec<String> = libraries("build.gradle", text).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["a", "b", "c"]);
         // Malformed: no panic, nothing made up.
         for text in ["<!-- <dependency>", "<dependency><artifactId>é", "<dependency>\r\n</dependency>", "<build>"] {
             assert!(libraries("pom.xml", text).is_empty());

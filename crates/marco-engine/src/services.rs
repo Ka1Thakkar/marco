@@ -1343,9 +1343,14 @@ fn hosts_in(key: &str, value: &str) -> Hosts {
 
 /// A setting with its secrets hidden: `user:secret@host` -> `user:***@host`,
 /// `token@host` after a scheme -> `***@host`, wherever they are in the value, and
-/// the values of `password=`, `token=` and the like. In doubt it hides too much;
-/// only a `/` left unescaped after digits (`user:1/x@host`) reads as a path.
+/// the values of `password=`, `token=` and the like. In doubt it hides too much.
+/// Only secrets a URL may not hold unescaped can show in part: `/`, `?`, `;` or a
+/// space right after digits (`user:1/x@host`), or any of these or a `,` after an `@`.
 fn redact(value: &str) -> String {
+    // No address is this long, and reading one takes time that grows with its square.
+    if value.len() > 8192 {
+        return "***".into();
+    }
     let mut out = String::new();
     for (i, part) in value.split("://").enumerate() {
         if i > 0 {
@@ -1362,7 +1367,7 @@ fn redact(value: &str) -> String {
 fn hide_userinfo(mut rest: &str, mut url: bool, out: &mut String) {
     let quote = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
     let ends = |c: char| quote(c) || matches!(c, ',' | ';');
-    let host_ends = |c: char| ends(c) || matches!(c, '/' | '?' | '#');
+    let host_ends = |c: char| ends(c) || matches!(c, '/' | '?');
     // Up to the end of an address, its separator included.
     let upto = |text: &str, from: usize| text[from..].char_indices().find(|(_, c)| ends(*c)).map_or(text.len(), |(i, c)| from + i + c.len_utf8());
     while !rest.is_empty() {
@@ -1646,7 +1651,10 @@ services:
 
     #[test]
     fn no_part_of_a_secret_is_shown() {
-        let plain = ["LEAK", "a,LEAK", "a;LEAK", "a@LEAK", "a:LEAK", "a/LEAK", "a?LEAK", "a#LEAK", "é%LEAK", "1,LEAK", "a}LEAK", "a=LEAK", "//LEAK"];
+        let plain = [
+            "LEAK", "a,LEAK", "a;LEAK", "a@LEAK", "a:LEAK", "a/LEAK", "a?LEAK", "a#LEAK", "1#LEAK", "a@b#LEAK", "é%LEAK", "1,LEAK", "a}LEAK",
+            "a=LEAK", "//LEAK",
+        ];
         let spaced = ["a LEAK", "a'LEAK", "a\"LEAK", "a, LEAK"];
         let urls = [
             "amqp://app:{}@mq:5672",
