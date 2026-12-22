@@ -5464,3 +5464,152 @@ def drain():
     // A websocket's send is not a Kafka topic, and nothing waits on a marker.
     assert!(!g.nodes.iter().any(|n| n.id.contains("{env:") || n.id.contains("text")), "{:#?}", g.nodes.iter().map(|n| &n.id).collect::<Vec<_>>());
 }
+
+#[test]
+fn python_messaging_reads_clients_names_and_wrappers() {
+    // Each producer as `function > channel (confidence)`, each consumer as `channel < function`.
+    let read = |files: &[(&str, &str)]| -> Vec<String> {
+        let g = index_sources(files, &[]).unwrap();
+        let mut out: Vec<String> = g
+            .edges
+            .iter()
+            .filter_map(|e| match e.kind {
+                marco_graph::EdgeKind::Requests => Some(format!(
+                    "{} > {} ({:?})",
+                    e.from.rsplit(':').next().unwrap(),
+                    e.to.trim_start_matches("endpoint:topic:"),
+                    e.provenance.confidence
+                )),
+                marco_graph::EdgeKind::Serves => {
+                    Some(format!("{} < {}", e.from.trim_start_matches("endpoint:topic:"), e.to.rsplit(':').next().unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    // A project class whose method has the library's name.
+    let own = r#"
+from confluent_kafka import Producer as CProducer
+class Producer:
+    def __init__(self):
+        self.producer = CProducer({})
+    def produce(self, payload):
+        self.producer.produce("orders", payload)
+"#;
+    assert_eq!(read(&[("a.py", own)]), ["Producer.produce > orders (High)"]);
+    // Queue URLs asked for by name, and resources used on the spot.
+    let sqs = r#"
+import boto3
+sqs = boto3.client("sqs")
+res = boto3.resource("sqs")
+QUEUE_URL = sqs.get_queue_url(QueueName="jobs")["QueueUrl"]
+class Mailer:
+    def __init__(self):
+        self.url = sqs.get_queue_url(QueueName="mails")["QueueUrl"]
+    def mail(self):
+        sqs.send_message(QueueUrl=self.url, MessageBody="x")
+def job():
+    sqs.send_message(QueueUrl=QUEUE_URL, MessageBody="x")
+def bill():
+    res.get_queue_by_name(QueueName="bills").send_message(MessageBody="x")
+"#;
+    assert_eq!(read(&[("a.py", sqs)]), ["Mailer.mail > mails (High)", "bill > bills (High)", "job > jobs (High)"]);
+    // A name that is only a placeholder names nothing; around a parameter it is the parameter.
+    let templates = r#"
+from kafka import KafkaConsumer, KafkaProducer
+producer = KafkaProducer()
+def publish(topic, payload):
+    producer.send(f"{topic}", payload)
+def place(o):
+    publish("orders", o)
+def region(o, r):
+    producer.send(f"orders.{r}", o)
+def anything(a, b, o):
+    producer.send(f"{a}.{b}", o)
+def run(topic):
+    for m in KafkaConsumer(f"{topic}"):
+        pass
+"#;
+    assert_eq!(read(&[("a.py", templates)]), ["place > orders (High)", "region > orders.{r} (Medium)"]);
+    // Static wrappers, two topics in one call, a topic left at its default.
+    let wrappers = r#"
+from kafka import KafkaProducer
+producer = KafkaProducer()
+class Events:
+    @staticmethod
+    def publish(topic, payload):
+        producer.send(topic, payload)
+    @staticmethod
+    def emit(payload, topic):
+        producer.send(topic, payload)
+    @classmethod
+    def push(cls, topic, payload):
+        producer.send(topic, payload)
+def both(topic, dlq, m):
+    producer.send(topic, m)
+    producer.send(dlq, m)
+def later(m, topic="later"):
+    producer.send(topic, m)
+def a(o): Events.publish("published", o)
+def b(o): Events.emit("hello", "emitted")
+def c(o): Events.push("pushed", o)
+def d(o): both("orders", "orders.dlq", o)
+def e(o): later(o)
+"#;
+    assert_eq!(
+        read(&[("a.py", wrappers)]),
+        ["a > published (High)", "b > emitted (High)", "c > pushed (High)", "d > orders (High)", "d > orders.dlq (High)", "e > later (High)"]
+    );
+    // `send`, `publish` and `subscribe` on anything else are not messaging.
+    let others = r##"
+import redis
+from kafka import KafkaProducer
+def a(sock): sock.send(b"PING", 0)
+def b(slack): slack.send("#alerts", "disk full")
+def c(emitter, cb): emitter.subscribe("click", cb)
+def d(mqtt): mqtt.publish("sensors", 1)
+def e(self): self.producer.send("guessed", 1)
+"##;
+    assert_eq!(read(&[("a.py", others)]), ["e > guessed (Medium)"]);
+    // Clients from another module, a parameter's type and `with`; keyword and `**` forms.
+    let clients = "import redis\nr = redis.Redis()\n";
+    let redis = r#"
+from redis import Redis
+from .clients import r
+class Feed:
+    def __init__(self, conn: Redis):
+        self.conn = conn
+    def add(self, x):
+        self.conn.xadd("feed", x)
+def out(m):
+    r.publish(channel="news", message=m)
+def listen(h):
+    p = r.pubsub()
+    p.subscribe(**{"news": h})
+def batch(x):
+    with r.pipeline() as pipe:
+        pipe.xadd("batch", x)
+"#;
+    assert_eq!(
+        read(&[("app/clients.py", clients), ("app/feed.py", redis)]),
+        [
+            "Feed.add > redis-stream:feed (High)",
+            "batch > redis-stream:batch (High)",
+            "out > redis-channel:news (High)",
+            "redis-channel:news < listen"
+        ]
+    );
+    // Code outside every service reads the value its services agree on.
+    let compose = |b: &str| {
+        format!(
+            "services:\n  a:\n    build: ./a\n    environment:\n      TOPIC: real-orders\n  b:\n    build: ./b\n    environment:\n      TOPIC: {b}\n"
+        )
+    };
+    let bus = "import os\nfrom kafka import KafkaProducer\np = KafkaProducer()\ndef publish(m):\n    p.send(os.environ[\"TOPIC\"], m)\n";
+    let consumer = "import os\nfrom kafka import KafkaConsumer\ndef run():\n    for m in KafkaConsumer(os.environ[\"TOPIC\"]):\n        pass\n";
+    let shared = |b: &str| read(&[("docker-compose.yml", &compose(b)), ("common/bus.py", bus), ("b/app.py", consumer)]);
+    assert_eq!(shared("real-orders"), ["publish > real-orders (Medium)", "real-orders < run"]);
+    assert_eq!(shared("other"), ["other < run", "publish > {TOPIC} (Low)"]);
+}

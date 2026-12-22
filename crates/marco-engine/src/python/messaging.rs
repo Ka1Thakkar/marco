@@ -11,15 +11,19 @@
 //!   `receive_message` with a `QueueUrl`, and the `Queue` resources
 //!   `get_queue_by_name` and `Queue(url)` make.
 //!
-//! A file counts only when it imports the library. Names are read like HTTP
-//! URLs (`http.rs`): literals, constants, settings fields and environment
-//! reads, which `topics::resolve` fills from the service's configuration. A
-//! function that sends to a topic it takes as a parameter (a `publish(topic,
-//! message)` wrapper) is followed one level up, to the code that names the
-//! topic; also when the wrapper is handed in as a parameter of its name
+//! A call counts when its receiver was made by the library: a constructor, a
+//! `with ... as` name, an annotated parameter, `self.attr` or a global, also
+//! imported. A receiver whose origin is not known counts, at medium
+//! confidence, only in a file that imports the library and by a telling name
+//! (`self.producer.send`). Names are read like HTTP URLs (`http.rs`):
+//! literals, constants, settings fields and environment reads, which
+//! `topics::resolve` fills from the service's configuration. A function that
+//! sends to a topic it takes as a parameter (a `publish(topic, message)`
+//! wrapper) is followed one level up, to the code that names the topic; also
+//! when the wrapper is handed in as a parameter of its name
 //! (`publish("line_allocated", event)`), at low confidence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use marco_graph::Confidence;
 use tree_sitter::Node;
@@ -31,44 +35,50 @@ use crate::lang::Flow;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 use crate::topics::{self, KAFKA, REDIS_CHANNEL, REDIS_STREAM, SQS};
 
-/// The brokers a file imports a client library for.
-#[derive(Default, Clone, Copy)]
-struct Uses {
-    kafka: bool,
-    redis: bool,
-    sqs: bool,
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Library {
+    Kafka,
+    Redis,
+    Boto,
 }
 
-impl Uses {
-    fn any(self) -> bool {
-        self.kafka || self.redis || self.sqs
+/// What a file imports from the client libraries: a local name → its library
+/// and the name it has there (`from kafka import KafkaConsumer as KC`).
+type Imports = HashMap<String, (Library, String)>;
+
+fn library(module: &str) -> Option<Library> {
+    match module.split('.').next().unwrap_or("") {
+        "kafka" | "confluent_kafka" | "aiokafka" => Some(Library::Kafka),
+        "redis" | "aioredis" | "coredis" => Some(Library::Redis),
+        "boto3" | "aioboto3" | "aiobotocore" => Some(Library::Boto),
+        _ => None,
     }
 }
 
-fn uses(root: Node, src: &str) -> Uses {
-    let mut u = Uses::default();
+fn imports(root: Node, src: &str) -> Imports {
+    let mut out = Imports::default();
     walk(root, &mut |n| {
-        let mut modules = Vec::new();
-        match n.kind() {
-            "import_statement" => {
-                for name in n.children_by_field_name("name", &mut n.walk()) {
-                    let dotted = if name.kind() == "aliased_import" { name.child_by_field_name("name") } else { Some(name) };
-                    modules.extend(dotted.map(|d| text(d, src)));
-                }
-            }
-            "import_from_statement" => modules.extend(n.child_by_field_name("module_name").map(|m| text(m, src))),
+        let from = match n.kind() {
+            "import_statement" => None,
+            "import_from_statement" => match n.child_by_field_name("module_name").and_then(|m| library(text(m, src))) {
+                Some(lib) => Some(lib),
+                None => return,
+            },
             _ => return,
-        }
-        for m in modules {
-            match m.split('.').next().unwrap_or("") {
-                "kafka" | "confluent_kafka" | "aiokafka" => u.kafka = true,
-                "redis" | "aioredis" | "coredis" => u.redis = true,
-                "boto3" | "aioboto3" | "aiobotocore" => u.sqs = true,
-                _ => {}
-            }
+        };
+        for name in n.children_by_field_name("name", &mut n.walk()) {
+            let (dotted, alias) = match name.kind() {
+                "aliased_import" => (name.child_by_field_name("name"), name.child_by_field_name("alias")),
+                _ => (Some(name), None),
+            };
+            let Some(dotted) = dotted.map(|d| text(d, src)) else { continue };
+            let Some(lib) = from.or_else(|| library(dotted)) else { continue };
+            // `import redis.asyncio` binds `redis`.
+            let local = alias.map(|a| text(a, src)).unwrap_or_else(|| dotted.split('.').next().unwrap_or(dotted));
+            out.insert(local.to_string(), (lib, last(dotted).to_string()));
         }
     });
-    u
+    out
 }
 
 /// Which way a call moves messages.
@@ -78,284 +88,454 @@ enum Way {
     Produce,
 }
 
-/// One place a call names: the broker, the name as written (or the
-/// parameter it comes from), and the library.
-struct Named<'t> {
-    broker: &'static str,
-    framework: &'static str,
-    way: Way,
-    name: Option<String>,
-    /// The parameter of the enclosing function the name is, when it is one.
-    param: Option<Node<'t>>,
+/// What a call names a channel by: a name, or a parameter of the function it is in.
+enum Name {
+    Known(String, Confidence),
+    Param(String, Confidence),
 }
 
-/// A function that sends to a channel its caller names: which parameter.
-struct Sender {
-    def: usize,
+/// One channel a call reads from or writes to.
+struct Named {
     broker: &'static str,
-    framework: &'static str,
-    /// Position among the parameters, `self` included, and the name.
-    index: usize,
-    name: String,
+    way: Way,
+    name: Name,
+}
+
+/// A function that sends to a channel its caller names, and the parameter that names it.
+struct Sender<'a, 't> {
+    def: &'a Def<'t>,
+    broker: &'static str,
+    param: String,
+    confidence: Confidence,
+}
+
+/// Where an expression is read: its file, and the function it is in (none at module level).
+#[derive(Clone, Copy)]
+struct Place<'a, 't> {
+    fi: usize,
+    def: Option<&'a Def<'t>>,
 }
 
 const KAFKA_CONSUMERS: [&str; 2] = ["KafkaConsumer", "AIOKafkaConsumer"];
+/// The methods that move messages, to pass over every other call quickly.
+const METHODS: [&str; 13] = [
+    "send",
+    "send_and_wait",
+    "produce",
+    "subscribe",
+    "xadd",
+    "xread",
+    "xreadgroup",
+    "publish",
+    "send_message",
+    "send_messages",
+    "send_message_batch",
+    "receive_message",
+    "receive_messages",
+];
+
+fn framework(broker: &str) -> &'static str {
+    match broker {
+        REDIS_STREAM | REDIS_CHANNEL => "redis",
+        SQS => "boto3",
+        _ => "kafka",
+    }
+}
+
+fn weaker(a: Confidence, b: Confidence) -> Confidence {
+    let rank = |c| match c {
+        Confidence::High => 2,
+        Confidence::Medium => 1,
+        Confidence::Low => 0,
+    };
+    if rank(a) <= rank(b) { a } else { b }
+}
+
+/// How sure a name is, or `None` when it says nothing: `{topic}` alone, or
+/// for Kafka a text no topic can have. A name with some parts unknown
+/// (`orders.{region}`) is a pattern, not a topic, so it is medium.
+fn certainty(name: &str, broker: &str) -> Option<Confidence> {
+    if name.is_empty() || name.contains("{?}") {
+        return None;
+    }
+    let (mut literal, mut env, mut unknown) = (String::new(), false, false);
+    let mut rest = name;
+    while let Some(i) = rest.find('{') {
+        literal.push_str(&rest[..i]);
+        let end = rest[i..].find('}')?;
+        if rest[i..].starts_with("{env:") {
+            env = true
+        } else {
+            unknown = true
+        }
+        rest = &rest[i + end + 1..];
+    }
+    literal.push_str(rest);
+    if !env && !literal.contains(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    if broker == KAFKA && literal.contains(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))) {
+        return None;
+    }
+    Some(if unknown { Confidence::Medium } else { Confidence::High })
+}
+
+/// An expression without `await`, parentheses, or an f-string around it alone (`f"{topic}"`).
+fn bare(mut n: Node) -> Node {
+    loop {
+        let inner = match n.kind() {
+            "await" | "parenthesized_expression" => n.named_child(0),
+            "string" => {
+                match named_children(n).into_iter().filter(|c| !matches!(c.kind(), "string_start" | "string_end")).collect::<Vec<_>>().as_slice() {
+                    [one] if one.kind() == "interpolation" => one.child_by_field_name("expression"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match inner {
+            Some(i) => n = i,
+            None => return n,
+        }
+    }
+}
 
 impl<'t> Cx<'_, 't> {
     /// Message consumers become channel endpoints they serve; producers request them.
     pub(super) fn messaging(&self, flow: &mut Flow) {
-        let uses: Vec<Uses> = self.ix.files.iter().map(|f| uses(f.tree_root(), &f.text)).collect();
-        if !uses.iter().any(|u| u.any()) {
+        let imports: Vec<Imports> = self.ix.files.iter().map(|f| imports(f.tree_root(), &f.text)).collect();
+        if imports.iter().all(HashMap::is_empty) {
             return;
         }
-        let mut sends: Vec<(usize, Node<'t>, Named<'t>)> = Vec::new();
+        let mut sends: Vec<(&Def<'t>, Node<'t>, &'static str, String, Confidence)> = Vec::new();
         let mut senders: Vec<Sender> = Vec::new();
-        for (di, def) in self.defs.all.iter().enumerate() {
-            let u = uses[def.fi];
-            if !u.any() {
-                continue;
-            }
+        for def in &self.defs.all {
             let file = &self.ix.files[def.fi];
-            let src = file.text.as_str();
-            let locals = locals(def.node, src);
-            let mut calls = Vec::new();
-            walk(def.node, &mut |n| {
-                if n.kind() == "call" && enclosing(n, "function_definition").is_some_and(|f| f.id() == def.node.id()) {
-                    calls.push(n);
-                }
-            });
-            for call in calls {
-                for named in self.named(u, def, call, &locals) {
-                    match (named.way, &named.name, named.param) {
-                        (Way::Consume, Some(name), _) => {
+            for call in self.calls_in(def, |name| METHODS.contains(&name) || imports[def.fi].contains_key(name) || KAFKA_CONSUMERS.contains(&name)) {
+                for named in self.named(&imports, def, call) {
+                    match (named.way, named.name) {
+                        (Way::Consume, Name::Known(name, confidence)) => {
                             let handler = self.handler(def);
                             let id = fn_id(&self.ix.files[handler.fi], handler);
                             flow.function(&id, &self.display(handler), loc(&self.ix.files[handler.fi], handler.node));
-                            let (key, label) = topics::channel(named.broker, name);
-                            let attrs = topics::attrs(named.broker, name, named.framework);
-                            flow.endpoint("topic", &key, label, loc(file, call), attrs, &id);
-                        }
-                        (Way::Produce, Some(_), _) => sends.push((di, call, named)),
-                        (Way::Produce, None, Some(p)) => {
-                            let params = def.node.child_by_field_name("parameters").map(named_children).unwrap_or_default();
-                            let name = text(p, src);
-                            if let Some(index) = params.iter().position(|q| param_name(*q, src) == Some(name)) {
-                                senders.push(Sender { def: di, broker: named.broker, framework: named.framework, index, name: name.to_string() });
+                            let (key, label) = topics::channel(named.broker, &name);
+                            let attrs = topics::attrs(named.broker, &name, framework(named.broker));
+                            let endpoint = flow.endpoint("topic", &key, label, loc(file, call), attrs, &id);
+                            if let Some(e) = flow.edges.get_mut(&format!("serves:{endpoint}->{id}")) {
+                                e.provenance.confidence = weaker(e.provenance.confidence, confidence);
                             }
                         }
-                        _ => {}
+                        (Way::Produce, Name::Known(name, confidence)) => sends.push((def, call, named.broker, name, confidence)),
+                        (Way::Produce, Name::Param(param, confidence)) => senders.push(Sender { def, broker: named.broker, param, confidence }),
+                        (Way::Consume, Name::Param(..)) => {}
                     }
                 }
             }
         }
         // Producers after consumers, so a channel keeps its consumer's location.
-        for (di, call, named) in sends {
-            let def = &self.defs.all[di];
-            let file = &self.ix.files[def.fi];
-            let name = named.name.expect("named");
-            let (key, label) = topics::channel(named.broker, &name);
-            let id = flow.endpoint("topic", &key, label, loc(file, call), topics::attrs(named.broker, &name, named.framework), "");
-            let from = fn_id(file, def);
-            flow.function(&from, &self.display(def), loc(file, def.node));
-            let reason = format!("sends to the {} {}", what(named.broker), name);
-            flow.request(&from, &id, loc(file, call), named.framework, one_line(text(call, &file.text), 100), (Confidence::High, &reason));
+        for (def, call, broker, name, confidence) in sends {
+            let reason = format!("sends to the {} {name}", what(broker));
+            self.send(flow, def, call, broker, &name, (confidence, &reason));
         }
         if !senders.is_empty() {
             self.wrapped(&senders, flow);
         }
     }
 
-    /// The channels a call reads from or writes to.
-    fn named(&self, u: Uses, def: &Def<'t>, call: Node<'t>, locals: &Locals<'t>) -> Vec<Named<'t>> {
+    /// One `requests` edge from the function a call is in to a channel.
+    fn send(&self, flow: &mut Flow, def: &Def<'t>, call: Node<'t>, broker: &'static str, name: &str, why: (Confidence, &str)) {
+        let file = &self.ix.files[def.fi];
+        let (key, label) = topics::channel(broker, name);
+        let id = flow.endpoint("topic", &key, label, loc(file, call), topics::attrs(broker, name, framework(broker)), "");
+        let from = fn_id(file, def);
+        flow.function(&from, &self.display(def), loc(file, def.node));
+        flow.request(&from, &id, loc(file, call), framework(broker), one_line(text(call, &file.text), 100), why);
+    }
+
+    /// The calls a function makes itself (not in nested functions) to something `wanted` by name.
+    fn calls_in(&self, def: &Def<'t>, wanted: impl Fn(&str) -> bool) -> Vec<Node<'t>> {
         let src = self.src(def.fi);
-        let scope = Scope { fi: def.fi, class: def.class, locals: Some(locals), at: call.start_byte() };
-        let Some(f) = call.child_by_field_name("function") else { return Vec::new() };
-        let method = match f.kind() {
-            "attribute" => f.child_by_field_name("attribute").map(|a| text(a, src)).unwrap_or(""),
-            "identifier" => text(f, src),
-            _ => return Vec::new(),
-        };
-        // The project's own function (a `publish` wrapper) is not the library's.
-        if self.callee(def, f, locals).is_some() {
-            return Vec::new();
-        }
-        let receiver = f.child_by_field_name("object").filter(|_| f.kind() == "attribute");
-        let args = || -> Vec<Node<'t>> {
-            call.child_by_field_name("arguments")
-                .map(|a| {
-                    named_children(a)
-                        .into_iter()
-                        .filter(|x| !matches!(x.kind(), "keyword_argument" | "comment" | "list_splat" | "dictionary_splat"))
-                        .collect()
+        let mut out = Vec::new();
+        walk(def.node, &mut |n| {
+            if n.kind() == "call"
+                && n.child_by_field_name("function").is_some_and(|f| match f.kind() {
+                    "identifier" => wanted(text(f, src)),
+                    "attribute" => f.child_by_field_name("attribute").is_some_and(|a| wanted(text(a, src))),
+                    _ => false,
                 })
-                .unwrap_or_default()
-        };
-        // A name, or the parameter it is.
-        let read = |n: Node<'t>, sqs: bool| -> (Option<String>, Option<Node<'t>>) {
-            if n.kind() == "identifier" && self.is_param(def, n, locals) {
-                return (None, Some(n));
+                && enclosing(n, "function_definition").is_some_and(|f| f.id() == def.node.id())
+            {
+                out.push(n);
             }
-            let v = if sqs { self.queue(scope, n, 0) } else { self.value(scope, n, 0) };
-            (if v.contains("{?}") || v.is_empty() { None } else { Some(v) }, None)
+        });
+        out
+    }
+
+    /// The channels a call reads from or writes to.
+    fn named(&self, imports: &[Imports], def: &Def<'t>, call: Node<'t>) -> Vec<Named> {
+        let src = self.src(def.fi);
+        let place = Place { fi: def.fi, def: Some(def) };
+        let Some(f) = call.child_by_field_name("function") else { return Vec::new() };
+        let args = |splats: bool| -> Vec<Node<'t>> {
+            let skip = |x: &Node| matches!(x.kind(), "keyword_argument" | "comment" | "list_splat") || (x.kind() == "dictionary_splat" && !splats);
+            call.child_by_field_name("arguments").map(|a| named_children(a).into_iter().filter(|x| !skip(x)).collect()).unwrap_or_default()
         };
-        let one = |broker, framework, way, n: Node<'t>, sqs| {
-            let (name, param) = read(n, sqs);
-            Named { broker, framework, way, name, param }
-        };
-        // Every name in a list, a tuple or a dict's keys, or the value itself.
-        let many = |n: Node<'t>| -> Vec<Node<'t>> {
+        // Every name in a list, a tuple or a dict's keys (also `**{...}`), or the value itself.
+        fn many(n: Node) -> Vec<Node> {
             match n.kind() {
                 "list" | "tuple" | "set" => named_children(n),
+                "dictionary_splat" => named_children(n).into_iter().filter(|c| c.kind() == "dictionary").flat_map(many).collect(),
                 "dictionary" => named_children(n).into_iter().filter(|p| p.kind() == "pair").filter_map(|p| p.child_by_field_name("key")).collect(),
                 _ => vec![n],
             }
-        };
+        }
         let mut out = Vec::new();
-        if u.kafka {
-            if KAFKA_CONSUMERS.contains(&last(method)) {
-                out.extend(args().into_iter().map(|a| one(KAFKA, "kafka", Way::Consume, a, false)));
+        let mut add = |broker, way, sure: Confidence, n: Node<'t>| {
+            if let Some(name) = self.name(place, n, broker) {
+                let name = match name {
+                    Name::Known(v, c) => Name::Known(v, weaker(c, sure)),
+                    Name::Param(p, c) => Name::Param(p, weaker(c, sure)),
+                };
+                out.push(Named { broker, way, name });
             }
-            match method {
-                "send" | "send_and_wait" | "produce" => {
-                    // A message besides the topic, so `websocket.send(text)` is not a topic.
-                    let message = positional(call, 1).is_some() || ["value", "key"].iter().any(|k| keyword(call, k, src).is_some());
-                    if message && let Some(t) = positional(call, 0).or_else(|| keyword(call, "topic", src)) {
-                        out.push(one(KAFKA, "kafka", Way::Produce, t, false));
-                    }
-                }
-                "subscribe" if !(u.redis && receiver.is_some_and(|r| self.pubsub(def, r, locals))) => {
-                    if let Some(t) = positional(call, 0).or_else(|| keyword(call, "topics", src)) {
-                        out.extend(many(t).into_iter().map(|a| one(KAFKA, "kafka", Way::Consume, a, false)));
-                    }
-                }
-                _ => {}
-            }
+        };
+        // `KafkaConsumer("orders")`, `kafka.KafkaConsumer("orders")`
+        let made = match f.kind() {
+            "identifier" => imports[def.fi].get(text(f, src)).map(|(l, n)| (*l, n.as_str())),
+            _ => f
+                .child_by_field_name("object")
+                .filter(|o| o.kind() == "identifier")
+                .and_then(|o| imports[def.fi].get(text(o, src)))
+                .map(|(l, _)| (*l, last(text(f, src)))),
+        };
+        if made.is_some_and(|(l, n)| l == Library::Kafka && KAFKA_CONSUMERS.contains(&n)) {
+            args(false).into_iter().flat_map(many).for_each(|a| add(KAFKA, Way::Consume, Confidence::High, a));
+            return out;
         }
-        if u.redis {
-            match method {
-                "xadd" if positional(call, 1).is_some() || keyword(call, "fields", src).is_some() => {
-                    if let Some(s) = positional(call, 0).or_else(|| keyword(call, "name", src)) {
-                        out.push(one(REDIS_STREAM, "redis", Way::Produce, s, false));
-                    }
-                }
-                "xread" | "xreadgroup" => {
-                    let at = if method == "xread" { 0 } else { 2 };
-                    if let Some(s) = positional(call, at).or_else(|| keyword(call, "streams", src)) {
-                        out.extend(many(s).into_iter().map(|a| one(REDIS_STREAM, "redis", Way::Consume, a, false)));
-                    }
-                }
-                "publish" if positional(call, 1).is_some() => {
-                    if let Some(c) = positional(call, 0) {
-                        out.push(one(REDIS_CHANNEL, "redis", Way::Produce, c, false));
-                    }
-                }
-                "subscribe" if !u.kafka || receiver.is_some_and(|r| self.pubsub(def, r, locals)) => {
-                    out.extend(args().into_iter().flat_map(many).map(|a| one(REDIS_CHANNEL, "redis", Way::Consume, a, false)));
-                }
-                _ => {}
+        let (Some(receiver), Some(method)) = (f.child_by_field_name("object"), f.child_by_field_name("attribute")) else { return out };
+        let method = text(method, src);
+        let Some((lib, sure)) = self.library_of(imports, def, f, receiver, method) else { return out };
+        match (lib, method) {
+            (Library::Kafka, "send" | "send_and_wait" | "produce") => {
+                positional(call, 0).or_else(|| keyword(call, "topic", src)).into_iter().for_each(|t| add(KAFKA, Way::Produce, sure, t));
             }
-        }
-        if u.sqs {
-            let way = match method {
-                "send_message" | "send_messages" | "send_message_batch" => Some(Way::Produce),
-                "receive_message" | "receive_messages" => Some(Way::Consume),
-                _ => None,
-            };
-            if let Some(way) = way {
-                if let Some(q) = keyword(call, "QueueUrl", src) {
-                    out.push(one(SQS, "boto3", way, q, true));
-                } else if let Some(q) = receiver.and_then(|r| self.queue_resource(def, r, locals)) {
-                    out.push(one(SQS, "boto3", way, q, true));
+            (Library::Kafka, "subscribe") => {
+                let topics = positional(call, 0).or_else(|| keyword(call, "topics", src));
+                topics.into_iter().flat_map(many).for_each(|a| add(KAFKA, Way::Consume, sure, a));
+            }
+            (Library::Redis, "xadd") => {
+                positional(call, 0).or_else(|| keyword(call, "name", src)).into_iter().for_each(|s| add(REDIS_STREAM, Way::Produce, sure, s));
+            }
+            (Library::Redis, "xread" | "xreadgroup") => {
+                let at = if method == "xread" { 0 } else { 2 };
+                let streams = positional(call, at).or_else(|| keyword(call, "streams", src));
+                streams.into_iter().filter(|s| s.kind() == "dictionary").flat_map(many).for_each(|a| add(REDIS_STREAM, Way::Consume, sure, a));
+            }
+            (Library::Redis, "publish") => {
+                positional(call, 0).or_else(|| keyword(call, "channel", src)).into_iter().for_each(|c| add(REDIS_CHANNEL, Way::Produce, sure, c));
+            }
+            (Library::Redis, "subscribe") => {
+                args(true).into_iter().flat_map(many).for_each(|a| add(REDIS_CHANNEL, Way::Consume, sure, a));
+            }
+            (Library::Boto, _) => {
+                let way = if method.starts_with("receive_") { Way::Consume } else { Way::Produce };
+                match keyword(call, "QueueUrl", src) {
+                    Some(q) => add(SQS, way, sure, q),
+                    // A `Queue` resource knows its own queue.
+                    None => out.extend(self.queue_resource(place, receiver, 0).map(|name| Named { broker: SQS, way, name })),
                 }
             }
+            _ => {}
         }
         out
     }
 
-    /// Is `n` one of the function's parameters, not bound again before it is read?
-    fn is_param(&self, def: &Def<'t>, n: Node<'t>, locals: &Locals<'t>) -> bool {
+    /// The library whose client a method is called on, and how sure that is.
+    fn library_of(&self, imports: &[Imports], def: &Def<'t>, f: Node<'t>, receiver: Node<'t>, method: &str) -> Option<(Library, Confidence)> {
+        if let Some(lib) = self.client(imports, Place { fi: def.fi, def: Some(def) }, receiver, 0) {
+            return Some((lib, Confidence::High));
+        }
+        // The project's own method (a `publish` wrapper) is not the library's.
+        let src = self.src(def.fi);
+        if self.callee(def, f, &locals(def.node, src)).is_some_and(|(d, _)| !std::ptr::eq(d, def)) {
+            return None;
+        }
+        // `QueueUrl` says SQS whatever the client is called.
+        let call = f.parent()?;
+        if method.contains("_message") && keyword(call, "QueueUrl", src).is_some() {
+            return Some((Library::Boto, Confidence::High));
+        }
+        // Where it comes from is not known: the file must use the library, and the name must fit.
+        let uses = |lib| imports[def.fi].values().any(|(l, _)| *l == lib);
+        let name = last(text(receiver, src)).to_ascii_lowercase();
+        let called = |words: &[&str]| words.iter().any(|w| name.contains(w));
+        let lib = match method {
+            "produce" | "send_and_wait" => Library::Kafka,
+            "send" if called(&["producer", "kafka"]) => Library::Kafka,
+            "subscribe" if called(&["consumer", "kafka"]) => Library::Kafka,
+            "xadd" | "xread" | "xreadgroup" => Library::Redis,
+            "publish" | "subscribe" if called(&["redis", "pubsub"]) => Library::Redis,
+            _ => return None,
+        };
+        uses(lib).then_some((lib, Confidence::Medium))
+    }
+
+    /// The library that made a value: `producer` where `producer = KafkaProducer()`,
+    /// `self.redis` set from a `redis: Redis` parameter, `r.pubsub()` where `r = redis.Redis()`.
+    fn client<'a>(&'a self, imports: &[Imports], place: Place<'a, 't>, n: Node<'t>, depth: usize) -> Option<Library> {
+        if depth > 6 {
+            return None;
+        }
+        let n = bare(n);
+        let src = self.src(place.fi);
+        match n.kind() {
+            "identifier" => {
+                if let Some(p) = place.def.and_then(|d| self.param(d, n)) {
+                    let mut found = None;
+                    walk(p.child_by_field_name("type")?, &mut |t| {
+                        if found.is_none() && t.kind() == "identifier" {
+                            found = imports[place.fi].get(text(t, src)).map(|(l, _)| *l);
+                        }
+                    });
+                    return found;
+                }
+                self.bindings(place, n)
+                    .into_iter()
+                    .find_map(|(p, v)| self.client(imports, p, v, depth + 1))
+                    .or_else(|| imports[place.fi].get(text(n, src)).map(|(l, _)| *l))
+            }
+            "attribute" => self
+                .bindings(place, n)
+                .into_iter()
+                .find_map(|(p, v)| self.client(imports, p, v, depth + 1))
+                .or_else(|| self.client(imports, place, n.child_by_field_name("object")?, depth + 1)),
+            "call" => self.client(imports, place, n.child_by_field_name("function")?, depth + 1),
+            // `producer or KafkaProducer()`
+            "boolean_operator" | "conditional_expression" => named_children(n).into_iter().find_map(|c| self.client(imports, place, c, depth + 1)),
+            _ => None,
+        }
+    }
+
+    /// The function's parameter a name is, unless it is bound again before it is read.
+    fn param(&self, def: &Def<'t>, n: Node<'t>) -> Option<Node<'t>> {
         let src = self.src(def.fi);
         let name = text(n, src);
-        if locals.get(name).is_some_and(|b| b.iter().any(|(at, _, _)| *at <= n.start_byte())) {
-            return false;
-        }
-        def.node.child_by_field_name("parameters").map(named_children).unwrap_or_default().into_iter().any(|p| param_name(p, src) == Some(name))
+        let p = params(def.node).into_iter().find(|p| param_name(*p, src) == Some(name))?;
+        let bound = locals(def.node, src).get(name).is_some_and(|b| b.iter().any(|(at, _, _)| *at <= n.start_byte()));
+        (!bound).then_some(p)
     }
 
-    /// Is a receiver a Redis `pubsub()` object: a local, `self.attr` or global made by one?
-    fn pubsub(&self, def: &Def<'t>, receiver: Node<'t>, locals: &Locals<'t>) -> bool {
-        self.made_by(def, receiver, locals).iter().any(|(fi, v)| text(*v, self.src(*fi)).contains("pubsub("))
-    }
-
-    /// The values a receiver was made from: its local binding, the
-    /// `self.attr = ...` assignments of its class, or a module global.
-    fn made_by(&self, def: &Def<'t>, receiver: Node<'t>, locals: &Locals<'t>) -> Vec<(usize, Node<'t>)> {
-        let src = self.src(def.fi);
-        match receiver.kind() {
+    /// The values a name was given: a local's last binding, a `with ... as`
+    /// name, a global (also imported, also `module.name`), or every
+    /// `self.attr = ...` in the class and its ancestors.
+    fn bindings<'a>(&'a self, place: Place<'a, 't>, n: Node<'t>) -> Vec<(Place<'a, 't>, Node<'t>)> {
+        let src = self.src(place.fi);
+        let global = |f: usize, name: &str| self.globals[f].get(name).map(|v| (Place { fi: f, def: None }, *v));
+        match n.kind() {
             "identifier" => {
-                let name = text(receiver, src);
-                if let Some((_, v, _)) = locals.get(name).and_then(|b| b.iter().rev().find(|b| b.0 <= receiver.start_byte())) {
-                    return vec![(def.fi, *v)];
-                }
-                // `with ... as name` / `async with ... as name`
-                let mut found = Vec::new();
-                walk(def.node, &mut |n| {
-                    if n.kind() == "as_pattern" && n.child_by_field_name("alias").is_some_and(|a| text(a, src) == name) {
-                        found.extend(n.named_child(0).map(|v| (def.fi, v)));
+                let name = text(n, src);
+                if let Some(def) = place.def {
+                    if let Some((_, v, many)) = locals(def.node, src).get(name).and_then(|b| b.iter().rev().find(|b| b.0 <= n.start_byte())) {
+                        return if *many { Vec::new() } else { vec![(place, *v)] };
                     }
-                });
-                found.extend(self.globals[def.fi].get(name).map(|v| (def.fi, *v)));
-                found
+                    let mut found = None;
+                    walk(def.node, &mut |w| {
+                        if w.kind() == "as_pattern"
+                            && w.start_byte() < n.start_byte()
+                            && w.child_by_field_name("alias").is_some_and(|a| text(a, src) == name)
+                        {
+                            found = w.named_child(0);
+                        }
+                    });
+                    if let Some(v) = found {
+                        return vec![(place, v)];
+                    }
+                    if self.param(def, n).is_some() {
+                        return Vec::new();
+                    }
+                }
+                if let Some(v) = global(place.fi, name) {
+                    return vec![v];
+                }
+                let Some(imp) = self.ix.imports[place.fi].get(name) else { return Vec::new() };
+                imp.files.iter().find_map(|&f| global(f, &imp.name)).into_iter().collect()
             }
-            "attribute" if receiver.child_by_field_name("object").is_some_and(|o| text(o, src) == "self") => {
-                let (Some(class), Some(attr)) = (def.class, receiver.child_by_field_name("attribute")) else { return Vec::new() };
-                self.self_assignments(class, text(attr, src)).into_iter().map(|(m, v)| (m.fi, v)).collect()
+            "attribute" => {
+                let (Some(object), Some(attr)) = (n.child_by_field_name("object"), n.child_by_field_name("attribute")) else { return Vec::new() };
+                let attr = text(attr, src);
+                if text(object, src) == "self" {
+                    let Some(class) = place.def.and_then(|d| d.class) else { return Vec::new() };
+                    let set = |c: &usize| self.self_assignments(*c, attr);
+                    return self.ix.lineage(class).iter().flat_map(set).map(|(m, v)| (Place { fi: m.fi, def: Some(m) }, v)).collect();
+                }
+                let Some(imp) = self.ix.imports[place.fi].get(text(object, src)) else { return Vec::new() };
+                imp.modules.iter().find_map(|&f| global(f, attr)).into_iter().collect()
             }
             _ => Vec::new(),
         }
     }
 
-    /// The queue a boto3 `Queue` resource stands for: what `get_queue_by_name(QueueName=...)`
-    /// or `Queue(url)` was given.
-    fn queue_resource(&self, def: &Def<'t>, receiver: Node<'t>, locals: &Locals<'t>) -> Option<Node<'t>> {
-        self.made_by(def, receiver, locals).into_iter().find_map(|(fi, v)| {
-            let fsrc = self.src(fi);
-            let v = if v.kind() == "await" { v.named_child(0)? } else { v };
-            if v.kind() != "call" {
-                return None;
-            }
-            match last(text(v.child_by_field_name("function")?, fsrc)) {
-                "get_queue_by_name" => keyword(v, "QueueName", fsrc),
-                "Queue" => positional(v, 0).or_else(|| keyword(v, "url", fsrc)),
-                _ => None,
-            }
-        })
+    /// The text of a value where it is written.
+    fn read(&self, place: Place<'_, 't>, n: Node<'t>) -> String {
+        let locals = place.def.map(|d| locals(d.node, self.src(place.fi)));
+        let scope = Scope { fi: place.fi, class: place.def.and_then(|d| d.class), locals: locals.as_ref(), at: n.start_byte() };
+        self.value(scope, n, 0)
     }
 
-    /// A queue's name or URL: `client.get_queue_url(QueueName="jobs")["QueueUrl"]`
-    /// (also through a local) is the name it asks for; anything else is read
-    /// like any value.
-    fn queue(&self, scope: Scope<'_, 't>, n: Node<'t>, depth: usize) -> String {
-        let src = self.src(scope.fi);
-        if depth < 4 {
-            if n.kind() == "subscript"
-                && let Some(v) = n.child_by_field_name("value")
-            {
-                let v = if v.kind() == "await" { v.named_child(0).unwrap_or(v) } else { v };
-                if v.kind() == "call"
-                    && v.child_by_field_name("function").is_some_and(|f| last(text(f, src)) == "get_queue_url")
-                    && let Some(q) = keyword(v, "QueueName", src)
-                {
-                    return self.value(scope, q, 0);
-                }
-            }
-            if n.kind() == "identifier"
-                && let Some((at, v, false)) = scope.locals.and_then(|l| l.get(text(n, src))).and_then(|b| b.iter().rev().find(|b| b.0 <= scope.at))
-            {
-                return self.queue(Scope { at: *at, ..scope }, *v, depth + 1);
-            }
+    /// What an expression names a channel by.
+    fn name(&self, place: Place<'_, 't>, n: Node<'t>, broker: &'static str) -> Option<Name> {
+        let n = bare(n);
+        if n.kind() == "identifier" && place.def.is_some_and(|d| self.param(d, n).is_some()) {
+            return Some(Name::Param(text(n, self.src(place.fi)).to_string(), Confidence::High));
         }
-        self.value(scope, n, 0)
+        let asked = if broker == SQS { self.queue_url(place, n, 0) } else { None };
+        let name = asked.unwrap_or_else(|| self.read(place, n));
+        certainty(&name, broker).map(|c| Name::Known(name, c))
+    }
+
+    /// The queue a URL was asked for by name: `client.get_queue_url(QueueName="jobs")["QueueUrl"]`,
+    /// there or through a local, a global or `self.attr`.
+    fn queue_url(&self, place: Place<'_, 't>, n: Node<'t>, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        let n = bare(n);
+        let src = self.src(place.fi);
+        match n.kind() {
+            "subscript" => self.queue_url(place, n.child_by_field_name("value")?, depth + 1),
+            "call" if matches!(last(text(n.child_by_field_name("function")?, src)), "get_queue_url" | "create_queue") => {
+                keyword(n, "QueueName", src).map(|q| self.read(place, q))
+            }
+            "identifier" | "attribute" => self.bindings(place, n).into_iter().find_map(|(p, v)| self.queue_url(p, v, depth + 1)),
+            _ => None,
+        }
+    }
+
+    /// The queue a boto3 `Queue` resource stands for: what `get_queue_by_name(QueueName=...)`
+    /// or `Queue(url)` was given.
+    fn queue_resource(&self, place: Place<'_, 't>, n: Node<'t>, depth: usize) -> Option<Name> {
+        if depth > 4 {
+            return None;
+        }
+        let n = bare(n);
+        let src = self.src(place.fi);
+        match n.kind() {
+            "call" => {
+                let given = match last(text(n.child_by_field_name("function")?, src)) {
+                    "get_queue_by_name" | "create_queue" => keyword(n, "QueueName", src)?,
+                    "Queue" => positional(n, 0).or_else(|| keyword(n, "url", src))?,
+                    _ => return None,
+                };
+                // A parameter is the sender's own only where the resource is made on the spot or in a local.
+                self.name(place, given, SQS)
+            }
+            "identifier" | "attribute" => self.bindings(place, n).into_iter().find_map(|(p, v)| {
+                let name = self.queue_resource(p, v, depth + 1)?;
+                let own = matches!((p.def, place.def), (Some(a), Some(b)) if std::ptr::eq(a, b));
+                (own || matches!(name, Name::Known(..))).then_some(name)
+            }),
+            _ => None,
+        }
     }
 
     /// The function that handles a consumer's messages: the one it is made in,
@@ -378,54 +558,45 @@ impl<'t> Cx<'_, 't> {
 
     /// Calls to a function that sends to the channel a parameter names: the
     /// caller names it, so the caller is the producer.
-    fn wrapped(&self, senders: &[Sender], flow: &mut Flow) {
-        let by_def: HashMap<usize, Vec<&Sender>> = senders.iter().fold(HashMap::new(), |mut m, s| {
-            m.entry(s.def).or_default().push(s);
-            m
-        });
+    fn wrapped(&self, senders: &[Sender<'_, 't>], flow: &mut Flow) {
+        let mut by_def: HashMap<*const Def<'t>, Vec<&Sender>> = HashMap::new();
+        let mut by_name: HashMap<&str, HashSet<*const Def<'t>>> = HashMap::new();
+        for s in senders {
+            by_def.entry(std::ptr::from_ref(s.def)).or_default().push(s);
+            by_name.entry(&s.def.name).or_default().insert(std::ptr::from_ref(s.def));
+        }
         for caller in &self.defs.all {
-            let fi = caller.fi;
-            let file = &self.ix.files[fi];
-            let src = file.text.as_str();
+            let src = self.src(caller.fi);
+            let calls = self.calls_in(caller, |name| by_name.contains_key(name));
+            if calls.is_empty() {
+                continue;
+            }
             let locals = locals(caller.node, src);
-            let mut calls = Vec::new();
-            walk(caller.node, &mut |n| {
-                if n.kind() == "call" && enclosing(n, "function_definition").is_some_and(|f| f.id() == caller.node.id()) {
-                    calls.push(n);
-                }
-            });
             for call in calls {
                 let Some(f) = call.child_by_field_name("function") else { continue };
                 // A sender handed in as a parameter (`publish: Callable = bus.publish`)
                 // is told by its name alone: only when one sender has it.
                 let injected = || {
-                    let name = text(f, src);
-                    let mut found = senders.iter().map(|s| &self.defs.all[s.def]).filter(|d| d.name == name);
-                    let one = found.next()?;
-                    (f.kind() == "identifier" && self.is_param(caller, f, &locals) && found.all(|d| std::ptr::eq(d, one)))
-                        .then_some((one, Confidence::Low))
+                    let mut found = by_name.get(text(f, src)).filter(|d| d.len() == 1 && f.kind() == "identifier")?.iter();
+                    self.param(caller, f)?;
+                    Some((by_def[found.next()?][0].def, Confidence::Low))
                 };
                 let Some((target, confidence)) = self.callee(caller, f, &locals).or_else(injected) else { continue };
-                let Some(ti) = self.defs.all.iter().position(|d| std::ptr::eq(d, target)) else { continue };
-                let Some(list) = by_def.get(&ti) else { continue };
-                let scope = Scope { fi, class: caller.class, locals: Some(&locals), at: call.start_byte() };
-                // A method's `self` is not an argument at the call: it is bound
-                // through the receiver, or already when it was handed in.
-                let skip = usize::from(target.class.is_some() && (f.kind() == "attribute" || confidence == Confidence::Low));
+                let Some(list) = by_def.get(&std::ptr::from_ref(target)) else { continue };
+                let tsrc = self.src(target.fi);
+                let params = params(target.node);
+                // `self` or `cls` is bound already, so it is not an argument at the call.
+                let bound = target.class.is_some() && params.first().is_some_and(|p| matches!(param_name(*p, tsrc), Some("self" | "cls")));
                 for s in list {
-                    let Some(arg) = s.index.checked_sub(skip).and_then(|i| positional(call, i)).or_else(|| keyword(call, &s.name, src)) else {
-                        continue;
-                    };
-                    let name = if s.broker == SQS { self.queue(scope, arg, 0) } else { self.value(scope, arg, 0) };
-                    if name.contains("{?}") || name.is_empty() {
-                        continue;
-                    }
-                    let (key, label) = topics::channel(s.broker, &name);
-                    let id = flow.endpoint("topic", &key, label, loc(file, call), topics::attrs(s.broker, &name, s.framework), "");
-                    let from = fn_id(file, caller);
-                    flow.function(&from, &self.display(caller), loc(file, caller.node));
+                    let Some(index) = params.iter().position(|p| param_name(*p, tsrc) == Some(s.param.as_str())) else { continue };
+                    let here = Place { fi: caller.fi, def: Some(caller) };
+                    let given = keyword(call, &s.param, src).or_else(|| positional(call, index.checked_sub(usize::from(bound))?)).map(|a| (here, a));
+                    // Left out, it is the parameter's default.
+                    let default = || Some((Place { fi: target.fi, def: None }, params[index].child_by_field_name("value")?));
+                    let Some((place, arg)) = given.or_else(default) else { continue };
+                    let Some(Name::Known(name, sure)) = self.name(place, arg, s.broker) else { continue };
                     let reason = format!("names the {} {name} for {}, which sends to it", what(s.broker), self.display(target));
-                    flow.request(&from, &id, loc(file, call), s.framework, one_line(text(call, src), 100), (confidence, &reason));
+                    self.send(flow, caller, call, s.broker, &name, (weaker(weaker(confidence, sure), s.confidence), &reason));
                 }
             }
         }
@@ -453,6 +624,12 @@ impl<'t> Cx<'_, 't> {
             _ => None,
         }
     }
+}
+
+fn params(func: Node) -> Vec<Node> {
+    func.child_by_field_name("parameters")
+        .map(|p| named_children(p).into_iter().filter(|c| !matches!(c.kind(), "comment" | "keyword_separator" | "positional_separator")).collect())
+        .unwrap_or_default()
 }
 
 fn param_name<'s>(p: Node, src: &'s str) -> Option<&'s str> {

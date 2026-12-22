@@ -12,7 +12,11 @@
 //! - `Send("b", ...)` wherever a target goes, also in a comprehension;
 //! - `Command(goto="b")` in a node's function, and `add_node(..., destinations=(...))`.
 //!
-//! The graph's end is a state of its own, `END`.
+//! Calls belong to the `StateGraph(...)` they are made on, chained or through
+//! the name it is given. Node names may be constants (`AGENT = "agent"`,
+//! `Node.AGENT`). The graph's end is a state of its own, `END`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
@@ -23,60 +27,144 @@ use crate::model::{Domain, Realm, Transition};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
+const START: &str = "START";
 const END: &str = "END";
 const RULE: &str = "langgraph";
 
 /// A state the graph's `START`/`END` constants or their string forms name.
 fn special(name: &str) -> Option<&'static str> {
     match name {
-        "START" | "__start__" => Some("START"),
+        "START" | "__start__" => Some(START),
         "END" | "__end__" => Some(END),
         _ => None,
     }
 }
 
 pub(super) fn machines(files: &[SourceFile]) -> Vec<Domain> {
-    let mut out = Vec::new();
+    let mut out: Vec<Domain> = Vec::new();
+    if !files.iter().any(builds) {
+        return out;
+    }
+    // Constants of every file, for the names a graph's file imports.
+    let mut shared: HashMap<String, BTreeSet<String>> = HashMap::new();
     for file in files {
-        if !file.text.contains("StateGraph") {
-            continue;
+        for (name, value) in constants(file.tree_root(), None, &file.text) {
+            shared.entry(name).or_default().insert(value);
         }
+    }
+    let shared: HashMap<String, String> =
+        shared.into_iter().filter(|(_, v)| v.len() == 1).filter_map(|(k, v)| Some((k, v.into_iter().next()?))).collect();
+    for file in files.iter().filter(|f| builds(f)) {
         let src = file.text.as_str();
+        let mut made = Vec::new();
         walk(file.tree_root(), &mut |n| {
-            if n.kind() != "assignment" {
-                return;
+            if n.kind() == "call" && n.child_by_field_name("function").is_some_and(|f| matches!(last(text(f, src)), "StateGraph" | "MessageGraph")) {
+                made.push(n);
             }
-            let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
-            if left.kind() != "identifier"
-                || right.kind() != "call"
-                || right.child_by_field_name("function").is_none_or(|f| !matches!(last(text(f, src)), "StateGraph" | "MessageGraph"))
-            {
-                return;
-            }
-            out.extend(machine(file, n, text(left, src)));
         });
+        let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+        for n in made {
+            let Some(mut d) = machine(file, n, &shared) else { continue };
+            // One name built twice in one function (in the branches of an `if`).
+            let times = taken.entry(d.id.clone()).or_insert(0);
+            *times += 1;
+            if *times > 1 {
+                d.id = format!("{}#{times}", d.id);
+                d.name = format!("{}#{times}", d.name);
+            }
+            out.push(d);
+        }
     }
     out
 }
 
-/// The node or nodes an argument names: a string, `START`/`END`, or a list of them.
-fn names(n: Node, src: &str) -> Vec<String> {
-    match n.kind() {
-        "list" | "tuple" | "set" => named_children(n).into_iter().flat_map(|c| names(c, src)).collect(),
-        "string" => string(n, src).map(|s| special(&s).map(str::to_string).unwrap_or(s)).into_iter().collect(),
-        "identifier" | "attribute" => special(last(text(n, src))).map(|s| vec![s.to_string()]).unwrap_or_default(),
-        // Fan-out: `[Send("write", {...}) for s in sections]`.
-        "list_comprehension" => n.child_by_field_name("body").map(|b| names(b, src)).unwrap_or_default(),
-        "call" if n.child_by_field_name("function").is_some_and(|f| last(text(f, src)) == "Send") => {
-            arg(n, 0, "node", src).map(|a| names(a, src)).unwrap_or_default()
+fn builds(file: &SourceFile) -> bool {
+    file.text.contains("StateGraph") || file.text.contains("MessageGraph")
+}
+
+/// `NAME = "text"` at module level or in `scope`, and in classes as `Class.NAME`.
+fn constants(root: Node, scope: Option<Node>, src: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    walk(root, &mut |n| {
+        if n.kind() != "assignment" {
+            return;
         }
-        // `"a" if ready else "b"`: the two results, not the condition.
-        "conditional_expression" => {
-            let parts = named_children(n);
-            parts.first().into_iter().chain(parts.get(2)).flat_map(|c| names(*c, src)).collect()
+        let (Some(l), Some(r)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+        let Some(value) = string(r, src).filter(|_| l.kind() == "identifier") else { return };
+        let func = enclosing(n, "function_definition");
+        if func.is_some_and(|f| scope.is_none_or(|s| s.id() != f.id())) {
+            return;
         }
-        "parenthesized_expression" => named_children(n).into_iter().flat_map(|c| names(c, src)).collect(),
-        _ => Vec::new(),
+        let class = enclosing(n, "class_definition").filter(|_| func.is_none()).and_then(|c| c.child_by_field_name("name"));
+        let name = text(l, src);
+        out.insert(class.map(|c| format!("{}.{name}", text(c, src))).unwrap_or_else(|| name.to_string()), value);
+    });
+    out
+}
+
+/// Reads node names in one file, constants included.
+struct Names<'s> {
+    src: &'s str,
+    own: HashMap<String, String>,
+    shared: &'s HashMap<String, String>,
+}
+
+impl Names<'_> {
+    /// The text a constant holds: `AGENT`, `Node.AGENT`, `Node.AGENT.value`.
+    fn constant(&self, n: Node) -> Option<String> {
+        if !matches!(n.kind(), "identifier" | "attribute") {
+            return None;
+        }
+        let name = text(n, self.src).trim_end_matches(".value");
+        // `nodes.AGENT` is `AGENT` of a module.
+        let find = |name: &str| self.own.get(name).or_else(|| self.shared.get(name));
+        let short = || last(name).chars().any(|c| c.is_ascii_uppercase()).then(|| last(name));
+        find(name).or_else(|| find(short()?)).cloned()
+    }
+
+    /// The node or nodes an argument names: a string, a constant, `START`/`END`, or a list of them.
+    fn of(&self, n: Node) -> Vec<String> {
+        let all = |n: Node| named_children(n).into_iter().flat_map(|c| self.of(c)).collect();
+        match n.kind() {
+            "list" | "tuple" | "set" | "parenthesized_expression" => all(n),
+            "string" => string(n, self.src).map(|s| special(&s).map(str::to_string).unwrap_or(s)).into_iter().collect(),
+            "identifier" | "attribute" => {
+                let name = last(text(n, self.src));
+                if let Some(s) = special(name) {
+                    return vec![s.to_string()];
+                }
+                // A constant that is not found keeps its own name, as `add_node` does.
+                let unread = || (!name.contains(|c: char| c.is_lowercase())).then(|| name.to_string());
+                self.constant(n).or_else(unread).into_iter().collect()
+            }
+            // Fan-out: `[Send("write", {...}) for s in sections]`.
+            "list_comprehension" => n.child_by_field_name("body").map(|b| self.of(b)).unwrap_or_default(),
+            "call" if n.child_by_field_name("function").is_some_and(|f| last(text(f, self.src)) == "Send") => {
+                arg(n, 0, "node", self.src).map(|a| self.of(a)).unwrap_or_default()
+            }
+            // `"a" if ready else "b"`: the two results, not the condition.
+            "conditional_expression" => {
+                let parts = named_children(n);
+                parts.first().into_iter().chain(parts.get(2)).flat_map(|c| self.of(*c)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The nodes a router's `return`s name (also through `Literal[...]` in its return annotation).
+    fn returned(&self, func: Node) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(t) = func.child_by_field_name("return_type") {
+            walk(t, &mut |n| out.extend(self.of(n)));
+        }
+        walk(func, &mut |n| {
+            if n.kind() == "return_statement" && enclosing(n, "function_definition").is_some_and(|f| f.id() == func.id()) {
+                out.extend(named_children(n).into_iter().flat_map(|v| self.of(v)));
+            }
+        });
+        let mut seen = BTreeSet::new();
+        out.retain(|n| seen.insert(n.clone()));
+        out
     }
 }
 
@@ -86,33 +174,59 @@ fn arg<'t>(call: Node<'t>, i: usize, key: &str, src: &str) -> Option<Node<'t>> {
         .or_else(|| keyword(call, key, src))
 }
 
-/// A function the file defines, by name.
-fn function<'t>(root: Node<'t>, name: &str, src: &str) -> Option<Node<'t>> {
-    let mut found = None;
-    walk(root, &mut |n| {
-        if found.is_none() && n.kind() == "function_definition" && n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
-            found = Some(n);
-        }
-    });
-    found
+fn same(a: Option<Node>, b: Option<Node>) -> bool {
+    a.map(|n| n.id()) == b.map(|n| n.id())
 }
 
-/// The nodes a router's `return`s name (also through `Literal[...]` in its return annotation).
-fn returned(func: Node, src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(t) = func.child_by_field_name("return_type") {
-        walk(t, &mut |n| out.extend(names(n, src)));
-    }
-    walk(func, &mut |n| {
-        if n.kind() == "return_statement" && enclosing(n, "function_definition").is_some_and(|f| f.id() == func.id()) {
-            for v in named_children(n) {
-                out.extend(names(v, src));
-            }
+/// The function an expression in `scope` names: one nested in the scope, a
+/// method of its class for `self.route`, one at module level, or else the
+/// only one of its name in the file.
+fn function<'t>(root: Node<'t>, scope: Option<Node<'t>>, n: Node<'t>, src: &str) -> Option<Node<'t>> {
+    let name = last(text(n, src));
+    let mut all = Vec::new();
+    walk(root, &mut |d| {
+        if d.kind() == "function_definition" && d.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
+            all.push(d);
         }
     });
-    let mut seen = std::collections::BTreeSet::new();
-    out.retain(|n| seen.insert(n.clone()));
-    out
+    let func = |d: &Node<'t>| enclosing(*d, "function_definition");
+    let class = |d: Node<'t>| enclosing(d, "class_definition");
+    let method = n.kind() == "attribute" && matches!(text(n, src).split('.').next(), Some("self" | "cls"));
+    if method {
+        let own = scope.and_then(class);
+        return all.iter().find(|d| own.is_some() && func(d).is_none() && same(class(**d), own)).copied();
+    }
+    let nested = all.iter().find(|d| scope.is_some() && same(func(d), scope));
+    let top = all.iter().find(|d| func(d).is_none() && class(**d).is_none());
+    nested.or(top).or_else(|| all.first().filter(|_| all.len() == 1)).copied()
+}
+
+/// What a chain of calls is made on: `builder` in `builder.add_node(...).add_edge(...)`,
+/// or the `StateGraph(...)` call that starts it.
+fn base(call: Node) -> Node {
+    let mut n = call;
+    while n.kind() == "call"
+        && let Some(f) = n.child_by_field_name("function").filter(|f| f.kind() == "attribute")
+        && let Some(o) = f.child_by_field_name("object")
+    {
+        n = o;
+    }
+    n
+}
+
+/// The whole chain a `StateGraph(...)` call starts, and the assignment it is the value of.
+fn assigned(made: Node) -> Option<Node> {
+    let mut top = made;
+    while let Some(p) = top.parent() {
+        let chained = p.kind() == "attribute" && p.child_by_field_name("object").is_some_and(|o| o.id() == top.id())
+            || p.kind() == "call" && p.child_by_field_name("function").is_some_and(|f| f.id() == top.id())
+            || p.kind() == "parenthesized_expression";
+        if !chained {
+            break;
+        }
+        top = p;
+    }
+    top.parent().filter(|p| p.kind() == "assignment" && p.child_by_field_name("right").is_some_and(|r| r.id() == top.id()))
 }
 
 /// One edge as read: from, to, the event that takes it, and where.
@@ -122,61 +236,88 @@ struct Edge<'t> {
     event: Option<String>,
     trigger: String,
     at: Node<'t>,
+    code: String,
 }
 
-fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
+/// The machine one `StateGraph(...)` call becomes.
+fn machine(file: &SourceFile, made: Node, shared: &HashMap<String, String>) -> Option<Domain> {
     let src = file.text.as_str();
-    let scope = enclosing(assignment, "function_definition").unwrap_or_else(|| file.tree_root());
     let root = file.tree_root();
+    let scope = enclosing(made, "function_definition");
+    let names = Names { src, own: constants(root, scope, src), shared };
+    let assignment = assigned(made);
+    let target = |a: Node| a.child_by_field_name("left").filter(|l| matches!(l.kind(), "identifier" | "attribute")).map(|l| text(l, src).to_string());
+    let var = assignment.and_then(target);
+    // The name may be given to another graph later in the same function.
+    let mut until = usize::MAX;
+    if let (Some(a), Some(var)) = (assignment, &var) {
+        walk(root, &mut |n| {
+            if n.kind() == "assignment"
+                && n.start_byte() > a.start_byte()
+                && same(enclosing(n, "function_definition"), scope)
+                && target(n).as_ref() == Some(var)
+                && let Some(r) = n.child_by_field_name("right").filter(|r| r.kind() == "call")
+                && text(base(r), src) != var
+            {
+                until = until.min(n.start_byte());
+            }
+        });
+    }
+    let mut calls = Vec::new();
+    walk(scope.unwrap_or(root), &mut |n| {
+        let Some(f) = (n.kind() == "call").then(|| n.child_by_field_name("function")).flatten().filter(|f| f.kind() == "attribute") else { return };
+        let on = base(n);
+        let named = || {
+            assignment.is_some_and(|a| on.start_byte() > a.start_byte() && on.start_byte() < until)
+                && var.as_deref() == Some(text(on, src))
+                && same(enclosing(n, "function_definition"), scope)
+        };
+        if on.id() == made.id() || named() {
+            calls.push((n, f));
+        }
+    });
+    // Chained calls start at the same place; the order is where each method is named.
+    calls.sort_by_key(|(_, f)| f.end_byte());
+
     let mut states: Vec<String> = Vec::new();
     let mut funcs: Vec<(String, Node)> = Vec::new();
     let mut edges: Vec<Edge> = Vec::new();
     let mut compiled = None;
-    let mut calls = Vec::new();
-    walk(scope, &mut |n| {
-        if n.kind() == "call" && n.start_byte() > assignment.start_byte() {
-            calls.push(n);
-        }
-    });
-    for call in calls {
-        let Some(f) = call.child_by_field_name("function").filter(|f| f.kind() == "attribute") else { continue };
-        if f.child_by_field_name("object").is_none_or(|o| text(o, src) != var) {
-            continue;
-        }
-        let method = f.child_by_field_name("attribute").map(|a| text(a, src)).unwrap_or("");
+    for (call, f) in calls {
+        let Some(attr) = f.child_by_field_name("attribute") else { continue };
+        let method = text(attr, src);
         let edge = |from: &str, to: &str, event: Option<String>, trigger: &str| Edge {
             from: from.to_string(),
             to: to.to_string(),
             event,
             trigger: trigger.to_string(),
-            at: call,
+            at: attr,
+            code: one_line(&src[attr.start_byte()..call.end_byte()], 100),
         };
+        let of = |i: usize, key: &str| arg(call, i, key, src).map(|v| names.of(v)).unwrap_or_default();
         match method {
             "add_node" => {
-                let first = arg(call, 0, "node", src);
-                let (name, func) = match first.and_then(|a| string(a, src)) {
-                    Some(name) => (name, arg(call, 1, "action", src)),
-                    None => (first.map(|a| last(text(a, src)).to_string()).unwrap_or_default(), first),
+                let Some(first) = arg(call, 0, "node", src) else { continue };
+                let action = arg(call, 1, "action", src);
+                // `add_node(fn)` is named after its function.
+                let (name, func) = match string(first, src).or_else(|| names.constant(first)) {
+                    Some(name) => (name, action),
+                    None => (last(text(first, src)).to_string(), action.or(Some(first))),
                 };
-                if name.is_empty() {
-                    continue;
-                }
                 if !states.contains(&name) {
                     states.push(name.clone());
                 }
                 if let Some(func) = func.filter(|v| matches!(v.kind(), "identifier" | "attribute")) {
                     funcs.push((name.clone(), func));
                 }
-                for to in keyword(call, "destinations", src).map(|d| names(d, src)).unwrap_or_default() {
+                for to in keyword(call, "destinations", src).map(|d| names.of(d)).unwrap_or_default() {
                     edges.push(edge(&name, &to, None, "goto"));
                 }
             }
             "add_edge" => {
-                let to = arg(call, 1, "end_key", src).map(|v| names(v, src)).unwrap_or_default();
-                for from in arg(call, 0, "start_key", src).map(|v| names(v, src)).unwrap_or_default() {
-                    for t in &to {
-                        edges.push(edge(&from, t, None, "next"));
-                    }
+                let to = of(1, "end_key");
+                for from in of(0, "start_key") {
+                    edges.extend(to.iter().map(|t| edge(&from, t, None, "next")));
                 }
             }
             "add_sequence" => {
@@ -185,7 +326,7 @@ fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
                     .unwrap_or_default()
                     .into_iter()
                     .filter_map(|s| match s.kind() {
-                        "tuple" => s.named_child(0).and_then(|n| string(n, src)),
+                        "tuple" => s.named_child(0).and_then(|n| string(n, src).or_else(|| names.constant(n))),
                         _ => Some(last(text(s, src)).to_string()),
                     })
                     .collect();
@@ -194,51 +335,37 @@ fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
                         states.push(s.clone());
                     }
                 }
-                for w in steps.windows(2) {
-                    edges.push(edge(&w[0], &w[1], None, "next"));
-                }
+                edges.extend(steps.windows(2).map(|w| edge(&w[0], &w[1], None, "next")));
             }
             "add_conditional_edges" => {
-                let Some(from) = arg(call, 0, "source", src).and_then(|v| names(v, src).into_iter().next()) else { continue };
-                let router = arg(call, 1, "path", src);
+                let Some(from) = of(0, "source").into_iter().next() else { continue };
+                let router = arg(call, 1, "path", src).filter(|r| matches!(r.kind(), "identifier" | "attribute"));
                 let trigger = router.map(|r| last(text(r, src)).to_string()).unwrap_or_else(|| "route".into());
                 match arg(call, 2, "path_map", src) {
                     Some(map) if map.kind() == "dictionary" => {
                         for pair in named_children(map).into_iter().filter(|p| p.kind() == "pair") {
                             let (Some(k), Some(v)) = (pair.child_by_field_name("key"), pair.child_by_field_name("value")) else { continue };
-                            let event = string(k, src).or_else(|| Some(text(k, src).to_string()));
-                            for to in names(v, src) {
-                                edges.push(edge(&from, &to, event.clone(), &trigger));
-                            }
+                            let event = string(k, src).unwrap_or_else(|| text(k, src).to_string());
+                            edges.extend(names.of(v).iter().map(|to| edge(&from, to, Some(event.clone()), &trigger)));
                         }
                     }
-                    Some(list) => {
-                        for to in names(list, src) {
-                            edges.push(edge(&from, &to, None, &trigger));
-                        }
-                    }
+                    Some(list) => edges.extend(names.of(list).iter().map(|to| edge(&from, to, None, &trigger))),
                     None => {
-                        let targets = match trigger.as_str() {
-                            "tools_condition" => vec!["tools".to_string(), END.to_string()],
-                            name => function(root, name, src).map(|func| returned(func, src)).unwrap_or_default(),
+                        let targets = match router.and_then(|r| function(root, scope, r, src)) {
+                            Some(func) => names.returned(func),
+                            None if trigger == "tools_condition" => vec!["tools".to_string(), END.to_string()],
+                            None => Vec::new(),
                         };
-                        for to in targets {
-                            edges.push(edge(&from, &to, None, &trigger));
-                        }
+                        edges.extend(targets.iter().map(|to| edge(&from, to, None, &trigger)));
                     }
                 }
             }
-            "set_entry_point" | "set_finish_point" => {
-                for node in arg(call, 0, "key", src).map(|v| names(v, src)).unwrap_or_default() {
-                    if method == "set_entry_point" {
-                        edges.push(edge("START", &node, None, "start"));
-                    } else {
-                        edges.push(edge(&node, END, None, "finish"));
-                    }
-                }
-            }
+            "set_entry_point" => edges.extend(of(0, "key").iter().map(|n| edge(START, n, None, "start"))),
+            "set_finish_point" => edges.extend(of(0, "key").iter().map(|n| edge(n, END, None, "finish"))),
             "compile" => {
-                compiled = enclosing(call, "assignment")
+                compiled = call
+                    .parent()
+                    .filter(|p| p.kind() == "assignment")
                     .and_then(|a| a.child_by_field_name("left"))
                     .filter(|l| l.kind() == "identifier")
                     .map(|l| text(l, src).to_string());
@@ -248,14 +375,14 @@ fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
     }
     // `Command(goto="b")` in a node's function.
     for (state, func) in &funcs {
-        let Some(def) = function(root, last(text(*func, src)), src) else { continue };
+        let Some(def) = function(root, scope, *func, src) else { continue };
         walk(def, &mut |n| {
             if n.kind() == "call"
                 && n.child_by_field_name("function").is_some_and(|f| last(text(f, src)) == "Command")
                 && let Some(goto) = keyword(n, "goto", src)
             {
-                for to in names(goto, src) {
-                    edges.push(Edge { from: state.clone(), to, event: None, trigger: "goto".into(), at: n });
+                for to in names.of(goto) {
+                    edges.push(Edge { from: state.clone(), to, event: None, trigger: "goto".into(), at: n, code: one_line(text(n, src), 100) });
                 }
             }
         });
@@ -263,20 +390,26 @@ fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
     if states.is_empty() {
         return None;
     }
-    let mut values = states.clone();
+    let mut values = states;
     if edges.iter().any(|e| e.to == END) {
         values.push(END.to_string());
     }
+    // `support.graph` at module level, `support.build.graph` in `build`.
     let stem = file.rel.rsplit('/').next().unwrap_or(&file.rel).trim_end_matches(".py");
-    let name = format!("{stem}.{}", compiled.as_deref().unwrap_or(var));
-    let mut d = new_domain(&name, Realm::Lang("python"), values.clone(), loc(file, assignment));
-    d.id = format!("langgraph:{}:{}", file.rel, compiled.as_deref().unwrap_or(var));
+    let var = compiled.or_else(|| var.map(|v| last(&v).to_string()));
+    let within = scope.and_then(|s| s.child_by_field_name("name")).map(|n| text(n, src).to_string());
+    let class = scope.and_then(|s| crate::syntax::owner_type(s, src));
+    let path = |parts: [Option<&str>; 3]| parts.into_iter().flatten().collect::<Vec<_>>().join(".");
+    let fallback = if within.is_none() && var.is_none() { Some("graph") } else { var.as_deref() };
+    let name = path([Some(stem), within.as_deref(), fallback]);
+    let mut d = new_domain(&name, Realm::Lang("python"), values.clone(), loc(file, assignment.unwrap_or(made)));
+    d.id = format!("langgraph:{}:{}", file.rel, path([class.as_deref(), within.as_deref(), fallback]));
     d.explicit = true;
     for e in edges {
-        if !values.contains(&e.to) || (e.from != "START" && !values.contains(&e.from)) {
+        if !values.contains(&e.to) || (e.from != START && !values.contains(&e.from)) {
             continue;
         }
-        let start = e.from == "START";
+        let start = e.from == START;
         if start && !d.initial.contains(&e.to) {
             d.initial.push(e.to.clone());
         }
@@ -292,7 +425,7 @@ fn machine(file: &SourceFile, assignment: Node, var: &str) -> Option<Domain> {
             excludes_self_loop: false,
             event: e.event,
             write: loc(file, e.at),
-            code: one_line(text(e.at, src), 100),
+            code: e.code,
             confidence: Confidence::High,
             reason: Some("declared in a LangGraph StateGraph".into()),
             rule: Some(RULE.into()),
@@ -341,7 +474,7 @@ def build():
     return graph
 "#;
         let d = &machines(&[file(src)])[0];
-        assert_eq!(d.name, "support.graph");
+        assert_eq!(d.name, "support.build.graph");
         assert_eq!(d.values, ["agent", "tools", "escalate", "human", "END"]);
         assert_eq!(d.initial, ["agent"]);
         let t: Vec<String> = d
@@ -365,5 +498,73 @@ def build():
             ]
         );
         assert!(d.explicit);
+    }
+
+    /// Each machine as `name: from>to ...`, `^` for the start.
+    fn read(files: &[SourceFile]) -> Vec<String> {
+        machines(files)
+            .iter()
+            .map(|d| {
+                let edges: Vec<String> =
+                    d.transitions.iter().map(|t| format!("{}>{}", t.from.first().map(String::as_str).unwrap_or("^"), t.to[0])).collect();
+                format!("{}: {}", d.id.rsplit(':').next().unwrap(), edges.join(" "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn builders_of_one_name_stay_apart() {
+        let src = r#"
+builder = StateGraph(S)
+builder.add_node("top", top)
+builder.add_edge(START, "top")
+
+def build_a():
+    builder = StateGraph(S)
+    builder.add_node("plan", plan)
+    def route(s): return "plan"
+    builder.add_edge(START, "plan")
+    builder.add_conditional_edges("plan", route)
+    return builder.compile()
+
+def build_b(fast):
+    builder = StateGraph(S)
+    builder.add_node("write", write)
+    builder.add_node("plan", plan)
+    def route(s): return "write"
+    builder.add_edge(START, "plan")
+    builder.add_conditional_edges("plan", route)
+    builder = StateGraph(S)
+    builder.add_node("other", other)
+    return builder.compile()
+"#;
+        assert_eq!(
+            read(&[file(src)]),
+            ["builder: ^>top", "build_a.builder: ^>plan plan>plan", "build_b.builder: ^>plan plan>write", "build_b.builder#2: "]
+        );
+    }
+
+    #[test]
+    fn chained_calls_and_constant_names() {
+        let src = r#"
+from .names import WRITE
+AGENT = "agent"
+
+class Node(str, Enum):
+    TOOLS = "tools"
+
+def chained():
+    return StateGraph(S).add_node("a", a).add_node("b", b).add_edge(START, "a").add_edge("a", "b").compile()
+
+def named():
+    builder = StateGraph(S)
+    builder.add_node(AGENT, call).add_node(Node.TOOLS, run)
+    builder.add_node(WRITE, write)
+    builder.add_edge(START, AGENT).add_edge(AGENT, Node.TOOLS)
+    builder.add_edge(Node.TOOLS.value, WRITE)
+    return builder.compile()
+"#;
+        let names = SourceFile::parse("agents/names.py", "WRITE = \"write\"\n".to_string());
+        assert_eq!(read(&[file(src), names]), ["chained: ^>a a>b", "named.builder: ^>agent agent>tools tools>write"]);
     }
 }

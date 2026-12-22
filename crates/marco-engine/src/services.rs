@@ -531,16 +531,30 @@ impl Services {
     /// replaced by a value the service's environment gives it, or by its
     /// default in code. A marker with neither is left as `{NAME}`.
     pub fn expand(&self, rel: &str, url: &str) -> Vec<Expanded> {
+        self.expand_in(&self.enclosing(rel), url)
+    }
+
+    /// The value code outside every service (a shared library) reads: the one
+    /// all the services that set it agree on.
+    pub fn agreed(&self, rel: &str, url: &str) -> Option<Expanded> {
+        if self.enclosing(rel).iter().any(|s| s.root.as_deref() != Some("")) {
+            return None;
+        }
+        let mut set = self.list.iter().filter_map(|s| self.expand_in(&[s], url).into_iter().next()).filter(|x| !x.via.is_empty());
+        let one = set.next()?;
+        set.all(|x| x.url == one.url).then_some(one)
+    }
+
+    fn expand_in(&self, services: &[&Service], url: &str) -> Vec<Expanded> {
         let found = markers(url);
         if found.is_empty() {
             return vec![Expanded { url: url.into(), via: Vec::new() }];
         }
-        let services = self.enclosing(rel);
         let mut out = vec![Expanded { url: String::new(), via: Vec::new() }];
         let mut last = 0;
         for (start, end, name, default) in found {
             let literal = &url[last..start];
-            let values = self.values(&services, name, 0);
+            let values = self.values(services, name, 0);
             let choices: Vec<(String, Vec<(String, Setting)>)> =
                 if !values.is_empty() { values } else { vec![(default.map(String::from).unwrap_or_else(|| format!("{{{name}}}")), Vec::new())] };
             let mut next = Vec::new();

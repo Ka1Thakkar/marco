@@ -84,8 +84,12 @@ pub(crate) fn resolve(graph: &mut Graph, services: &Services) {
         let old = if at_from { e.from.clone() } else { e.to.clone() };
         let (broker, written, framework) = &pending[&old];
         let file = e.locations.first().map(|l| l.file.as_str()).unwrap_or("");
-        // The most specific value the caller's service gives.
-        let Some(x) = services.expand(file, written).into_iter().next() else { continue };
+        // The most specific value the caller's service gives; for code no
+        // service owns, the value its users agree on.
+        let Some(own) = services.expand(file, written).into_iter().next() else { continue };
+        let shared = if own.via.is_empty() { services.agreed(file, written) } else { None };
+        let agreed = shared.is_some();
+        let x = shared.unwrap_or(own);
         let (key, name) = channel(broker, &x.url);
         let id = format!("endpoint:topic:{key}");
         if existing.insert(id.clone()) {
@@ -102,6 +106,12 @@ pub(crate) fn resolve(graph: &mut Graph, services: &Services) {
                 x.via.iter().map(|(k, s)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line})).collect();
             reasons.extend(x.via.iter().map(|(k, s)| format!("{k} is {} in {}:{}", s.value, s.at.file, s.at.line)));
             e.attrs.insert("config".into(), json!(settings));
+            if agreed {
+                reasons.push("the code is shared, and every service that sets the name agrees on it".to_string());
+                if e.provenance.confidence == Confidence::High {
+                    e.provenance.confidence = Confidence::Medium;
+                }
+            }
         } else if x.url.contains('{') {
             reasons.push("the name is read from the environment, and no setting gives it".to_string());
             e.provenance.confidence = Confidence::Low;
