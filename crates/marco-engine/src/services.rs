@@ -79,6 +79,21 @@ pub(crate) struct Services {
     pub list: Vec<Service>,
     /// Files a config server hands to another service, and that service.
     served: BTreeMap<String, usize>,
+    /// Files a config server hands to every service.
+    shared: BTreeSet<String>,
+    /// Service → the infrastructure it is.
+    infra: BTreeMap<usize, Infra>,
+    /// Service → the infrastructure its build file has a client library for:
+    /// the product, the library and where it is declared.
+    clients: BTreeMap<usize, Vec<(&'static str, String, Location)>>,
+}
+
+/// Infrastructure other services run on: `config`, `registry`, `broker` or
+/// `monitoring`, and the product.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Infra {
+    role: &'static str,
+    product: &'static str,
 }
 
 /// A URL a client may call, with the settings that gave its placeholders values.
@@ -395,6 +410,12 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                         s.depends.push((n.to_ascii_lowercase(), yaml_at(&file.rel, y)));
                     }
                 }
+                // The older `links: ["db:database"]` says the same as `depends_on`.
+                for link in svc.get("links").map(Yaml::items).unwrap_or_default() {
+                    if let Some(name) = link.str().and_then(|l| l.split(':').next()) {
+                        s.depends.push((name.to_ascii_lowercase(), yaml_at(&file.rel, link)));
+                    }
+                }
                 for p in svc.get("ports").map(Yaml::items).unwrap_or_default() {
                     if let Some(port) = published(p) {
                         s.ports.insert(port);
@@ -425,8 +446,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
 
     // A folder with a Dockerfile that no compose service builds.
     let modules: BTreeSet<&str> = of_kind(Kind::Manifest).map(|f| dir(&f.rel)).collect();
-    let jvm = |rel: &str| matches!(basename(rel), "pom.xml" | "build.gradle" | "build.gradle.kts");
-    let builds: BTreeSet<&str> = of_kind(Kind::Manifest).filter(|f| jvm(&f.rel)).map(|f| dir(&f.rel)).collect();
+    let builds: BTreeSet<&str> = of_kind(Kind::Manifest).filter(|f| config::jvm_build(&f.rel)).map(|f| dir(&f.rel)).collect();
     for file in of_kind(Kind::Dockerfile) {
         let Some(root) = packaged(dir(&file.rel), &modules, &builds) else { continue };
         if built.contains(&file.rel) || list.iter().any(|s| s.root.as_deref().is_some_and(|r| r == root || r == dir(&file.rel))) {
@@ -575,7 +595,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         s.name = name;
     }
 
-    let mut services = Services { list, served: BTreeMap::new() };
+    let mut services = Services { list, ..Services::default() };
 
     // `.env` files in a service's folder, the real file before templates.
     let mut envs: Vec<&ConfigFile> = of_kind(Kind::Env).collect();
@@ -623,6 +643,22 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
     services.serve(files);
+    for f in of_kind(Kind::Manifest) {
+        let Some(i) = services.owner(&f.rel).filter(|&i| services.list[i].root.as_deref() == Some(dir(&f.rel))) else { continue };
+        for (library, line) in config::libraries(&f.rel, &f.text) {
+            if let Some((_, infra)) = SERVER_LIBRARIES.iter().find(|(l, _)| *l == library) {
+                services.infra.entry(i).or_insert(*infra);
+            }
+            if let Some((_, product)) = CLIENT_LIBRARIES.iter().find(|(l, _)| *l == library) {
+                services.clients.entry(i).or_default().push((product, library, location(&f.rel, line, 1)));
+            }
+        }
+    }
+    for (i, s) in services.list.iter().enumerate() {
+        if let Some(infra) = infrastructure(s) {
+            services.infra.entry(i).or_insert(infra);
+        }
+    }
     services
 }
 
@@ -689,8 +725,9 @@ impl Services {
                 None if name == "application" => (0..self.list.len()).filter(|&i| i != server && !self.list[i].props.is_empty()).collect(),
                 None => continue,
             };
-            if let Some(i) = own {
-                self.served.insert(f.rel.clone(), i);
+            match own {
+                Some(i) => drop(self.served.insert(f.rel.clone(), i)),
+                None => drop(self.shared.insert(f.rel.clone())),
             }
             for p in config::spring_properties(&f.rel, &f.text).into_iter().rev() {
                 for &i in &to {
@@ -881,7 +918,7 @@ impl Services {
                 });
             }
         }
-        for s in &self.list {
+        for (i, s) in self.list.iter().enumerate() {
             let mut attrs = BTreeMap::from([("source".into(), json!(s.source)), ("hosts".into(), json!(s.hosts))]);
             if let Some(root) = &s.root {
                 attrs.insert("root".into(), json!(root));
@@ -895,6 +932,10 @@ impl Services {
             if let Some(engine) = datastore(s) {
                 attrs.insert("datastore".into(), json!(engine));
             }
+            if let Some(infra) = self.infra.get(&i) {
+                attrs.insert("infrastructure".into(), json!(infra.role));
+                attrs.insert("product".into(), json!(infra.product));
+            }
             graph.nodes.push(GraphNode {
                 id: s.id(),
                 kind: NodeKind::Service,
@@ -905,87 +946,316 @@ impl Services {
             });
         }
         edges.extend(self.persists());
+        edges.extend(self.uses());
         graph.edges.extend(edges);
         graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     }
 }
 
+/// The hosts a setting names, each with its port if it gives one.
+type Hosts = Vec<(String, Option<u16>)>;
+
+/// The settings that link one service to another, and how sure they are.
+type Links = BTreeMap<(usize, usize), (Confidence, Vec<(String, Setting)>)>;
+
 impl Services {
     /// `persistsTo` edges: a service whose settings name a database's host
     /// (`jdbc:mysql://mysql/orders`, `REDIS_HOST=redis`) keeps data in it.
     /// One edge per pair, carrying every setting that names it.
     fn persists(&self) -> Vec<Edge> {
-        let mut found: BTreeMap<(String, String), Vec<(String, Setting)>> = BTreeMap::new();
-        for s in &self.list {
+        let mut found = Links::new();
+        self.named(&mut found, hosts_in, |i| datastore(&self.list[i]).is_some());
+        self.depended(&mut found, |i| datastore(&self.list[i]).is_some());
+        self.edges(found, EdgeKind::PersistsTo, "persistsTo", "services/datastores", "database")
+    }
+
+    /// `uses` edges, to the config server, registry, broker or monitoring a
+    /// service runs on: its settings name the host, or its build file has the
+    /// client library and the workspace has one such server, or it
+    /// `depends_on` it.
+    fn uses(&self) -> Vec<Edge> {
+        let infra = |i: usize| self.infra.contains_key(&i);
+        let mut found = Links::new();
+        self.named(&mut found, infra_hosts_in, infra);
+        // A setting every service is handed (`spring.rabbitmq.host`) says nothing
+        // about one whose build file has client libraries, but none that reads it.
+        // With none marco knows, of the service or the product, the setting stands:
+        // the library may come from a parent build file.
+        found.retain(|(from, to), (_, settings)| {
+            let handed = settings.iter().all(|(_, s)| self.shared.contains(&s.at.file));
+            let server = self.infra[to].product;
+            let known = CLIENT_LIBRARIES.iter().any(|(_, client)| speaks(client, server));
+            !handed || !known || self.clients.get(from).is_none_or(|c| c.iter().any(|(client, ..)| speaks(client, server)))
+        });
+        let mut inferred = Links::new();
+        for (&i, clients) in &self.clients {
+            for (product, library, at) in clients {
+                let mut servers = self.infra.iter().filter(|(_, n)| speaks(product, n.product)).map(|(j, _)| *j);
+                let (Some(server), None) = (servers.next(), servers.next()) else { continue };
+                if server == i || found.contains_key(&(i, server)) || self.disabled(i, product) {
+                    continue;
+                }
+                let setting = Setting { value: library.clone(), at: at.clone() };
+                inferred.entry((i, server)).or_insert((Confidence::Medium, Vec::new())).1.push(("library".into(), setting));
+            }
+        }
+        found.extend(inferred);
+        self.depended(&mut found, infra);
+        self.edges(found, EdgeKind::Uses, "uses", "services/infrastructure", "infrastructure")
+    }
+
+    /// Does the service turn a product's client off, in every profile that says?
+    fn disabled(&self, i: usize, product: &str) -> bool {
+        let key = match product {
+            "spring-cloud-config" => "spring.cloud.config.enabled",
+            "eureka" => "eureka.client.enabled",
+            "consul" => "spring.cloud.consul.enabled",
+            "zipkin" => "spring.zipkin.enabled",
+            _ => return false,
+        };
+        self.list[i].props.get(key).is_some_and(|v| !v.is_empty() && v.iter().all(|s| s.value == "false"))
+    }
+
+    /// Links to the services `wanted` whose host a setting names, as `hosts` reads it.
+    fn named(&self, found: &mut Links, hosts: impl Fn(&str, &str) -> Hosts, wanted: impl Fn(usize) -> bool) {
+        for (from, s) in self.list.iter().enumerate() {
             let lookup = |k: &str| s.env.get(k).or_else(|| s.props.get(k)).and_then(|v| v.first()).map(|v| v.value.clone());
             // Environment values use compose's `${X:-default}`; Spring properties `${X:default}`.
             let env = s.env.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::interpolate(&v.value, &lookup))));
             let props =
                 s.props.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::spring_interpolate(&v.value, &mut |k: &str| lookup(k), 0))));
             for (key, setting, value) in env.chain(props) {
-                for (host, port) in hosts_in(key, &value) {
+                for (host, port) in hosts(key, &value) {
                     let url = format!("tcp://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default());
-                    let Some(t) = self.target(&url) else { continue };
-                    if t.service.name == s.name || datastore(t.service).is_none() {
+                    let Some(to) = self.target(&url).and_then(|t| self.list.iter().position(|s| s.name == t.service.name)) else { continue };
+                    if to == from || !wanted(to) {
                         continue;
                     }
                     let shown = Setting { value: redact(&value), at: setting.at.clone() };
-                    let list = found.entry((s.id(), t.service.id())).or_default();
+                    let list = &mut found.entry((from, to)).or_insert((Confidence::High, Vec::new())).1;
                     if !list.iter().any(|(k, v)| k == key && v.at == shown.at) {
                         list.push((key.clone(), shown));
                     }
                 }
             }
         }
-        // `depends_on` a database, when no setting names it: the service most
-        // likely uses it, though the files do not say how.
-        let mut guessed = BTreeSet::new();
-        for s in &self.list {
+    }
+
+    /// Links to the services `wanted` that a service `depends_on`, when nothing
+    /// else links them: it most likely uses it, though the files do not say how.
+    fn depended(&self, found: &mut Links, wanted: impl Fn(usize) -> bool) {
+        let mut guessed = Links::new();
+        for (from, s) in self.list.iter().enumerate() {
             for (name, at) in &s.depends {
-                let Some(d) = self.list.iter().find(|d| d.source == "compose" && d.hosts.contains(name)) else { continue };
-                if d.name == s.name || datastore(d).is_none() || found.contains_key(&(s.id(), d.id())) {
+                let Some(to) = self.list.iter().position(|d| d.source == "compose" && d.hosts.contains(name)) else { continue };
+                // Once is enough, though `links` or another file may say it again.
+                if to == from || !wanted(to) || found.contains_key(&(from, to)) || guessed.contains_key(&(from, to)) {
                     continue;
                 }
-                guessed.insert((s.id(), d.id()));
-                found.entry((s.id(), d.id())).or_default().push(("depends_on".into(), Setting { value: name.clone(), at: at.clone() }));
+                let setting = Setting { value: name.clone(), at: at.clone() };
+                guessed.entry((from, to)).or_insert((Confidence::Medium, Vec::new())).1.push(("depends_on".into(), setting));
             }
         }
-        found
-            .into_iter()
-            .map(|((from, to), settings)| Edge {
-                id: format!("persistsTo:{from}->{to}"),
-                kind: EdgeKind::PersistsTo,
-                locations: settings.iter().map(|(_, s)| s.at.clone()).collect(),
-                attrs: BTreeMap::from([(
-                    "config".into(),
-                    json!(
-                        settings
-                            .iter()
-                            .map(|(k, s)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line}))
-                            .collect::<Vec<_>>()
-                    ),
-                )]),
-                provenance: if guessed.contains(&(from.clone(), to.clone())) {
-                    Provenance {
-                        source: Source::Config,
-                        rule: Some("services/datastores".into()),
-                        confidence: Confidence::Medium,
-                        reason: Some("the service depends_on the database, but no setting names it".into()),
-                    }
-                } else {
-                    Provenance {
-                        source: Source::Config,
-                        rule: Some("services/datastores".into()),
-                        confidence: Confidence::High,
-                        reason: Some("a setting names the database's host".into()),
-                    }
-                },
-                from,
-                to,
-            })
-            .collect()
+        found.extend(guessed);
     }
+
+    fn edges(&self, found: Links, kind: EdgeKind, prefix: &str, rule: &str, what: &str) -> Vec<Edge> {
+        let mut out: Vec<Edge> = found
+            .into_iter()
+            .map(|((from, to), (confidence, settings))| {
+                let (from, to) = (self.list[from].id(), self.list[to].id());
+                let reason = match (confidence, settings[0].0.as_str()) {
+                    (Confidence::High, _) => format!("a setting names the {what}'s host"),
+                    (_, "library") => "the service has its client library, and it is the only one in the workspace".into(),
+                    _ => format!("the service depends_on the {what}, but no setting names it"),
+                };
+                let config = |(k, s): &(String, Setting)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line});
+                Edge {
+                    id: format!("{prefix}:{from}->{to}"),
+                    kind,
+                    locations: settings.iter().map(|(_, s)| s.at.clone()).collect(),
+                    attrs: BTreeMap::from([("config".into(), json!(settings.iter().map(config).collect::<Vec<_>>()))]),
+                    provenance: Provenance { source: Source::Config, rule: Some(rule.into()), confidence, reason: Some(reason) },
+                    from,
+                    to,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+}
+
+const CONFIG: Infra = Infra { role: "config", product: "spring-cloud-config" };
+const EUREKA: Infra = Infra { role: "registry", product: "eureka" };
+const ZIPKIN: Infra = Infra { role: "monitoring", product: "zipkin" };
+const BOOT_ADMIN: Infra = Infra { role: "monitoring", product: "spring-boot-admin" };
+
+/// Libraries that make the application built with them a server.
+const SERVER_LIBRARIES: &[(&str, Infra)] = &[
+    ("spring-cloud-config-server", CONFIG),
+    ("spring-cloud-starter-eureka-server", EUREKA),
+    ("spring-cloud-starter-netflix-eureka-server", EUREKA),
+    ("spring-cloud-netflix-eureka-server", EUREKA),
+    ("spring-boot-admin-starter-server", BOOT_ADMIN),
+    ("spring-boot-admin-server", BOOT_ADMIN),
+    ("zipkin-server", ZIPKIN),
+    ("spring-cloud-sleuth-zipkin-stream", ZIPKIN),
+];
+
+/// Libraries that connect to a server as soon as they are there, and its product.
+const CLIENT_LIBRARIES: &[(&str, &str)] = &[
+    ("spring-cloud-starter-config", "spring-cloud-config"),
+    ("spring-cloud-config-client", "spring-cloud-config"),
+    ("spring-cloud-starter-eureka", "eureka"),
+    ("spring-cloud-starter-netflix-eureka-client", "eureka"),
+    ("spring-cloud-netflix-eureka-client", "eureka"),
+    ("spring-cloud-starter-consul-discovery", "consul"),
+    ("spring-cloud-starter-consul-config", "consul"),
+    ("spring-cloud-starter-consul-all", "consul"),
+    ("spring-cloud-starter-zookeeper-discovery", "zookeeper"),
+    ("spring-cloud-starter-alibaba-nacos-discovery", "nacos"),
+    ("spring-cloud-starter-alibaba-nacos-config", "nacos"),
+    ("spring-boot-admin-starter-client", "spring-boot-admin"),
+    ("spring-cloud-starter-zipkin", "zipkin"),
+    ("spring-cloud-sleuth-zipkin", "zipkin"),
+    ("zipkin-reporter-brave", "zipkin"),
+    ("opentelemetry-exporter-zipkin", "zipkin"),
+    ("spring-boot-starter-amqp", "rabbitmq"),
+    ("spring-cloud-starter-bus-amqp", "rabbitmq"),
+    ("spring-cloud-starter-stream-rabbit", "rabbitmq"),
+    ("spring-cloud-stream-binder-rabbit", "rabbitmq"),
+    ("spring-rabbit", "rabbitmq"),
+    ("spring-boot-starter-activemq", "activemq"),
+    ("spring-boot-starter-artemis", "activemq"),
+    ("spring-kafka", "kafka"),
+    ("spring-cloud-starter-bus-kafka", "kafka"),
+    ("spring-cloud-starter-stream-kafka", "kafka"),
+    ("spring-cloud-stream-binder-kafka", "kafka"),
+];
+
+/// Does a client library for one product talk to a server of the other?
+fn speaks(client: &str, server: &str) -> bool {
+    client == server || (client == "kafka" && server == "redpanda")
+}
+
+/// Infrastructure products, by the words their images are called by, and the
+/// role and name of each.
+const PRODUCTS: &[(&str, &str, &str)] = &[
+    ("rabbitmq", "broker", "rabbitmq"),
+    ("kafka", "broker", "kafka"),
+    ("redpanda", "broker", "redpanda"),
+    ("activemq", "broker", "activemq"),
+    ("artemis", "broker", "activemq"),
+    ("nats", "broker", "nats"),
+    ("pulsar", "broker", "pulsar"),
+    ("mosquitto", "broker", "mosquitto"),
+    ("emqx", "broker", "emqx"),
+    ("hivemq", "broker", "hivemq"),
+    ("elasticmq", "broker", "elasticmq"),
+    ("lavinmq", "broker", "lavinmq"),
+    ("eureka", "registry", "eureka"),
+    ("consul", "registry", "consul"),
+    ("nacos", "registry", "nacos"),
+    ("zookeeper", "registry", "zookeeper"),
+    ("etcd", "registry", "etcd"),
+    ("zipkin", "monitoring", "zipkin"),
+    ("jaeger", "monitoring", "jaeger"),
+    ("jaegertracing", "monitoring", "jaeger"),
+    ("prometheus", "monitoring", "prometheus"),
+    ("alertmanager", "monitoring", "alertmanager"),
+    ("pushgateway", "monitoring", "prometheus"),
+    ("grafana", "monitoring", "grafana"),
+    ("loki", "monitoring", "loki"),
+    ("promtail", "monitoring", "promtail"),
+    ("opentelemetry", "monitoring", "opentelemetry"),
+    ("otel", "monitoring", "opentelemetry"),
+    ("logstash", "monitoring", "logstash"),
+    ("kibana", "monitoring", "kibana"),
+    ("fluentd", "monitoring", "fluentd"),
+    ("filebeat", "monitoring", "filebeat"),
+    ("graylog", "monitoring", "graylog"),
+];
+
+/// The infrastructure a service runs, from its image or the image its
+/// Dockerfile builds on, else (for a compose or Helm service) its name. Every
+/// word of the name has to be the product's or say nothing (`cp-kafka`,
+/// `eureka-server`): `kafka-ui` and `kafka-consumer` are not the broker.
+fn infrastructure(s: &Service) -> Option<Infra> {
+    if datastore(s).is_some() {
+        return None;
+    }
+    const PLAIN: [&str; 18] = [
+        "server",
+        "service",
+        "broker",
+        "cp",
+        "slim",
+        "ce",
+        "native",
+        "classic",
+        "all",
+        "in",
+        "one",
+        "collector",
+        "contrib",
+        "oss",
+        "enterprise",
+        "eclipse",
+        "alpine",
+        "cluster",
+    ];
+    let read = |name: &str| {
+        let mut words = name.split(['-', '_', '.']).filter(|w| !w.is_empty() && !PLAIN.contains(w));
+        let word = words.next()?;
+        let (_, role, product) = PRODUCTS.iter().find(|(w, ..)| *w == word)?;
+        // `kafka-service` is more likely an application that uses Kafka.
+        if *role == "broker" && name.split(['-', '_', '.']).any(|w| w == "service") {
+            return None;
+        }
+        words.all(|w| PRODUCTS.iter().any(|(o, _, p)| *o == w && p == product)).then_some(Infra { role, product })
+    };
+    let config = |name: &str| matches!(name, "config-server" | "configserver" | "spring-cloud-config-server").then_some(CONFIG);
+    if let Some(image) = s.image.as_deref().or(s.from.as_deref()) {
+        let repository = repository(image);
+        let mut parts = repository.rsplit('/');
+        let name = parts.next()?;
+        // `eventuate-kafka` is Kafka when the service running it is called `kafka`.
+        let called = || read(&s.name.to_ascii_lowercase()).filter(|i| name.split(['-', '_', '.']).any(|w| w == i.product));
+        // `jaegertracing/all-in-one` is named by its publisher.
+        return read(name).or_else(|| config(name)).or_else(called).or_else(|| read(parts.next().filter(|_| name == "all-in-one")?));
+    }
+    matches!(s.source, "compose" | "helm").then(|| read(&s.name.to_ascii_lowercase())).flatten()
+}
+
+/// Hosts a setting names, read more freely than for databases: each of a
+/// comma-separated list of `host:port`, whatever the variable is called, and the
+/// config server's name in the registry. A gateway's route to a service is not
+/// a use of it.
+fn infra_hosts_in(key: &str, value: &str) -> Hosts {
+    // `ZUUL_ROUTES_…` sets the same property as `zuul.routes.…`.
+    let name = key.replace(['-', '_', '.'], "").to_ascii_lowercase();
+    if name.starts_with("zuulroutes") || name.starts_with("springcloudgateway") {
+        return Vec::new();
+    }
+    if name == "springcloudconfigdiscoveryserviceid" {
+        return vec![(value.to_ascii_lowercase(), None)];
+    }
+    let mut out = hosts_in(key, value);
+    for part in value.split(',').map(str::trim) {
+        if let Some((host, port)) = part.rsplit_once(':')
+            && let Ok(port) = port.parse::<u16>()
+            && !host.is_empty()
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            let found = (host.to_ascii_lowercase(), Some(port));
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+    }
+    out
 }
 
 /// Database engines, by a word their image (or service name) carries.
@@ -1042,7 +1312,7 @@ fn datastore(s: &Service) -> Option<&'static str> {
 /// Hosts a setting names: every `scheme://[user@]host[:port]`, a libpq
 /// `host=…`, or the whole value when it is a bare host in a variable whose
 /// name says it holds one (`DB_HOST`, `REDIS_ADDR`, `spring.redis.host`).
-fn hosts_in(key: &str, value: &str) -> Vec<(String, Option<u16>)> {
+fn hosts_in(key: &str, value: &str) -> Hosts {
     let mut out = Vec::new();
     let host_port = |text: &str| {
         let end = text.find(['/', '?', ',', ';', ' ', '"', '\'']).unwrap_or(text.len());
@@ -1071,28 +1341,113 @@ fn hosts_in(key: &str, value: &str) -> Vec<(String, Option<u16>)> {
     out
 }
 
-/// A connection string with its password hidden: `user:secret@host` -> `user:***@host`.
+/// A setting with its secrets hidden: `user:secret@host` -> `user:***@host`,
+/// `token@host` after a scheme -> `***@host`, wherever they are in the value, and
+/// the values of `password=`, `token=` and the like. In doubt it hides too much.
+/// Only secrets a URL may not hold unescaped can show in part: `/`, `?`, `;` or a
+/// space right after digits (`user:1/x@host`), or any of these or a `,` after an `@`.
 fn redact(value: &str) -> String {
+    // No address is this long, and reading one takes time that grows with its square.
+    if value.len() > 8192 {
+        return "***".into();
+    }
     let mut out = String::new();
-    let mut rest = value;
-    while let Some(i) = rest.find("://") {
-        out.push_str(&rest[..i + 3]);
-        rest = &rest[i + 3..];
-        let end = rest.find(['/', '?', ' ']).unwrap_or(rest.len());
-        if let Some(at) = rest[..end].rfind('@')
-            && let Some(colon) = rest[..at].find(':')
-        {
-            out.push_str(&rest[..colon + 1]);
+    for (i, part) in value.split("://").enumerate() {
+        if i > 0 {
+            out.push_str("://");
+        }
+        hide_userinfo(part, i > 0, &mut out);
+    }
+    hide_parameters(&out)
+}
+
+/// Hide the credentials of each address in `rest`, a list like
+/// `user:secret@host:1/path,host:2`. After a scheme (`url`) a lone name before
+/// the `@` is a token.
+fn hide_userinfo(mut rest: &str, mut url: bool, out: &mut String) {
+    let quote = |c: char| c.is_whitespace() || matches!(c, '"' | '\'');
+    let ends = |c: char| quote(c) || matches!(c, ',' | ';');
+    let host_ends = |c: char| ends(c) || matches!(c, '/' | '?');
+    // Up to the end of an address, its separator included.
+    let upto = |text: &str, from: usize| text[from..].char_indices().find(|(_, c)| ends(*c)).map_or(text.len(), |(i, c)| from + i + c.len_utf8());
+    while !rest.is_empty() {
+        let host = &rest[..rest.find(host_ends).unwrap_or(rest.len())];
+        let end = upto(rest, host.len());
+        // `host` or `host:port`. A secret may hold a comma, though: then an `@` with no user follows.
+        let next = &rest[end..upto(rest, end)];
+        let split = (url || host.contains(':')) && rest[..end].ends_with(',') && next.split_once('@').is_some_and(|(user, _)| !user.contains(':'));
+        let port = host.split_once(':').is_none_or(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        if split || !port || host.contains('@') {
+            let within = if url { rest } else { &rest[..rest.find(quote).unwrap_or(rest.len())] };
+            // The last `@` before the host, as a secret may hold one too.
+            let at = within.match_indices('@').map(|(i, _)| i).find(|i| {
+                let after = &within[i + 1..];
+                !after[..after.find(host_ends).unwrap_or(after.len())].contains('@')
+            });
+            if let Some(at) = at {
+                match rest[..at].find(':') {
+                    Some(colon) => {
+                        out.push_str(&rest[..colon + 1]);
+                        out.push_str("***");
+                    }
+                    None if url => out.push_str("***"),
+                    None => out.push_str(&rest[..at]),
+                }
+                let done = upto(rest, at);
+                out.push_str(&rest[at..done]);
+                url &= rest[..done].ends_with(',');
+                rest = &rest[done..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..end]);
+        url &= rest[..end].ends_with(',');
+        rest = &rest[end..];
+    }
+}
+
+/// Hide the values of secret parameters: `password=x`, `sasl.token = "x"`, and
+/// in JSON `"password": "x"`.
+fn hide_parameters(text: &str) -> String {
+    const SECRET: [&str; 10] = ["password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key", "api-key", "accesskey"];
+    // ASCII only, so the indices are the same in both.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut last = 0;
+    for (i, sign) in lower.match_indices(['=', ':']) {
+        if i < last {
+            continue;
+        }
+        let before = lower[..i].trim_end();
+        let quoted = before.ends_with(['"', '\'']);
+        let name = before.trim_end_matches(['"', '\'']);
+        if (sign == ":" && !quoted) || !SECRET.iter().any(|w| name.ends_with(w)) {
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let value = rest.trim_start();
+        let start = i + 1 + rest.len() - value.len();
+        let (start, end) = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let mut escaped = false;
+                let close = value[1..].char_indices().find(|(_, c)| {
+                    let found = *c == q && !escaped;
+                    escaped = *c == '\\' && !escaped;
+                    found
+                });
+                (start + 1, close.map_or(text.len(), |(e, _)| start + 1 + e))
+            }
+            _ if sign == ":" => (start, value.find([',', '}']).map_or(text.len(), |e| start + e)),
+            // Anything else may be part of the secret.
+            _ => (start, value.find([' ', ';', '&']).map_or(text.len(), |e| start + e)),
+        };
+        if end > start {
+            out.push_str(&text[last..start]);
             out.push_str("***");
-            rest = &rest[at..];
+            last = end;
         }
     }
-    out.push_str(rest);
-    // `password=…` in a key-value connection string.
-    if let Some(i) = out.to_ascii_lowercase().find("password=") {
-        let end = out[i..].find([' ', ';', '&']).map_or(out.len(), |e| i + e);
-        out.replace_range(i + 9..end, "***");
-    }
+    out.push_str(&text[last..]);
     out
 }
 
@@ -1259,7 +1614,70 @@ services:
         assert!(hosts_in("GREETING", "hello world").is_empty());
         assert_eq!(redact("mongodb://u:p@a,b/x"), "mongodb://u:***@a,b/x");
         assert_eq!(redact("Server=db;User=sa;Password=Secret1;"), "Server=db;User=sa;Password=***;");
-        assert_eq!(redact("http://svc/x"), "http://svc/x");
+        for (value, want) in [
+            ("http://svc/x", "http://svc/x"),
+            ("kafka:9092,other:9092", "kafka:9092,other:9092"),
+            ("http://a:8080/x?y=me@home", "http://a:8080/x?y=me@home"),
+            ("app:hunter2@rabbit:5672,app:hunter2@rabbit2:5672", "app:***@rabbit:5672,app:***@rabbit2:5672"),
+            ("nats://s3cr3t@nats:4222,nats://s3cr3t@nats2:4222", "nats://***@nats:4222,nats://***@nats2:4222"),
+            ("amqp://app:pa/ss@rabbit/shop", "amqp://app:***@rabbit/shop"),
+            ("rabbit:5672?pwd=x&ssl=true&token=y", "rabbit:5672?pwd=***&ssl=true&token=***"),
+            ("Login required username=\"u\" password=\"a b\";", "Login required username=\"u\" password=\"***\";"),
+            ("Password=é;Host=db;password = z", "Password=***;Host=db;password = ***"),
+            ("{\"host\": \"mq\", \"password\": \"x,\\\"y\", \"pin\": 1}", "{\"host\": \"mq\", \"password\": \"***\", \"pin\": 1}"),
+            // Several addresses in one value, however they are separated.
+            ("-Da=amqp://app:one@mq:1 -Db=nats://app:two@mq2:2", "-Da=amqp://app:***@mq:1 -Db=nats://app:***@mq2:2"),
+            ("amqp://app:one@mq:1;amqp://app:two@mq:2", "amqp://app:***@mq:1;amqp://app:***@mq:2"),
+            ("amqp://mq:1/v,app:two@mq:2/v,app:three@mq", "amqp://mq:1/v,app:***@mq:2/v,app:***@mq"),
+            // Secrets with separators in them.
+            ("amqp://app:x,tail@mq:1,amqp://mq:2", "amqp://app:***@mq:1,amqp://mq:2"),
+            ("amqp://app:12,tail@mq:1", "amqp://app:***@mq:1"),
+            ("nats://to,ken@mq:1", "nats://***@mq:1"),
+            ("amqp://app:p@ss@mq:1", "amqp://app:***@mq:1"),
+            ("amqp://app:a b;c@mq:1", "amqp://app:***@mq:1"),
+            ("app:x,tail@mq:1", "app:***@mq:1"),
+            ("jdbc:oracle:thin:scott/tiger@db:1521", "jdbc:***@db:1521"),
+            ("mq:1?password=abc,tail", "mq:1?password=***"),
+            ("host=mq password=abc'tail x=1", "host=mq password=*** x=1"),
+            // Nothing to hide.
+            ("ops@example.com", "ops@example.com"),
+            ("jdbc:postgresql://db:5432/orders?ssl=true", "jdbc:postgresql://db:5432/orders?ssl=true"),
+            ("PLAINTEXT://kafka:9092,HOST://localhost:29092", "PLAINTEXT://kafka:9092,HOST://localhost:29092"),
+            ("-Xmx1g -Dzone=http://eureka:8761/eureka/", "-Xmx1g -Dzone=http://eureka:8761/eureka/"),
+        ] {
+            assert_eq!(redact(value), want);
+        }
+    }
+
+    #[test]
+    fn no_part_of_a_secret_is_shown() {
+        let plain = [
+            "LEAK", "a,LEAK", "a;LEAK", "a@LEAK", "a:LEAK", "a/LEAK", "a?LEAK", "a#LEAK", "1#LEAK", "a@b#LEAK", "é%LEAK", "1,LEAK", "a}LEAK",
+            "a=LEAK", "//LEAK",
+        ];
+        let spaced = ["a LEAK", "a'LEAK", "a\"LEAK", "a, LEAK"];
+        let urls = [
+            "amqp://app:{}@mq:5672",
+            "amqp://app:{}@mq/shop?x=1",
+            "amqp://mq:1,app:{}@mq2:2",
+            "amqp://app:{}@mq:1,app:{}@mq2:2",
+            "amqp://app:{}@mq:1;amqp://app:{}@mq2:2",
+            "-Da=http://a:1/x -Db=amqp://app:{}@mq -Dc=amqp://:{}@mq",
+        ];
+        let bare = ["app:{}@mq:5672", "app:{}@mq:5672,app:{}@mq2"];
+        let check = |template: &str, secret: &str| {
+            let shown = redact(&template.replace("{}", secret));
+            assert!(!shown.contains("LEAK") && shown.contains("mq"), "{template} with {secret}: {shown}");
+        };
+        for secret in plain {
+            urls.iter().chain(&bare).for_each(|t| check(t, secret));
+        }
+        for secret in spaced {
+            urls.iter().for_each(|t| check(t, secret));
+        }
+        for secret in ["LEAK", "a,LEAK", "a'LEAK", "a\"LEAK", "a}LEAK", "a@LEAK", "a:LEAK", "a=LEAK"] {
+            ["mq:1?password={}", "host=mq;Password={};x=1", "amqp://mq?token={}&x=1", "host=mq api_key = {}"].iter().for_each(|t| check(t, secret));
+        }
     }
 
     #[test]
@@ -1426,6 +1844,173 @@ services:
         assert!(s.list[0].props.keys().all(|k| k.starts_with("spring.cloud")), "the server does not read what it serves");
         let links: Vec<(String, String)> = s.persists().into_iter().map(|e| (e.from, e.to)).collect();
         assert_eq!(links, [("service:orders".to_string(), "service:mongo".to_string())]);
+    }
+
+    /// `from -> to (confidence): variables` of every `uses` edge.
+    fn uses(s: &Services) -> Vec<String> {
+        let short = |id: &str| id.trim_start_matches("service:").to_string();
+        s.uses()
+            .iter()
+            .map(|e| {
+                let vars: Vec<&str> = e.attrs["config"].as_array().unwrap().iter().map(|c| c["variable"].as_str().unwrap()).collect();
+                format!("{} -> {} ({:?}): {}", short(&e.from), short(&e.to), e.provenance.confidence, vars.join(", "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn images_say_what_infrastructure_a_service_is() {
+        let of = |image: &str| {
+            let s = discover(&files(&[("docker-compose.yml", &format!("services:\n  x:\n    image: {image}\n"))]));
+            s.infra.get(&0).map(|i| format!("{} {}", i.role, i.product))
+        };
+        for (image, want) in [
+            ("rabbitmq:3-management", "broker rabbitmq"),
+            ("confluentinc/cp-kafka:7.5.0", "broker kafka"),
+            ("apache/activemq-artemis", "broker activemq"),
+            ("hashicorp/consul:1.18", "registry consul"),
+            ("shop/eureka-server", "registry eureka"),
+            ("shop/config-server", "config spring-cloud-config"),
+            ("jaegertracing/all-in-one:1.57", "monitoring jaeger"),
+            ("otel/opentelemetry-collector-contrib", "monitoring opentelemetry"),
+            ("prom/prometheus", "monitoring prometheus"),
+        ] {
+            assert_eq!(of(image).as_deref(), Some(want), "{image}");
+        }
+        let s = discover(&files(&[("docker-compose.yml", "services:\n  kafka:\n    image: vendor/eventuate-kafka\n")]));
+        assert_eq!(s.infra[&0].product, "kafka");
+        // Tools for it and applications named after it are not it; a database stays one.
+        for image in [
+            "provectuslabs/kafka-ui",
+            "confluentinc/cp-kafka-connect",
+            "shop/kafka-consumer",
+            "shop/kafka-service",
+            "prom/node-exporter",
+            "elasticsearch:8",
+            "nginx",
+        ] {
+            assert_eq!(of(image), None, "{image}");
+        }
+    }
+
+    #[test]
+    fn services_use_the_infrastructure_their_settings_name() {
+        let compose = r#"
+services:
+  orders:
+    build: ./orders
+    environment:
+      KAFKA_BROKERS: kafka:9092,other:9092
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      AMQP_URL: amqp://app:hunter2@rabbit:5672/shop
+  worker:
+    build: ./worker
+    depends_on: [kafka]
+    links: ["rabbit:queue", kafka]
+  edge:
+    build: ./edge
+    environment:
+      SPRING_CLOUD_GATEWAY_ROUTES_0_URI: http://jaeger:16686
+  kafka:
+    image: apache/kafka
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  zookeeper:
+    image: zookeeper
+  rabbit:
+    image: rabbitmq
+  jaeger:
+    image: jaegertracing/all-in-one
+"#;
+        let s = discover(&files(&[
+            ("docker-compose.yml", compose),
+            // A route to it, not a use of it.
+            ("edge/src/main/resources/application.yml", "zuul.routes.traces.url: http://jaeger:16686\n"),
+        ]));
+        assert_eq!(
+            uses(&s),
+            [
+                "kafka -> zookeeper (High): KAFKA_ZOOKEEPER_CONNECT",
+                "orders -> jaeger (High): OTEL_EXPORTER_OTLP_ENDPOINT",
+                "orders -> kafka (High): KAFKA_BROKERS",
+                "orders -> rabbit (High): AMQP_URL",
+                "worker -> kafka (Medium): depends_on",
+                "worker -> rabbit (Medium): depends_on",
+            ]
+        );
+        let amqp = s.uses().into_iter().find(|e| e.to == "service:rabbit").unwrap();
+        assert_eq!(amqp.attrs["config"][0]["value"], "amqp://app:***@rabbit:5672/shop");
+        assert!(s.persists().is_empty());
+    }
+
+    #[test]
+    fn a_build_file_says_which_server_and_which_client_a_service_is() {
+        let pom = |artifacts: &[&str]| {
+            let of = |a: &&str| format!("<dependency>\n<artifactId>{a}</artifactId>\n</dependency>\n");
+            format!("<project><dependencies>\n{}</dependencies></project>", artifacts.iter().map(of).collect::<String>())
+        };
+        let config = pom(&["spring-cloud-config-server"]);
+        let eureka = pom(&["spring-cloud-starter-netflix-eureka-server", "spring-cloud-starter-config"]);
+        let orders = pom(&["spring-cloud-starter-config", "spring-cloud-starter-netflix-eureka-client", "spring-cloud-starter-bus-amqp"]);
+        let users = "dependencies {\n  // implementation 'x:spring-cloud-starter-config'\n  implementation(\"x:spring-cloud-starter-netflix-eureka-client:1\")\n}\n";
+        let mut list = vec![
+            ("docker-compose.yml", "services:\n  rabbit:\n    image: rabbitmq\n"),
+            ("config/pom.xml", config.as_str()),
+            ("config/src/main/resources/application.yml", "spring.cloud.config.server.native.search-locations: classpath:/shared\n"),
+            ("config/src/main/resources/shared/application.yml", "spring.rabbitmq.host: rabbit\n"),
+            ("registry/pom.xml", eureka.as_str()),
+            ("registry/src/main/resources/application.yml", "server.port: 8761\n"),
+            ("orders/pom.xml", orders.as_str()),
+            ("orders/src/main/resources/application.yml", "eureka.client.serviceUrl.defaultZone: http://localhost:8761/eureka/\n"),
+            ("users/build.gradle", users),
+            // Handed the broker's host like all of them, with no library that reads it.
+            ("users/src/main/resources/application.yml", "a: b\n"),
+        ];
+        let s = discover(&files(&list));
+        assert_eq!(
+            uses(&s),
+            [
+                "orders -> config (Medium): library",
+                "orders -> rabbit (High): spring.rabbitmq.host",
+                "orders -> registry (High): eureka.client.serviceUrl.defaultZone",
+                "registry -> config (Medium): library",
+                "users -> registry (Medium): library",
+            ]
+        );
+        let library = s.uses().into_iter().find(|e| e.from == "service:users").unwrap();
+        assert_eq!(library.locations, [location("users/build.gradle", 3, 1)]);
+
+        // Handed settings stand for a product without a known library, and for one
+        // whose library speaks its protocol.
+        let handed =
+            "spring.kafka.bootstrap-servers: panda:9092\nopentracing.jaeger.udp-sender.host: jaeger\nspring.activemq.broker-url: tcp://mq:61616\n";
+        let kafka = pom(&["spring-cloud-starter-config", "spring-kafka"]);
+        let found = uses(&discover(&files(&[
+            (
+                "docker-compose.yml",
+                "services:\n  panda:\n    image: redpandadata/redpanda\n  jaeger:\n    image: jaegertracing/all-in-one\n  mq:\n    image: apache/activemq-classic\n",
+            ),
+            list[1],
+            list[2],
+            ("config/src/main/resources/shared/application.yml", handed),
+            ("orders/pom.xml", kafka.as_str()),
+            ("orders/src/main/resources/application.yml", "a: b\n"),
+        ])));
+        assert_eq!(
+            found,
+            [
+                "orders -> config (Medium): library",
+                "orders -> jaeger (High): opentracing.jaeger.udp-sender.host",
+                "orders -> panda (High): spring.kafka.bootstrap-servers"
+            ]
+        );
+
+        // Turned off, or two servers it could be: no link from the library alone.
+        list[9] = ("users/src/main/resources/application.yml", "eureka.client.enabled: false\n");
+        list.push(("config2/pom.xml", config.as_str()));
+        let found = uses(&discover(&files(&list)));
+        assert!(!found.iter().any(|u| u.starts_with("users") || u.contains("-> config")), "{found:?}");
     }
 
     #[test]

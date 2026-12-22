@@ -47,8 +47,9 @@ code did to them.
   each call's client code, handler and the config that filled in its URL.
   Databases (a compose or Helm service running Postgres, MySQL, Redis, Mongo
   and the like) are drawn too, linked from the services whose settings name
-  their host, with passwords masked. A folder with services but no state
-  machines opens on its map.
+  their host, with passwords masked. Turn on Infrastructure to add the config
+  servers, service registries, message brokers and monitoring services run on. A
+  folder with services but no state machines opens on its map.
 - **Compare.** Diff the machines on any two Git refs, or a ref and your working
   tree. Added, removed and changed states and transitions are marked in place.
 - **Data shapes.** The fields of the record that holds each state.

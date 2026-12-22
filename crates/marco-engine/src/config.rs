@@ -134,6 +134,113 @@ pub(crate) fn application<'s>(stem: &'s str, known: impl Fn(&str) -> bool, profi
     parts.find(|(name, profile)| !name.is_empty() && profiles.contains(*profile)).unwrap_or((stem, ""))
 }
 
+/// Is this a Maven or Gradle build file?
+pub(crate) fn jvm_build(rel: &str) -> bool {
+    matches!(rel.rsplit('/').next(), Some("pom.xml" | "build.gradle" | "build.gradle.kts"))
+}
+
+/// Gradle code without its comments, every line kept. Quoted text is no comment
+/// (`"**/*.java"`).
+fn uncommented(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c, chars.peek()) {
+            (None, '/', Some('*')) => {
+                chars.next();
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                    if c == '\n' {
+                        out.push(c);
+                    }
+                }
+                continue;
+            }
+            (None, '/', Some('/')) => {
+                while chars.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+            (None, '"' | '\'', _) => {
+                // `"""` runs over lines, to the next `"""`.
+                let mut rest = chars.clone();
+                if rest.next() == Some(c) && rest.next() == Some(c) {
+                    let mut run = 0;
+                    out.push(c);
+                    chars.nth(1);
+                    for q in chars.by_ref() {
+                        out.push(q);
+                        run = if q == c { run + 1 } else { 0 };
+                        if run == 3 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                quote = Some(c);
+            }
+            (Some(_), '\\', Some(_)) => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            (Some(q), _, _) if c == q || c == '\n' => quote = None,
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The libraries a Maven or Gradle build file declares, by artifact name, each
+/// with its line. Commented ones, managed versions, and what
+/// tests and build plugins use are left out.
+pub(crate) fn libraries(rel: &str, text: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    if rel.ends_with("pom.xml") {
+        // Blank a region but keep its lines.
+        let mut text = text.to_string();
+        for (open, close) in
+            [("<!--", "-->"), ("<dependencyManagement>", "</dependencyManagement>"), ("<exclusions>", "</exclusions>"), ("<build>", "</build>")]
+        {
+            while let Some(i) = text.find(open) {
+                let end = text[i..].find(close).map_or(text.len(), |e| i + e + close.len());
+                let blank: String = text[i..end].chars().filter(|c| *c == '\n').collect();
+                text.replace_range(i..end, &blank);
+            }
+        }
+        for (i, _) in text.match_indices("<dependency>") {
+            let body = &text[i..text[i..].find("</dependency>").map_or(text.len(), |e| i + e)];
+            if body.contains("<scope>test</scope>") {
+                continue;
+            }
+            let Some((before, rest)) = body.split_once("<artifactId>") else { continue };
+            let Some((name, _)) = rest.split_once("</artifactId>") else { continue };
+            let line = text[..i + before.len()].matches('\n').count() + 1;
+            out.push((name.trim().to_string(), line));
+        }
+    } else if jvm_build(rel) {
+        for (n, line) in uncommented(text).lines().enumerate() {
+            let line = line.trim();
+            let word = line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+            if !matches!(word, "compile" | "implementation" | "api" | "runtime" | "runtimeOnly") {
+                continue;
+            }
+            // `implementation("group:artifact:version")`
+            let quoted = line.split(['"', '\'']).nth(1).unwrap_or_default();
+            // Not `project(":module")`.
+            if let Some(name) = quoted.split(':').nth(1).filter(|_| !quoted.starts_with(':')) {
+                out.push((name.to_string(), n + 1));
+            }
+        }
+    }
+    out
+}
+
 /// The Spring profiles a workspace uses: the usual names, and those its
 /// `application-<profile>` files are for.
 pub(crate) fn profiles<'a>(files: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
@@ -679,6 +786,25 @@ fn closing(body: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_files_declare_libraries() {
+        let pom = "<project>\n<artifactId>self</artifactId>\n<!-- <dependency><artifactId>old</artifactId></dependency>\n-->\n<dependencyManagement><dependencies><dependency><artifactId>managed</artifactId></dependency></dependencies></dependencyManagement>\n<dependencies>\n<dependency>\n<groupId>g</groupId>\n<artifactId>used</artifactId>\n<exclusions><exclusion><artifactId>left-out</artifactId></exclusion></exclusions>\n</dependency>\n<dependency><artifactId>checks</artifactId><scope>test</scope></dependency>\n</dependencies>\n<build><plugins><plugin><dependencies><dependency><artifactId>tool</artifactId></dependency></dependencies></plugin></plugins></build></project>";
+        assert_eq!(libraries("a/pom.xml", pom), [("used".to_string(), 9)]);
+        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies { exclude '**/*.x'\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n  /*\n  api 'g:six'\n  */\n  /* mq */ api 'g:seven' // it's needed\n  foo { /* off:\n  api 'g:eight'\n */ }\n  api 'g:nine'\n}";
+        assert_eq!(
+            libraries("build.gradle", gradle),
+            [("one".to_string(), 3), ("two".to_string(), 4), ("seven".to_string(), 11), ("nine".to_string(), 15)]
+        );
+        let text = "description = \"\"\"\n reads src/*\n\"\"\"\ndependencies {\n  api 'g:a'\n  api('g:b') { because '' }\n  api 'g:c'\n}";
+        let names: Vec<String> = libraries("build.gradle", text).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        // Malformed: no panic, nothing made up.
+        for text in ["<!-- <dependency>", "<dependency><artifactId>é", "<dependency>\r\n</dependency>", "<build>"] {
+            assert!(libraries("pom.xml", text).is_empty());
+        }
+        assert!(libraries("package.json", "{}").is_empty());
+    }
 
     #[test]
     fn yaml_follows_anchors_merges_and_both_styles() {

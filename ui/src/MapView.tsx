@@ -13,12 +13,13 @@ import {
   lit,
   mapDiff,
   mapPath,
+  shows,
   systemMap,
+  toggled,
   type Call,
   type MapLink,
   type MapNode,
   type MapOptions,
-  type Protocol,
   type SystemMap as Map_,
 } from "./mapgraph";
 import type { Graph, Location } from "./types";
@@ -51,10 +52,6 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
   const pick = (id: string | null) => dispatch({ type: "patch", value: { mapFocus: id === focus ? null : id } });
   const compare = s.mode === "compare";
   const fade = compare && s.fadeSame;
-  const toggle = (p: Protocol) => {
-    const hidden = options.hidden.includes(p) ? options.hidden.filter((q) => q !== p) : [...options.hidden, p];
-    setOptions({ ...options, hidden });
-  };
   const present = new Set(all.links.map((l) => l.protocol));
   const services = all.nodes.filter((n) => n.kind !== "topic").length;
   const focusName = focus ? (map.nodes.find((n) => n.id === focus)?.name ?? linkName(map, focus)) : null;
@@ -76,7 +73,14 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
         <ViewSwitch mapOnly={mapOnly} />
         <span className="views mapfilter" role="group" aria-label="Protocols">
           {PROTOCOLS.filter(([p]) => present.has(p)).map(([p, name]) => (
-            <button key={p} data-protocol={p} className={options.hidden.includes(p) ? "" : "on"} aria-pressed={!options.hidden.includes(p)} onClick={() => toggle(p)}>
+            <button
+              key={p}
+              data-protocol={p}
+              className={shows(options, p) ? "on" : ""}
+              aria-pressed={shows(options, p)}
+              title={p === "infra" ? "Links to config servers, registries, message brokers and monitoring" : undefined}
+              onClick={() => setOptions(toggled(options, p))}
+            >
               {name}
             </button>
           ))}
@@ -107,7 +111,9 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
             ? "No services were found. marco finds them in docker-compose files, Helm charts, Dockerfiles and package manifests."
             : !all.links.length
               ? `${services} services were found, but no calls between them. Calls show here once marco links a client call to another service's endpoint.`
-              : "Nothing matches the filters."}
+              : !options.infra && all.links.every((l) => l.protocol === "infra")
+                ? "The only links found are to infrastructure. Turn on Infrastructure to see them."
+                : "Nothing matches the filters."}
         </div>
       )}
       <svg ref={svg} className="world" {...handlers} onClick={() => !moved.current && focus && pick(null)}>
@@ -121,14 +127,15 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
         <g ref={world}>
           {L.rest !== null && (
             <text className="maprest" x={40} y={L.rest - 10}>
-              No links found
+              {!options.infra && all.links.some((l) => l.protocol === "infra") ? "No links found, except to infrastructure" : "No links found"}
             </text>
           )}
           {map.links.map((l) => {
             const a = L.placed.get(l.from),
               b = L.placed.get(l.to);
             if (!a || !b) return null;
-            const p = mapPath(a, b);
+            const twin = l.protocol === "infra" && map.links.some((o) => o !== l && o.from === l.from && o.to === l.to);
+            const p = mapPath(a, b, twin ? 10 : 0);
             const isOn = on?.links.has(l.key) ?? false;
             const dim = on ? !isOn : fade && !l.diff;
             const marker = compare && l.diff ? l.diff : isOn ? "on" : "n";
@@ -142,7 +149,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
                   if (!moved.current) pick(l.key);
                 }}
               >
-                <title>{`${linkName(map, l.key)}: ${count(l.calls.length, l.protocol === "data")}, ${l.confidence} confidence`}</title>
+                <title>{`${linkName(map, l.key)}: ${count(l.calls.length, isSetting(l))}, ${l.confidence} confidence`}</title>
                 <path className="hit" d={p.d} />
                 <path d={p.d} markerEnd={`url(#ma-${marker})`} />
                 <text x={p.x} y={p.y} textAnchor="middle">
@@ -188,9 +195,12 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
   );
 });
 
+const isSetting = (l: MapLink) => l.protocol === "data" || l.protocol === "infra";
 function count(n: number, setting = false) {
   return setting ? (n === 1 ? "1 setting" : `${n} settings`) : n === 1 ? "1 call" : `${n} calls`;
 }
+const ROLES: Record<string, string> = { config: "config server", registry: "service registry", broker: "message broker", monitoring: "monitoring" };
+const roleText = (n: MapNode) => (n.role ? `${ROLES[n.role] ?? n.role}${n.product ? ` (${n.product})` : ""}` : "service");
 /** Half the height of a database's lid. */
 const LID = 6;
 /** A cylinder: a box whose top and bottom are half-ellipses. */
@@ -202,11 +212,12 @@ function cylinder(x: number, y: number, w: number) {
 function kindText(n: MapNode) {
   if (n.kind === "topic") return "topic";
   if (n.kind === "datastore") return `database (${n.engine})${n.source ? `, from ${n.source}` : ""}`;
-  return `service${n.source ? `, from ${n.source}` : ""}`;
+  return `${roleText(n)}${n.source ? `, from ${n.source}` : ""}`;
 }
 function subtitle(n: MapNode) {
   if (n.kind === "topic") return "topic";
   if (n.kind === "datastore") return n.engine ?? "database";
+  if (n.role && !n.endpoints.length && !n.unlinked.length) return ROLES[n.role] ?? n.role;
   const parts = [n.endpoints.length === 1 ? "1 endpoint" : `${n.endpoints.length} endpoints`];
   if (n.unlinked.length) parts.push(`${n.unlinked.length} unlinked`);
   return parts.join(" · ");
@@ -238,7 +249,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
     <button key={l.key} className={`it leave ${s.mode === "compare" ? (l.diff ?? "") : ""}`} data-link={l.key} onClick={() => pick(l.key)}>
       <i className={"cdot " + l.confidence} />
       <span className="sp-state">{name(other)}</span>
-      <small>{count(l.calls.length, l.protocol === "data")}</small>
+      <small>{count(l.calls.length, isSetting(l))}</small>
     </button>
   );
   return (
@@ -261,7 +272,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
           <>
             <div className="head">
               <div className="kicker">
-                {{ event: "events", http: "HTTP calls", data: "keeps data in", other: "calls" }[link.protocol]}
+                {{ event: "events", http: "HTTP calls", data: "keeps data in", other: "calls", infra: "runs on" }[link.protocol]}
               </div>
               <h2>
                 <button className="nm" onClick={() => pick(link.from)}>
@@ -277,18 +288,12 @@ export function MapInspector({ graph }: { graph: Graph }) {
                   <i className={"cdot " + link.confidence} />
                   {link.confidence} confidence
                 </span>
-                <span>{count(link.calls.length, link.protocol === "data")}</span>
+                <span>{count(link.calls.length, isSetting(link))}</span>
               </div>
-              {link.protocol === "data" && (
-                <p className="reason">
-                  {link.confidence === "high"
-                    ? "These settings name the database's host."
-                    : "The service depends_on the database in compose, but no setting marco reads names it."}
-                </p>
-              )}
+              {isSetting(link) && <p className="reason">{settingReason(link)}</p>}
             </div>
             <h4>
-              {link.protocol === "data" ? "Settings" : "Calls"}
+              {isSetting(link) ? "Settings" : "Calls"}
               <span className="n">{link.calls.length}</span>
             </h4>
             {link.calls.map((c, i) => (
@@ -320,12 +325,20 @@ export function MapInspector({ graph }: { graph: Graph }) {
               </>
             )}
             <h4>
-              {node.kind === "datastore" ? "Used by" : "Called by"}
+              {node.kind === "datastore" || node.role ? "Used by" : "Called by"}
               <span className="n">{map.links.filter((l) => l.to === node.id).length}</span>
             </h4>
             {map.links.filter((l) => l.to === node.id).map((l) => linkRow(l, l.from))}
             {!map.links.some((l) => l.to === node.id) && (
-              <div className="none">{node.kind === "datastore" ? "No service's settings name it." : "No other service calls it."}</div>
+              <div className="none">
+                {node.kind === "datastore"
+                  ? "No service's settings name it."
+                  : all.links.some((l) => l.to === node.id && l.protocol === "infra") && !s.mapFilters.infra
+                    ? "Turn on Infrastructure to see the services that use it."
+                    : node.role
+                      ? "No service was found to use it."
+                      : "No other service calls it."}
+              </div>
             )}
             {node.kind !== "topic" && node.endpoints.length + node.unlinked.length > 0 && (
               <>
@@ -357,13 +370,15 @@ export function MapInspector({ graph }: { graph: Graph }) {
               <div className="facts">
                 <span>{all.nodes.filter((n) => n.kind === "service").length} services</span>
                 {all.nodes.some((n) => n.kind === "datastore") && <span>{all.nodes.filter((n) => n.kind === "datastore").length} databases</span>}
-                <span>{all.links.length} links</span>
+                <span>{all.links.filter((l) => l.protocol !== "infra").length} links</span>
+                {all.links.some((l) => l.protocol === "infra") && <span>{all.links.filter((l) => l.protocol === "infra").length} to infrastructure</span>}
                 {all.nodes.some((n) => n.kind === "topic") && <span>{all.nodes.filter((n) => n.kind === "topic").length} topics</span>}
               </div>
               <p className="reason">
                 Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one service's code
                 that marco matched to an endpoint another service serves, often through the URLs its deployment config sets. A
-                database is a service whose image is one, linked from the services whose settings name its host.
+                database is a service whose image is one, linked from the services whose settings name its host. Links to
+                config servers, registries, message brokers and monitoring are off until you turn on Infrastructure.
               </p>
             </div>
             <h4>
@@ -375,7 +390,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
                 <button key={l.key} className={`it leave ${s.mode === "compare" ? (l.diff ?? "") : ""}`} data-link={l.key} onClick={() => pick(l.key)}>
                   <i className={"cdot " + l.confidence} />
                   <span className="n">{linkName(map, l.key)}</span>
-                  <small>{count(l.calls.length, l.protocol === "data")}</small>
+                  <small>{count(l.calls.length, isSetting(l))}</small>
                 </button>
               ))}
             {!map.links.length && <div className="none">No calls between services were found.</div>}
@@ -384,6 +399,15 @@ export function MapInspector({ graph }: { graph: Graph }) {
       </div>
     </>
   );
+}
+
+/** Why marco drew a link that comes from settings. */
+function settingReason(l: MapLink) {
+  const what = l.protocol === "data" ? "database" : "infrastructure";
+  if (l.confidence === "high") return `These settings name the ${what}'s host.`;
+  if (l.calls.some((c) => c.endpoint.name === "library"))
+    return "Its build file has the client library, and only one service in the workspace is a server for it. No setting marco reads names it.";
+  return `The service depends_on the ${what} in compose, but no setting marco reads names it.`;
 }
 
 const base = (file: string) => file.slice(file.lastIndexOf("/") + 1);

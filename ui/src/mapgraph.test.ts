@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { DEFAULT_OPTIONS, filterMap, layoutMap, lit, mapDiff, mapPath, systemMap, MAP_NODE_H } from "./mapgraph";
+import { DEFAULT_OPTIONS, filterMap, layoutMap, lit, mapDiff, mapPath, shows, systemMap, toggled, MAP_NODE_H } from "./mapgraph";
 import type { Graph } from "./types";
 
 const high = { source: "config" as const, confidence: "high" as const };
@@ -186,6 +186,41 @@ it("links a service to the database its settings name, one call per setting", ()
   const L = layoutMap(filterMap(map, DEFAULT_OPTIONS));
   expect(L.placed.get("service:postgres")!.x).toBeGreaterThan(L.placed.get("service:orders")!.x);
   expect(filterMap(map, { ...DEFAULT_OPTIONS, hidden: ["data"] }).nodes.some((n) => n.id === "service:postgres")).toBe(false);
+});
+
+it("draws infrastructure only when asked, apart from the calls between the same services", () => {
+  const setting = (variable: string) => ({ config: [{ variable, value: "http://users:9411", file: "docker-compose.yml", line: 12 }] });
+  const g = graph([
+    edge("uses", "service:orders", "service:users", "high", setting("ZIPKIN_URL")),
+    edge("uses", "service:billing", "service:users", "high", setting("ZIPKIN_URL")),
+  ]);
+  g.nodes = g.nodes.map((n) => (n.id === "service:users" ? { ...n, attrs: { ...n.attrs, infrastructure: "monitoring", product: "zipkin" } } : n));
+  const map = systemMap(g);
+  const users = map.nodes.find((n) => n.id === "service:users")!;
+  expect([users.kind, users.role, users.product]).toEqual(["service", "monitoring", "zipkin"]);
+  // Off by default, also for options saved before the layer existed; the HTTP call stays.
+  const drawn = (o: typeof DEFAULT_OPTIONS) => filterMap(map, o).links.filter((l) => l.to === "service:users").map((l) => [l.from, l.protocol]);
+  expect(drawn(DEFAULT_OPTIONS)).toEqual([["service:orders", "http"]]);
+  expect(drawn({ hidden: [], sureOnly: false, isolated: false })).toEqual([["service:orders", "http"]]);
+  // Infrastructure in use is not among the services without links.
+  const only = { ...map, links: map.links.filter((l) => l.protocol === "infra") };
+  const off = filterMap(only, { ...DEFAULT_OPTIONS, isolated: true });
+  expect(off.nodes.map((n) => n.name)).toEqual(["billing", "orders", "postgres", "web"]);
+  expect(filterMap(only, DEFAULT_OPTIONS).hidden).toBe(4);
+  const on = toggled(DEFAULT_OPTIONS, "infra");
+  expect(shows(on, "infra")).toBe(true);
+  expect(drawn(on)).toEqual([
+    ["service:billing", "infra"],
+    ["service:orders", "http"],
+    ["service:orders", "infra"],
+  ]);
+  expect(toggled(on, "infra")).toEqual(DEFAULT_OPTIONS);
+  expect(toggled(DEFAULT_OPTIONS, "http").hidden).toEqual(["http"]);
+  // Each of the two links between one pair can be picked, and is drawn apart.
+  expect([...lit(map, "service:orders=>service:users")!.nodes]).toEqual(["service:orders", "service:users"]);
+  const L = layoutMap(filterMap(map, on));
+  const [a, b] = [L.placed.get("service:orders")!, L.placed.get("service:users")!];
+  expect(mapPath(a, b, 10).d).not.toBe(mapPath(a, b).d);
 });
 
 it("lights a picked service with its links and neighbours, or a picked link with its ends", () => {
