@@ -29,6 +29,7 @@ pub use source::reads;
 mod kotlin;
 mod sql;
 mod syntax;
+mod topics;
 mod types;
 mod ui;
 mod writes;
@@ -154,6 +155,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     let services = services::discover(&ws.configs);
     links::split_shared_routes(&mut graph, &mut routes, &services);
     links::link_http_calls(&mut graph, &routes, &services);
+    topics::resolve(&mut graph, &services);
     services.append(&mut graph);
     links::mirrors(&mut graph, &domains);
     lap("graph");

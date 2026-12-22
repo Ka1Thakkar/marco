@@ -5330,3 +5330,137 @@ class Images(private val client: HttpClient, private val imagesUrl: String) {
         g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn python_messaging_links_producers_to_consumers_across_services() {
+    let compose = r#"
+services:
+  orders:
+    build: ./orders
+    environment:
+      JOBS_QUEUE_URL: https://sqs.eu-west-1.amazonaws.com/123/jobs
+  shipping:
+    build: ./shipping
+    environment:
+      ORDERS_TOPIC: order-events
+  worker:
+    build: ./worker
+    environment:
+      QUEUE_URL: https://sqs.eu-west-1.amazonaws.com/123/jobs
+"#;
+    let settings = r#"
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    orders_topic: str = "order-events"
+
+settings = Settings()
+"#;
+    let bus = r#"
+from aiokafka import AIOKafkaProducer
+
+class Bus:
+    def __init__(self):
+        self.producer = AIOKafkaProducer(bootstrap_servers="kafka:9092")
+
+    async def publish(self, topic: str, payload: dict):
+        await self.producer.send_and_wait(topic, payload)
+
+    async def notify(self, websocket, text):
+        await websocket.send(text)
+
+bus = Bus()
+"#;
+    let service = r#"
+import boto3
+import redis
+from .bus import bus
+from .settings import settings
+
+sqs = boto3.client("sqs")
+r = redis.Redis()
+
+async def place(order):
+    await bus.publish(settings.orders_topic, {"id": order.id})
+    r.xadd("audit", {"order": order.id})
+    r.publish("cache-invalidate", order.id)
+    url = sqs.get_queue_url(QueueName="jobs")["QueueUrl"]
+    sqs.send_message(QueueUrl=url, MessageBody="x")
+"#;
+    let consumer = r#"
+import os
+from aiokafka import AIOKafkaConsumer
+
+class OrderEvents:
+    def __init__(self):
+        self.consumer = AIOKafkaConsumer(os.environ["ORDERS_TOPIC"], bootstrap_servers="kafka:9092")
+
+    async def run(self):
+        async for msg in self.consumer:
+            print(msg)
+"#;
+    let audit = r#"
+import redis
+
+r = redis.Redis()
+
+def read_audit():
+    r.xreadgroup("g", "c", {"audit": ">"})
+
+def listen():
+    p = r.pubsub()
+    p.subscribe("cache-invalidate")
+"#;
+    let worker = r#"
+import os
+import boto3
+
+sqs = boto3.resource("sqs")
+
+def drain():
+    queue = sqs.Queue(os.getenv("QUEUE_URL"))
+    for m in queue.receive_messages():
+        m.delete()
+"#;
+    let g = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("orders/app/settings.py", settings),
+            ("orders/app/bus.py", bus),
+            ("orders/app/service.py", service),
+            ("orders/app/handlers.py", "def shipped(event, publish):\n    publish(\"order-shipped\", event)\n"),
+            ("shipping/events.py", consumer),
+            ("shipping/audit.py", audit),
+            ("worker/jobs.py", worker),
+        ],
+        &[],
+    )
+    .unwrap();
+    let all = edges(&g, marco_graph::EdgeKind::Requests);
+    let request = |to: &str| {
+        g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.to == to).unwrap_or_else(|| panic!("nothing requests {to}: {all:#?}"))
+    };
+    let serves = |from: &str, to: &str| g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Serves && e.from == from && e.to == to);
+    // A Kafka topic named by a settings field (whose default the compose file does
+    // not override for orders) and passed through a wrapper; the consumer's own
+    // service sets it through the environment.
+    let kafka = request("endpoint:topic:order-events");
+    assert_eq!(kafka.from, "fn:orders/app/service.py:place");
+    assert_eq!(kafka.provenance.confidence, Confidence::Medium, "{kafka:?}");
+    assert!(serves("endpoint:topic:order-events", "fn:shipping/events.py:OrderEvents.run"), "a consumer made in __init__ is read in run");
+    let consumed = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Serves && e.from == "endpoint:topic:order-events").unwrap();
+    assert_eq!(consumed.attrs["config"][0]["variable"], json!("ORDERS_TOPIC"));
+    // Redis streams and pub/sub keep their own names.
+    assert_eq!(request("endpoint:topic:redis-stream:audit").from, "fn:orders/app/service.py:place");
+    assert!(serves("endpoint:topic:redis-stream:audit", "fn:shipping/audit.py:read_audit"));
+    assert_eq!(request("endpoint:topic:redis-channel:cache-invalidate").from, "fn:orders/app/service.py:place");
+    assert!(serves("endpoint:topic:redis-channel:cache-invalidate", "fn:shipping/audit.py:listen"));
+    // An SQS queue by name on one side and by URL from the environment on the other.
+    assert_eq!(request("endpoint:topic:jobs").provenance.confidence, Confidence::High);
+    assert!(serves("endpoint:topic:jobs", "fn:worker/jobs.py:drain"), "{:#?}", edges(&g, marco_graph::EdgeKind::Serves));
+    // A sender handed in as a parameter of its name: the bound `bus.publish`.
+    let injected = request("endpoint:topic:order-shipped");
+    assert_eq!((injected.from.as_str(), injected.provenance.confidence), ("fn:orders/app/handlers.py:shipped", Confidence::Low));
+    // A websocket's send is not a Kafka topic, and nothing waits on a marker.
+    assert!(!g.nodes.iter().any(|n| n.id.contains("{env:") || n.id.contains("text")), "{:#?}", g.nodes.iter().map(|n| &n.id).collect::<Vec<_>>());
+}
