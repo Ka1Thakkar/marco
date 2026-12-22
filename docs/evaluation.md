@@ -569,7 +569,7 @@ All 19 goldens give byte-identical reports before and after. From indexing every
 | terrakube | 47 new client calls. The executor's `JobVersionPinner` (`HttpRequest`, URL from `@Value("${io.terrakube.api.url}")`) reaches the API's `PUT /version/v1/organization/:organizationId/job/:jobId`. Two GitLab token requests with an unknown base (`{?}/oauth/token`) match the API's own `POST /oauth/token` at Low confidence. The rest call external APIs (the Terraform registry, GitHub, GitLab, Bitbucket, Azure DevOps, Slack, Teams) and stay unlinked. |
 | the rest | No link changes. |
 
-Indexing time is unchanged within run-to-run noise (opencode took 4.4 to 6.6 seconds with either build). Not covered yet: gateway routes in the full (non-shortcut) YAML form, `RewritePath` targets (the forwarded path stays unknown), Kotlin clients, and `@ConfigurationProperties` on `@Bean` methods.
+Indexing time is unchanged within run-to-run noise (opencode took 4.4 to 6.6 seconds with either build). Since then: gateway routes in the full YAML form (`name: Path` with `args`) are read; `RewritePath` targets are followed for the usual expressions (a literal prefix, then one group that takes the rest, put back by the replacement), and any other expression leaves the forwarded path unknown; and `@ConfigurationProperties` on a `@Bean` method binds the class it returns. None of the evaluation checkouts uses these forms, and every graph is unchanged by them. Kotlin clients are not covered yet.
 
 ## Baseline, 2026-12-08
 
