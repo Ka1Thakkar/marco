@@ -87,11 +87,52 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
         && !lower.starts_with("messages")
         && let Some((_, inside)) = rel.split_once("src/main/resources/")
         && inside.contains('/')
-        && !["changelog", "liquibase", "migration", "flyway", "i18n", "static/", "templates/"].iter().any(|w| inside.to_ascii_lowercase().contains(w))
+        && !["i18n/", "static/", "templates/"].iter().any(|w| inside.contains(w))
+        // Migrations, wherever the path says so.
+        && !["changelog", "liquibase", "migration", "flyway"].iter().any(|w| rel.to_ascii_lowercase().contains(w))
     {
         return Some(Kind::Shared);
     }
     None
+}
+
+/// The folders Spring Cloud Config servers in the workspace serve from their
+/// classpath (`search-locations: classpath:/shared`), each with the file that
+/// says so. `files` are (path, text).
+pub(crate) fn served_folders<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, &'a str)> {
+    let mut out: Vec<(String, &str)> = Vec::new();
+    for (rel, text) in files.filter(|(rel, text)| text.contains("classpath:") && kind(rel) == Some(Kind::Spring)) {
+        let Some(at) = rel.find("src/main/resources/").map(|i| i + "src/main/resources".len()) else { continue };
+        for p in spring_properties(rel, text) {
+            let key = p.key.replace(['-', '_'], "").to_ascii_lowercase();
+            if !key.starts_with("spring.cloud.config.server.native.searchlocations") {
+                continue;
+            }
+            for place in p.value.split(',') {
+                let folder = place.trim().strip_prefix("classpath:").and_then(|f| join(&rel[..at], f.trim_matches('/')));
+                // The root of the classpath holds the server's own configuration.
+                if let Some(f) = folder.filter(|f| f.len() > at && !out.iter().any(|(o, _)| o == f)) {
+                    out.push((f, rel));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The application and profile a served file's name stands for: `orders` or
+/// `orders-docker`, where `known` says which names are applications.
+pub(crate) fn application<'s>(stem: &'s str, known: impl Iterator<Item = &'s str>) -> (&'s str, &'s str) {
+    let mut best = (stem, "");
+    let mut length = 0;
+    for name in known.chain(["application"]) {
+        let Some(rest) = stem.get(..name.len()).filter(|s| s.eq_ignore_ascii_case(name)).map(|_| &stem[name.len()..]) else { continue };
+        if name.len() > length && (rest.is_empty() || rest.starts_with('-')) {
+            length = name.len();
+            best = (&stem[..name.len()], rest.trim_start_matches('-'));
+        }
+    }
+    best
 }
 
 /// A file's name without its folder and extension.

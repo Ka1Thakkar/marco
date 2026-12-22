@@ -149,21 +149,43 @@ struct Bean<'t> {
     returns: Node<'t>,
 }
 
-/// What a method returns: its last `return`, outside nested lambdas and classes.
-fn returned(method: Node) -> Option<Node> {
-    let body = method.child_by_field_name("body")?;
-    let mut found = None;
-    fn visit<'t>(n: Node<'t>, found: &mut Option<Node<'t>>) {
+/// What a method returns: every `return`, outside nested lambdas and classes.
+fn returns(method: Node) -> Vec<Node> {
+    fn visit<'t>(n: Node<'t>, found: &mut Vec<Node<'t>>) {
         for c in named_children(n) {
             match c.kind() {
                 "lambda_expression" | "class_body" | "class_declaration" => {}
-                "return_statement" => *found = c.named_child(0).or(*found),
+                "return_statement" => found.extend(c.named_child(0)),
                 _ => visit(c, found),
             }
         }
     }
-    visit(body, &mut found);
+    let mut found = Vec::new();
+    if let Some(body) = method.child_by_field_name("body") {
+        visit(body, &mut found);
+    }
     found
+}
+
+/// The last `return` of a method.
+fn returned(method: Node) -> Option<Node> {
+    returns(method).pop()
+}
+
+/// `{name}` placeholders replaced by the values given for them, once each.
+fn fill(url: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = url;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find('}').map_or(rest.len(), |e| e + 1);
+        let name = rest[..end].trim_matches(['{', '}']);
+        out.push_str(values.iter().find(|(n, _)| *n == name).map_or(&rest[..end], |(_, v)| v));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl<'a, 't> Http<'a, 't> {
@@ -761,26 +783,51 @@ impl<'a, 't> Http<'a, 't> {
         match self.binding(fi, n, name) {
             Some(Ok(v)) => self.url(fi, v, depth + 1),
             Some(Err(param)) => self.value_marker(fi, param).unwrap_or_else(|| format!("{{{name}}}")),
-            None => match self.assigned(fi, n, name).as_slice() {
-                [] => self.field(fi, n, name, depth),
-                values => {
-                    // Set differently in each branch: the one URL that is known.
-                    let mut urls: Vec<String> = values.iter().map(|v| self.url(fi, *v, depth + 1)).filter(|u| !u.contains("{?}")).collect();
-                    urls.dedup();
-                    if let [one] = urls.as_slice() { one.clone() } else { format!("{{{name}}}") }
-                }
+            None => match self.assigned(fi, n, name) {
+                Some(values) => self.agreed(fi, &values, depth).unwrap_or_else(|| format!("{{{name}}}")),
+                None => self.field(fi, n, name, depth),
             },
         }
     }
 
-    /// What a local declared without a value (`String url;`) is set to before `at`.
-    fn assigned(&self, fi: usize, at: Node<'t>, name: &str) -> Vec<Node<'t>> {
+    /// The one URL several expressions (a value per branch) give, leaving out
+    /// those that are not known. Each may branch again, so this goes a few levels deep.
+    fn agreed(&self, fi: usize, values: &[Node<'t>], depth: usize) -> Option<String> {
+        if values.len() > 4 {
+            return None;
+        }
+        let mut urls: Vec<String> = values.iter().map(|v| self.url(fi, *v, depth + 4)).filter(|u| !u.contains("{?}")).collect();
+        urls.dedup();
+        if let [_] = urls.as_slice() { urls.pop() } else { None }
+    }
+
+    /// What `helper(args)` of the class around `n` returns, its parameters filled in.
+    fn helper(&self, fi: usize, n: Node<'t>, name: &str, depth: usize) -> Option<String> {
+        let src = self.src(fi);
+        let class = self.class_at(fi, n)?;
+        let [method] = self.classes[class].methods.get(name)?.as_slice() else { return None };
+        let url = self.agreed(fi, &returns(*method), depth)?;
+        let params: Vec<&str> = named_children(method.child_by_field_name("parameters")?)
+            .into_iter()
+            .filter_map(|p| p.child_by_field_name("name").map(|v| text(v, src)))
+            .collect();
+        let given = args(n);
+        if params.len() != given.len() {
+            return None;
+        }
+        let values: Vec<(&str, String)> = params.into_iter().zip(given.into_iter().map(|a| self.url(fi, a, depth + 4))).collect();
+        Some(fill(&url, &values))
+    }
+
+    /// What a local declared without a value (`String url;`) is set to before `at`; nothing
+    /// when that is built up in steps, and `None` when there is no such local.
+    fn assigned(&self, fi: usize, at: Node<'t>, name: &str) -> Option<Vec<Node<'t>>> {
         let src = self.src(fi);
         let mut cur = at.parent();
         while let Some(scope) = cur.filter(|s| !matches!(s.kind(), "method_declaration" | "constructor_declaration") && !DECLS.contains(&s.kind())) {
             cur = scope.parent();
         }
-        let Some(method) = cur.filter(|s| !DECLS.contains(&s.kind())) else { return Vec::new() };
+        let method = cur.filter(|s| !DECLS.contains(&s.kind()))?;
         let mut local = false;
         let mut found = Vec::new();
         walk(method, &mut |n| {
@@ -795,7 +842,16 @@ impl<'a, 't> Http<'a, 't> {
                 _ => {}
             }
         });
-        if local { found } else { Vec::new() }
+        // `url = url + "/x"` builds on what came before: not one value of several.
+        let itself = |v: &Node<'t>| {
+            let mut uses = false;
+            walk(*v, &mut |c| uses |= c.kind() == "identifier" && text(c, src) == name);
+            uses
+        };
+        if found.iter().any(itself) {
+            found.clear();
+        }
+        local.then_some(found)
     }
 
     fn field(&self, fi: usize, n: Node<'t>, name: &str, depth: usize) -> String {
@@ -874,11 +930,7 @@ impl<'a, 't> Http<'a, 't> {
             _ => match self.property(fi, n, 0) {
                 Some(key) => format!("{{env:{key}}}"),
                 // `ordersUrl()`: what the class's own method returns.
-                None if object.is_none_or(|o| o.kind() == "this") => self
-                    .class_at(fi, n)
-                    .and_then(|c| self.classes[c].methods.get(name))
-                    .and_then(|ms| if let [one] = ms.as_slice() { returned(*one) } else { None })
-                    .map_or_else(|| "{?}".into(), |v| self.url(fi, v, depth + 1)),
+                None if object.is_none_or(|o| o.kind() == "this") => self.helper(fi, n, name, depth).unwrap_or_else(|| "{?}".into()),
                 None => "{?}".into(),
             },
         }
@@ -937,6 +989,11 @@ pub(crate) fn format_spec(spec: &str, values: &mut dyn Iterator<Item = String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholders_are_filled_once() {
+        assert_eq!(fill("http://x/{a}/{b}/{c", &[("a", "{b}".into()), ("b", "1".into())]), "http://x/{b}/1/{c");
+    }
 
     #[test]
     fn spring_placeholders_become_markers() {

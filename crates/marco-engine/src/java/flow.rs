@@ -164,15 +164,10 @@ fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
     (crate::lang::fn_id(&file.rel, owner.as_deref(), &name), shown)
 }
 
-/// The service a gateway route is declared for: the module its file is in, or,
-/// for a file a config server hands out, the application it is named after.
-fn declared_for(rel: &str) -> Option<&str> {
-    if config::kind(rel) == Some(config::Kind::Shared) { Some(config::stem(rel)) } else { service(rel) }
-}
-
 /// What a Spring Data repository offers beyond the methods it declares.
-const CRUD: [&str; 6] =
-    ["CrudRepository", "ListCrudRepository", "PagingAndSortingRepository", "ListPagingAndSortingRepository", "JpaRepository", "MongoRepository"];
+const CRUD: [&str; 4] = ["CrudRepository", "ListCrudRepository", "JpaRepository", "MongoRepository"];
+/// Only reads the collection; before Spring Data 3 these had the rest too.
+const PAGING: [&str; 2] = ["PagingAndSortingRepository", "ListPagingAndSortingRepository"];
 
 /// The routes Spring Data REST serves for a repository:
 /// `@RepositoryRestResource(path = "items")` on an interface gives `/items`,
@@ -194,12 +189,17 @@ fn repository_routes<'t>(
         Some((arguments(a, &["path"], src).first().and_then(|v| consts.value(class.file, *v)), exported))
     };
     let Some((Some(path), true)) = resource(decl) else { return Vec::new() };
-    if !class.supers.iter().any(|s| CRUD.contains(&s.as_str())) {
+    let extends = |names: &[&str]| class.supers.iter().any(|s| names.contains(&s.as_str()));
+    let crud = extends(&CRUD);
+    if !crud && !extends(&PAGING) {
         return Vec::new();
     }
     let item = format!("{path}/{{id}}");
-    let mut out = vec![("GET", path.clone(), decl), ("POST", path.clone(), decl)];
-    out.extend(["GET", "PUT", "PATCH", "DELETE"].map(|v| (v, item.clone(), decl)));
+    let mut out = vec![("GET", path.clone(), decl)];
+    if crud {
+        out.push(("POST", path.clone(), decl));
+        out.extend(["GET", "PUT", "PATCH", "DELETE"].map(|v| (v, item.clone(), decl)));
+    }
     for m in body_members(decl).into_iter().filter(|m| m.kind() == "method_declaration" && m.child_by_field_name("body").is_none()) {
         let Some(name) = m.child_by_field_name("name").map(|v| text(v, src)) else { continue };
         let (given, exported) = resource(m).unwrap_or((None, true));
@@ -244,7 +244,15 @@ fn routes<'f>(
         for pattern in &route.patterns {
             for verb in &verbs {
                 let forward = (verb.clone(), route.url(pattern));
-                found.push((verb.clone(), spring_path("", pattern), at.clone(), handler.clone(), declared_for(&at.file), framework, Some(forward)));
+                found.push((
+                    verb.clone(),
+                    spring_path("", pattern),
+                    at.clone(),
+                    handler.clone(),
+                    route.app.as_deref().or_else(|| service(&at.file)),
+                    framework,
+                    Some(forward),
+                ));
             }
         }
     }

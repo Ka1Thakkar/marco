@@ -5027,6 +5027,32 @@ public class ItemClient {
         return secured.getForObject("http://items/items/search/findByCode?code={code}", Item.class, code);
     }
 
+    private String under(String path) {
+        return "http://items/" + path;
+    }
+
+    private String oneOf(boolean b) {
+        if (b) return "http://a/items";
+        return "http://b/items";
+    }
+
+    public Item filled(long id) {
+        return restTemplate.getForObject(under("items/" + id), Item.class);
+    }
+
+    public Item twoReturns() {
+        return restTemplate.getForObject(oneOf(true), Item.class);
+    }
+
+    public Item built() {
+        String s;
+        s = "http://items";
+        s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a";
+        s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a";
+        s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a"; s = s + "/a";
+        return restTemplate.getForObject(s, Item.class);
+    }
+
     public Item either() {
         return restTemplate.getForObject(eitherUrl(), Item.class);
     }
@@ -5066,8 +5092,13 @@ public class ItemClient {
     let to = |from: &str| graph.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.ends_with(from)).unwrap();
     assert_eq!(to("ItemClient.one").to, "endpoint:http:items:GET /items/:id");
     assert_eq!(to("ItemClient.byCode").to, "endpoint:http:items:GET /items/search/findByCode");
+    // The helper's parameter takes the argument.
+    assert_eq!(to("ItemClient.filled").to, "endpoint:http:items:GET /items/:id");
     // Two known URLs, one per branch: neither is picked.
     assert_eq!(to("ItemClient.either").to, "endpoint:http:GET {url}");
+    assert_eq!(to("ItemClient.twoReturns").to, "endpoint:http:GET {?}");
+    // Built up in steps: unknown, and found out quickly.
+    assert_eq!(to("ItemClient.built").to, "endpoint:http:GET {s}");
     // The gateway serves the route its config server hands it, and forwards to the service.
     let route = to("gateway:* /shop/:rest*");
     assert_eq!(route.attrs["service"], "service:items");

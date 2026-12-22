@@ -36,6 +36,8 @@ pub(super) struct Forward {
     pub rewrite: Option<(String, String)>,
     /// Declared under `zuul.routes`, not for Spring Cloud Gateway.
     pub zuul: bool,
+    /// The application it is for, when a config server hands its file out.
+    pub app: Option<String>,
 }
 
 impl Forward {
@@ -129,90 +131,114 @@ pub(super) fn rewrite(regexp: &str, replacement: &str, path: &str) -> Option<Str
 
 const ROUTES: [&str; 3] = ["spring.cloud.gateway.routes", "spring.cloud.gateway.server.webflux.routes", "spring.cloud.gateway.server.webmvc.routes"];
 
-/// The routes under `zuul.routes`, each with the line it is on. A route's id is
-/// its service when it names neither a `serviceId` nor a `url`, and a route
-/// written as `orders: /orders/**` only gives its path.
-fn zuul(rel: &str, text: &str) -> Vec<(Forward, usize)> {
-    #[derive(Default)]
+/// The routes under `zuul.routes` in an application's files (each with the
+/// profile its name gives it), and where each is. A route's id is its service
+/// when it names neither a `serviceId` nor a `url`, and a route written as
+/// `orders: /orders/**` only gives its path. What a profile sets is put over
+/// what the route has without one.
+fn zuul(files: &[(&TextFile, String)]) -> Vec<(Forward, Location)> {
+    #[derive(Clone)]
     struct Route {
-        line: usize,
+        at: Location,
         path: Option<String>,
         service: Option<String>,
         url: Option<String>,
-        keep: bool,
+        strip: Option<bool>,
     }
     // Relaxed binding: `serviceId`, `service-id`.
     let canonical = |k: &str| k.replace(['-', '_'], "").to_ascii_lowercase();
-    // A route can be set once per profile.
+    // (profile, id) → route; the profile `""` sorts first.
     let mut routes: BTreeMap<(String, String), Route> = BTreeMap::new();
     let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
-    let mut kept: BTreeMap<String, bool> = BTreeMap::new();
-    for p in config::spring_properties(rel, text) {
-        let Some(key) = p.key.strip_prefix("zuul.") else { continue };
-        let no = p.value.trim() == "false";
-        match canonical(key).as_str() {
-            "prefix" => {
-                prefixes.insert(p.profile, p.value);
-                continue;
+    let mut strips: BTreeMap<String, bool> = BTreeMap::new();
+    for (file, named) in files {
+        for p in config::spring_properties(&file.rel, &file.text) {
+            let Some(key) = p.key.strip_prefix("zuul.") else { continue };
+            let profile = if p.profile.is_empty() { named.clone() } else { p.profile };
+            let yes = p.value.trim() != "false";
+            match canonical(key).as_str() {
+                "prefix" => {
+                    prefixes.insert(profile, p.value);
+                    continue;
+                }
+                "stripprefix" => {
+                    strips.insert(profile, yes);
+                    continue;
+                }
+                _ => {}
             }
-            "stripprefix" => {
-                kept.insert(p.profile, no);
-                continue;
+            let Some(rest) = key.strip_prefix("routes.") else { continue };
+            let (id, field) = match rest.rsplit_once('.') {
+                Some((id, f)) => (id, canonical(f)),
+                None => (rest, String::new()),
+            };
+            let known = ["path", "serviceid", "url", "stripprefix"].contains(&field.as_str());
+            if !known && !p.value.starts_with('/') {
+                continue; // `sensitiveHeaders`, `retryable`
             }
-            _ => {}
-        }
-        let Some(rest) = key.strip_prefix("routes.") else { continue };
-        let (id, field) = match rest.rsplit_once('.') {
-            Some((id, f)) => (id, canonical(f)),
-            None => (rest, String::new()),
-        };
-        let known = ["path", "serviceid", "url", "stripprefix"].contains(&field.as_str());
-        if !known && !p.value.starts_with('/') {
-            continue; // `sensitiveHeaders`, `retryable`
-        }
-        let route =
-            routes.entry((p.profile, if known { id } else { rest }.to_string())).or_insert_with(|| Route { line: p.line, ..Route::default() });
-        match field.as_str() {
-            "serviceid" => route.service = Some(p.value),
-            "url" => route.url = Some(p.value),
-            "stripprefix" => route.keep = no,
-            _ => route.path = Some(p.value),
+            let at = Location { file: file.rel.clone(), line: p.line, column: 1 };
+            let route = routes.entry((profile, if known { id } else { rest }.to_string())).or_insert_with(|| Route {
+                at,
+                path: None,
+                service: None,
+                url: None,
+                strip: None,
+            });
+            match field.as_str() {
+                "serviceid" => route.service = Some(p.value),
+                "url" => route.url = Some(p.value),
+                "stripprefix" => route.strip = Some(yes),
+                _ => route.path = Some(p.value),
+            }
         }
     }
-    let mut out = Vec::new();
-    for ((profile, id), r) in routes {
+    let mut out: Vec<(Forward, Location)> = Vec::new();
+    for ((profile, id), r) in &routes {
+        let base = routes.get(&(String::new(), id.clone())).unwrap_or(r);
+        let set = |of: fn(&Route) -> &Option<String>| of(r).clone().or_else(|| of(base).clone()).filter(|v| !v.is_empty());
         let id = id.trim_matches(['[', ']', '"']);
-        let place = r.url.filter(|u| !u.is_empty()).or(r.service).unwrap_or_else(|| id.to_string());
+        // Naming a service in a profile replaces a URL set without one, and the reverse.
+        let place = r.url.clone().or_else(|| r.service.clone()).filter(|p| !p.is_empty());
+        let place = place.or_else(|| set(|r| &r.url)).or_else(|| set(|r| &r.service)).unwrap_or_else(|| id.to_string());
         if place.starts_with("forward:") {
             continue; // handled by the gateway itself
         }
-        let path = r.path.unwrap_or_else(|| format!("/{id}/**"));
+        let path = set(|r| &r.path).unwrap_or_else(|| format!("/{id}/**"));
         let path = format!("/{}", path.trim_start_matches('/'));
-        let of = |s: &str| s.split('/').filter(|p| !p.is_empty()).count();
-        let prefix = prefixes.get(&profile).or_else(|| prefixes.get("")).map(|p| p.trim_matches('/')).unwrap_or("");
+        let segments = |s: &str| s.split('/').filter(|p| !p.is_empty()).count();
+        let prefix = prefixes.get(profile).or_else(|| prefixes.get("")).map(|p| p.trim_matches('/')).unwrap_or("");
         // What comes before the wildcard is dropped, unless the route keeps it.
         let own = match path.find('*') {
-            Some(i) if !r.keep => of(&path[..i]),
+            Some(i) if r.strip.or(base.strip).unwrap_or(true) => segments(&path[..i]),
             _ => 0,
         };
-        let shared = if kept.get(&profile).or_else(|| kept.get("")).copied().unwrap_or(false) { 0 } else { of(prefix) };
-        // The global prefix comes first, so a route can only drop its own part after it.
-        if own > 0 && shared == 0 && !prefix.is_empty() {
-            continue;
-        }
         let place = super::http::placeholders(&place);
         // A URL's own path stays in front of the request's.
-        let (uri, base) = match place.split_once("://") {
+        let (uri, mut front) = match place.split_once("://") {
             Some((scheme, rest)) if !place.contains('{') => match rest.split_once('/') {
-                Some((host, base)) if !base.is_empty() => (format!("{scheme}://{host}"), Some(format!("/{base}"))),
-                _ => (place.clone(), None),
+                Some((host, base)) => (format!("{scheme}://{host}"), base.trim_matches('/').to_string()),
+                None => (place.clone(), String::new()),
             },
-            Some(_) => (place, None),
-            None if place.starts_with('{') => (place, None),
-            None => (format!("lb://{place}"), None),
+            Some(_) => (place, String::new()),
+            None if place.starts_with('{') => (place, String::new()),
+            None => (format!("lb://{place}"), String::new()),
         };
-        let pattern = if prefix.is_empty() { path } else { format!("/{prefix}{path}") };
-        out.push((Forward { patterns: vec![pattern], uri, strip: shared + own, prefix: base, zuul: true, ..Forward::default() }, r.line));
+        // The prefix for every route goes too, or stays in front of what is left.
+        if !strips.get(profile).or_else(|| strips.get("")).copied().unwrap_or(true) {
+            front = format!("{front}/{prefix}");
+        }
+        let front = front.trim_matches('/');
+        let route = Forward {
+            patterns: vec![if prefix.is_empty() { path } else { format!("/{prefix}{path}") }],
+            uri,
+            strip: segments(prefix) + own,
+            prefix: (!front.is_empty()).then(|| format!("/{front}")),
+            zuul: true,
+            ..Forward::default()
+        };
+        if !out.iter().any(|(o, _)| *o == route) {
+            out.push((route, r.at.clone()));
+        }
     }
     out
 }
@@ -221,9 +247,27 @@ fn zuul(rel: &str, text: &str) -> Vec<(Forward, usize)> {
 /// the line its `uri` is on.
 pub(super) fn configured(files: &[TextFile]) -> Vec<(Forward, Location)> {
     let mut out = Vec::new();
-    for f in files.iter().filter(|f| matches!(config::kind(&f.rel), Some(config::Kind::Spring | config::Kind::Shared))) {
+    // Other resource files count only when a config server hands them out.
+    let served = config::served_folders(files.iter().map(|f| (f.rel.as_str(), f.text.as_str())));
+    let mut names: Vec<String> = Vec::new();
+    if !served.is_empty() {
+        let spring = files.iter().filter(|f| config::kind(&f.rel) == Some(config::Kind::Spring));
+        names.extend(spring.flat_map(|f| config::spring_properties(&f.rel, &f.text)).filter(|p| p.key == "spring.application.name").map(|p| p.value));
+    }
+    // An application's Zuul files, by folder and application.
+    #[allow(clippy::type_complexity)]
+    let mut zuuls: BTreeMap<(&str, Option<String>), Vec<(&TextFile, String)>> = BTreeMap::new();
+    for f in files {
+        let (app, profile) = match config::kind(&f.rel) {
+            Some(config::Kind::Spring) => (None, config::spring_profile(&f.rel).unwrap_or("").to_string()),
+            Some(config::Kind::Shared) if served.iter().any(|(folder, _)| folder == config::dir(&f.rel)) => {
+                let (app, profile) = config::application(config::stem(&f.rel), names.iter().map(String::as_str));
+                (Some(app.to_string()), profile.to_string())
+            }
+            _ => continue,
+        };
         if f.text.contains("zuul") {
-            out.extend(zuul(&f.rel, &f.text).into_iter().map(|(r, line)| (r, Location { file: f.rel.clone(), line, column: 1 })));
+            zuuls.entry((config::dir(&f.rel), app.clone())).or_default().push((f, profile));
         }
         if !f.text.contains("gateway") {
             continue;
@@ -277,9 +321,13 @@ pub(super) fn configured(files: &[TextFile]) -> Vec<(Forward, Location)> {
         }
         for (_, (route, line)) in routes {
             if !route.uri.is_empty() && !route.patterns.is_empty() {
+                let route = Forward { app: app.clone(), ..route };
                 out.push((route, Location { file: f.rel.clone(), line, column: 1 }));
             }
         }
+    }
+    for ((_, app), files) in zuuls {
+        out.extend(zuul(&files).into_iter().map(|(r, at)| (Forward { app: app.clone(), ..r }, at)));
     }
     out
 }
@@ -329,6 +377,24 @@ mod tests {
         let text = "zuul.prefix=/api\nzuul.routes.orders.path=/orders/**\n".into();
         let found = configured(&[TextFile { rel: "gw/src/main/resources/application.properties".into(), text }]);
         assert_eq!((found[0].0.patterns[0].as_str(), found[0].0.url("/api/orders/**").as_str()), ("/api/orders/**", "lb://orders/{**}"));
+    }
+
+    #[test]
+    fn zuul_profiles_and_kept_prefixes() {
+        let file = |rel: &str, text: &str| TextFile { rel: format!("gw/src/main/resources/{rel}"), text: text.into() };
+        let urls = |files: &[TextFile]| -> Vec<(String, String)> {
+            configured(files).iter().map(|(r, _)| (r.patterns[0].clone(), r.url(&r.patterns[0]))).collect()
+        };
+        let both = |a: &str, b: &str| (a.to_string(), b.to_string());
+        // A profile's file sets one field of a route; the rest stays.
+        let main = file("application.yml", "zuul:\n  prefix: /v1\n  routes:\n    orders:\n      path: /api/orders/**\n      serviceId: orders\n");
+        let docker = file("application-docker.yml", "zuul.routes.orders.url: http://orders:80\n");
+        assert_eq!(urls(&[docker, main]), [both("/v1/api/orders/**", "lb://orders/{**}"), both("/v1/api/orders/**", "http://orders:80/{**}")]);
+        // The prefix is kept and the route's own part still goes.
+        let kept = file("application.yml", "zuul:\n  prefix: /api\n  strip-prefix: false\n  routes:\n    orders: /orders/**\n");
+        assert_eq!(urls(&[kept]), [both("/api/orders/**", "lb://orders/api/{**}")]);
+        // A file no config server hands out configures nothing.
+        assert!(urls(&[file("samples/example.yml", "zuul.routes.orders: /orders/**\n")]).is_empty());
     }
 
     #[test]
