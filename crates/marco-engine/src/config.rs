@@ -32,6 +32,9 @@ pub(crate) enum Kind {
     Manifest,
     /// A Spring Boot `application*.yml` or `.properties` (also `bootstrap*`).
     Spring,
+    /// A file in a folder of `src/main/resources`, which a Spring Cloud Config
+    /// server may hand to the service it is named after (`shared/orders.yml`).
+    Shared,
 }
 
 const MANIFESTS: [&str; 11] = [
@@ -80,7 +83,21 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     if spring_profile(rel).is_some() && !rel.split('/').any(|p| p == "test" || p.starts_with("test-") || p.ends_with("Test")) {
         return Some(Kind::Spring);
     }
+    if (yaml || lower.ends_with(".properties"))
+        && !lower.starts_with("messages")
+        && let Some((_, inside)) = rel.split_once("src/main/resources/")
+        && inside.contains('/')
+        && !["changelog", "liquibase", "migration", "flyway", "i18n", "static/", "templates/"].iter().any(|w| inside.to_ascii_lowercase().contains(w))
+    {
+        return Some(Kind::Shared);
+    }
     None
+}
+
+/// A file's name without its folder and extension.
+pub(crate) fn stem(rel: &str) -> &str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
 /// For a Spring Boot configuration file, the profile it is for: `""` for
@@ -671,6 +688,9 @@ mod tests {
         assert_eq!(kind("orders/src/main/resources/bootstrap.yaml"), Some(Kind::Spring));
         assert_eq!(kind("orders/src/test/resources/application.yml"), None);
         assert_eq!(kind("orders/src/main/resources/applications.yml"), None);
+        assert_eq!(kind("config/src/main/resources/shared/orders.yml"), Some(Kind::Shared));
+        assert_eq!(kind("config/src/main/resources/shared/application.yml"), Some(Kind::Spring));
+        assert_eq!(kind("orders/src/main/resources/db/changelog/001.yaml"), None);
         assert_eq!(spring_profile("a/application-docker.yml"), Some("docker"));
     }
 

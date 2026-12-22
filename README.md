@@ -116,7 +116,7 @@ cargo run -p marco-app -- examples/shop
 | Language | States | Writes and guards | Entry points |
 | --- | --- | --- | --- |
 | TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch` calls |
-| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/Retrofit/OkHttp/`HttpRequest` client calls, Spring Cloud Gateway routes |
+| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/Retrofit/OkHttp/`HttpRequest` client calls, Spring Data REST repositories, Spring Cloud Gateway and Zuul routes |
 | Kotlin | not yet: endpoints and HTTP links only | not yet | Spring routes, Ktor routes (including `fun Route.x()` helpers, with the prefixes of the blocks that call them), `RestTemplate`/`WebClient`/Feign/Retrofit/OkHttp/`HttpRequest`/Ktor client calls |
 | Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set, LangGraph `StateGraph` | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls, Kafka topics, Redis streams and pub/sub, SQS queues |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
@@ -143,18 +143,21 @@ is one module implementing the `Language` trait in
    routes.
 5. **Link services.** docker-compose files, Helm charts, Dockerfiles and package
    manifests say what the services are and which folder each one's code is in.
+   A compose service that only names an image joins the folder the image is
+   built from.
    A client URL read from the environment (`process.env.API_URL`,
    `os.getenv("API_URL")`, a pydantic settings field, a Spring
    `@Value("${orders.url}")` or `@ConfigurationProperties` getter) takes the
    value the calling service's compose `environment`, Helm values, `.env` file
-   or Spring `application.yml` sets, and its host says which service is
+   or Spring `application.yml` sets (its own, or the one a Spring Cloud Config
+   server in the repository hands it), and its host says which service is
    called. Spring properties follow Spring's own rules: an environment
    variable (`ORDERS_URL`) overrides the property, `${VAR:default}` inside a
    property is filled in, and `spring.application.name` is a host name, so a
    Feign client or `lb://` URL finds the service it names. A client injected
    from a `@Bean` method takes the base URL that method builds it with. A
-   Spring Cloud Gateway route is a route of the gateway that forwards to the
-   service its `uri` names. The call is then matched only
+   Spring Cloud Gateway or Zuul route is a route of the gateway that forwards
+   to the service it names. The call is then matched only
    to that service's routes, and the link records where the value was set.
    A route several services declare (`GET /health`) is one endpoint per
    service.

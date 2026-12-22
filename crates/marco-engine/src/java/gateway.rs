@@ -3,7 +3,9 @@
 //! (`builder.routes().route(r -> r.path("/orders/**").filters(f -> f.stripPrefix(1)).uri("lb://orders"))`)
 //! and from `spring.cloud.gateway.routes` in `application.yml`, in shortcut
 //! form (`Path=/orders/**`, `Method=GET`, `StripPrefix=1`) or full form
-//! (`name: Path` with `args: {patterns: /orders/**}`).
+//! (`name: Path` with `args: {patterns: /orders/**}`). Its predecessor Zuul
+//! declares them under `zuul.routes`
+//! (`orders: {path: /orders/**, serviceId: order-service}`).
 //!
 //! The forwarded URL is the route's `uri` with the request's path after the
 //! filters. A pattern that ends in `/**` forwards many paths; its URL ends in
@@ -32,6 +34,8 @@ pub(super) struct Forward {
     pub set: Option<String>,
     /// `RewritePath=regexp, replacement`.
     pub rewrite: Option<(String, String)>,
+    /// Declared under `zuul.routes`, not for Spring Cloud Gateway.
+    pub zuul: bool,
 }
 
 impl Forward {
@@ -125,11 +129,105 @@ pub(super) fn rewrite(regexp: &str, replacement: &str, path: &str) -> Option<Str
 
 const ROUTES: [&str; 3] = ["spring.cloud.gateway.routes", "spring.cloud.gateway.server.webflux.routes", "spring.cloud.gateway.server.webmvc.routes"];
 
+/// The routes under `zuul.routes`, each with the line it is on. A route's id is
+/// its service when it names neither a `serviceId` nor a `url`, and a route
+/// written as `orders: /orders/**` only gives its path.
+fn zuul(rel: &str, text: &str) -> Vec<(Forward, usize)> {
+    #[derive(Default)]
+    struct Route {
+        line: usize,
+        path: Option<String>,
+        service: Option<String>,
+        url: Option<String>,
+        keep: bool,
+    }
+    // Relaxed binding: `serviceId`, `service-id`.
+    let canonical = |k: &str| k.replace(['-', '_'], "").to_ascii_lowercase();
+    // A route can be set once per profile.
+    let mut routes: BTreeMap<(String, String), Route> = BTreeMap::new();
+    let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
+    let mut kept: BTreeMap<String, bool> = BTreeMap::new();
+    for p in config::spring_properties(rel, text) {
+        let Some(key) = p.key.strip_prefix("zuul.") else { continue };
+        let no = p.value.trim() == "false";
+        match canonical(key).as_str() {
+            "prefix" => {
+                prefixes.insert(p.profile, p.value);
+                continue;
+            }
+            "stripprefix" => {
+                kept.insert(p.profile, no);
+                continue;
+            }
+            _ => {}
+        }
+        let Some(rest) = key.strip_prefix("routes.") else { continue };
+        let (id, field) = match rest.rsplit_once('.') {
+            Some((id, f)) => (id, canonical(f)),
+            None => (rest, String::new()),
+        };
+        let known = ["path", "serviceid", "url", "stripprefix"].contains(&field.as_str());
+        if !known && !p.value.starts_with('/') {
+            continue; // `sensitiveHeaders`, `retryable`
+        }
+        let route =
+            routes.entry((p.profile, if known { id } else { rest }.to_string())).or_insert_with(|| Route { line: p.line, ..Route::default() });
+        match field.as_str() {
+            "serviceid" => route.service = Some(p.value),
+            "url" => route.url = Some(p.value),
+            "stripprefix" => route.keep = no,
+            _ => route.path = Some(p.value),
+        }
+    }
+    let mut out = Vec::new();
+    for ((profile, id), r) in routes {
+        let id = id.trim_matches(['[', ']', '"']);
+        let place = r.url.filter(|u| !u.is_empty()).or(r.service).unwrap_or_else(|| id.to_string());
+        if place.starts_with("forward:") {
+            continue; // handled by the gateway itself
+        }
+        let path = r.path.unwrap_or_else(|| format!("/{id}/**"));
+        let path = format!("/{}", path.trim_start_matches('/'));
+        let of = |s: &str| s.split('/').filter(|p| !p.is_empty()).count();
+        let prefix = prefixes.get(&profile).or_else(|| prefixes.get("")).map(|p| p.trim_matches('/')).unwrap_or("");
+        // What comes before the wildcard is dropped, unless the route keeps it.
+        let own = match path.find('*') {
+            Some(i) if !r.keep => of(&path[..i]),
+            _ => 0,
+        };
+        let shared = if kept.get(&profile).or_else(|| kept.get("")).copied().unwrap_or(false) { 0 } else { of(prefix) };
+        // The global prefix comes first, so a route can only drop its own part after it.
+        if own > 0 && shared == 0 && !prefix.is_empty() {
+            continue;
+        }
+        let place = super::http::placeholders(&place);
+        // A URL's own path stays in front of the request's.
+        let (uri, base) = match place.split_once("://") {
+            Some((scheme, rest)) if !place.contains('{') => match rest.split_once('/') {
+                Some((host, base)) if !base.is_empty() => (format!("{scheme}://{host}"), Some(format!("/{base}"))),
+                _ => (place.clone(), None),
+            },
+            Some(_) => (place, None),
+            None if place.starts_with('{') => (place, None),
+            None => (format!("lb://{place}"), None),
+        };
+        let pattern = if prefix.is_empty() { path } else { format!("/{prefix}{path}") };
+        out.push((Forward { patterns: vec![pattern], uri, strip: shared + own, prefix: base, zuul: true, ..Forward::default() }, r.line));
+    }
+    out
+}
+
 /// The routes `application*.yml` and `.properties` files declare, each with
 /// the line its `uri` is on.
 pub(super) fn configured(files: &[TextFile]) -> Vec<(Forward, Location)> {
     let mut out = Vec::new();
-    for f in files.iter().filter(|f| config::spring_profile(&f.rel).is_some()) {
+    for f in files.iter().filter(|f| matches!(config::kind(&f.rel), Some(config::Kind::Spring | config::Kind::Shared))) {
+        if f.text.contains("zuul") {
+            out.extend(zuul(&f.rel, &f.text).into_iter().map(|(r, line)| (r, Location { file: f.rel.clone(), line, column: 1 })));
+        }
+        if !f.text.contains("gateway") {
+            continue;
+        }
         // (routes key, index) → (forward, line of its uri)
         let mut routes: BTreeMap<(usize, usize), (Forward, usize)> = BTreeMap::new();
         // Full-form predicates and filters: (route, list, index) → (name, args in order).
@@ -210,6 +308,27 @@ mod tests {
         assert_eq!(rewrite("/api/(.+)", "$1", "/api/x").as_deref(), Some("/x"));
         assert_eq!(rewrite("/(?<a>[a-z]+)/(?<b>.*)", "/${b}", "/x/y"), None);
         assert_eq!(rewrite("/api/(?<r>.*)", "/${r}", "/other/x"), None);
+    }
+
+    #[test]
+    fn zuul_routes() {
+        let yml = "zuul:\n  ignoredServices: '*'\n  routes:\n    auth-service:\n      path: /uaa/**\n      url: http://auth-service:5000\n      stripPrefix: false\n      sensitiveHeaders:\n    one:\n      path: /api/one/**\n      service-id: Service-One\n    two: /two/**\n    old:\n      path: /old/**\n      url: http://legacy/v1\n    here:\n      path: /here/**\n      url: forward:/local\n    any:\n      path: /**\n      serviceId: web\n";
+        let found = configured(&[TextFile { rel: "gw/src/main/resources/application.yml".into(), text: yml.into() }]);
+        let mut got: Vec<(String, String)> = found.iter().map(|(r, _)| (r.patterns[0].clone(), r.url(&r.patterns[0]))).collect();
+        got.sort();
+        let want = [
+            ("/**", "lb://web/{**}"),
+            ("/api/one/**", "lb://Service-One/{**}"),
+            ("/old/**", "http://legacy/v1/{**}"),
+            ("/two/**", "lb://two/{**}"),
+            ("/uaa/**", "http://auth-service:5000/uaa/{**}"),
+        ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(found[1].1.line, 5);
+        // A prefix for every route, dropped with the route's own.
+        let text = "zuul.prefix=/api\nzuul.routes.orders.path=/orders/**\n".into();
+        let found = configured(&[TextFile { rel: "gw/src/main/resources/application.properties".into(), text }]);
+        assert_eq!((found[0].0.patterns[0].as_str(), found[0].0.url("/api/orders/**").as_str()), ("/api/orders/**", "lb://orders/{**}"));
     }
 
     #[test]

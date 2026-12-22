@@ -5,7 +5,8 @@
 //!
 //! URLs are read without running anything: string literals, `+`, constants,
 //! locals, fields set where they are declared or in a constructor,
-//! `String.format`, and `UriComponentsBuilder` chains. Configuration reads
+//! `String.format`, `UriComponentsBuilder` chains, and methods of the same
+//! class that return a URL. Configuration reads
 //! become `{env:NAME}` placeholders that the calling service's configuration
 //! fills in later: `@Value("${orders.url}")` on a field or constructor
 //! parameter, getters of a `@ConfigurationProperties` class, `System.getenv`
@@ -41,7 +42,7 @@ pub(crate) const REST_TEMPLATE: [(&str, &str); 12] = [
     ("exchange", ""),
     ("execute", ""),
 ];
-const TEMPLATES: [&str; 3] = ["RestTemplate", "TestRestTemplate", "OAuth2RestTemplate"];
+const TEMPLATES: [&str; 5] = ["RestTemplate", "TestRestTemplate", "OAuth2RestTemplate", "RestOperations", "OAuth2RestOperations"];
 /// The verbs of the fluent clients: `webClient.get().uri(...)`.
 pub(crate) const VERBS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
 
@@ -372,7 +373,7 @@ impl<'a, 't> Http<'a, 't> {
     pub fn clients(&self, flow: &mut Flow) {
         for (fi, file) in self.files.iter().enumerate() {
             let src = file.text.as_str();
-            if !["Template", "Client", "HttpRequest", "uri(", "Request.Builder"].iter().any(|w| src.contains(w)) {
+            if !["Template", "RestOperations", "Client", "HttpRequest", "uri(", "Request.Builder"].iter().any(|w| src.contains(w)) {
                 continue;
             }
             let mut found: Vec<(Node, String, String, &str)> = Vec::new();
@@ -760,8 +761,41 @@ impl<'a, 't> Http<'a, 't> {
         match self.binding(fi, n, name) {
             Some(Ok(v)) => self.url(fi, v, depth + 1),
             Some(Err(param)) => self.value_marker(fi, param).unwrap_or_else(|| format!("{{{name}}}")),
-            None => self.field(fi, n, name, depth),
+            None => match self.assigned(fi, n, name).as_slice() {
+                [] => self.field(fi, n, name, depth),
+                values => {
+                    // Set differently in each branch: the one URL that is known.
+                    let mut urls: Vec<String> = values.iter().map(|v| self.url(fi, *v, depth + 1)).filter(|u| !u.contains("{?}")).collect();
+                    urls.dedup();
+                    if let [one] = urls.as_slice() { one.clone() } else { format!("{{{name}}}") }
+                }
+            },
         }
+    }
+
+    /// What a local declared without a value (`String url;`) is set to before `at`.
+    fn assigned(&self, fi: usize, at: Node<'t>, name: &str) -> Vec<Node<'t>> {
+        let src = self.src(fi);
+        let mut cur = at.parent();
+        while let Some(scope) = cur.filter(|s| !matches!(s.kind(), "method_declaration" | "constructor_declaration") && !DECLS.contains(&s.kind())) {
+            cur = scope.parent();
+        }
+        let Some(method) = cur.filter(|s| !DECLS.contains(&s.kind())) else { return Vec::new() };
+        let mut local = false;
+        let mut found = Vec::new();
+        walk(method, &mut |n| {
+            if n.start_byte() >= at.start_byte() {
+                return;
+            }
+            match n.kind() {
+                "variable_declarator" => local |= n.child_by_field_name("name").is_some_and(|v| text(v, src) == name),
+                "assignment_expression" if n.child_by_field_name("left").is_some_and(|l| text(l, src) == name) => {
+                    found.extend(n.child_by_field_name("right").filter(|r| r.end_byte() <= at.start_byte()));
+                }
+                _ => {}
+            }
+        });
+        if local { found } else { Vec::new() }
     }
 
     fn field(&self, fi: usize, n: Node<'t>, name: &str, depth: usize) -> String {
@@ -839,6 +873,12 @@ impl<'a, 't> Http<'a, 't> {
             }
             _ => match self.property(fi, n, 0) {
                 Some(key) => format!("{{env:{key}}}"),
+                // `ordersUrl()`: what the class's own method returns.
+                None if object.is_none_or(|o| o.kind() == "this") => self
+                    .class_at(fi, n)
+                    .and_then(|c| self.classes[c].methods.get(name))
+                    .and_then(|ms| if let [one] = ms.as_slice() { returned(*one) } else { None })
+                    .map_or_else(|| "{?}".into(), |v| self.url(fi, v, depth + 1)),
                 None => "{?}".into(),
             },
         }

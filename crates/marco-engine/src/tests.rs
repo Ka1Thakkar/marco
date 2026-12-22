@@ -4966,6 +4966,117 @@ public class Clients {
 }
 
 #[test]
+fn java_rest_repositories_zuul_routes_and_url_helpers() {
+    let items = r#"
+package shop.items;
+
+@RepositoryRestResource(path = "items", collectionResourceRel = "items")
+public interface ItemRepository extends CrudRepository<Item, Long> {
+    Item findByCode(@Param("code") String code);
+
+    @RestResource(path = "named")
+    List<Item> findByName(@Param("name") String name);
+
+    @RestResource(exported = false)
+    Item findBySecret(String secret);
+
+    @Override
+    @RestResource(exported = false)
+    void deleteById(Long id);
+}
+"#;
+    let hidden = "package shop.items;\n@RepositoryRestResource(exported = false, path = \"hidden\")\npublic interface HiddenRepository extends CrudRepository<Hidden, Long> {}\n";
+    let unnamed = "package shop.items;\n@RepositoryRestResource\npublic interface PersonRepository extends CrudRepository<Person, Long> {}\n";
+    let client = r#"
+package shop.orders;
+
+@Component
+public class ItemClient {
+    private RestTemplate restTemplate;
+    private OAuth2RestOperations secured;
+    private String host;
+    private long port;
+
+    public ItemClient(@Value("${item.host:items}") String host, @Value("${item.port:8080}") long port) {
+        this.host = host;
+        this.port = port;
+    }
+
+    private String itemsUrl() {
+        String url;
+        if (ribbon) {
+            ServiceInstance instance = loadBalancer.choose("ITEMS");
+            url = String.format("http://%s:%s/items/", instance.getHost(), instance.getPort());
+        } else {
+            url = String.format("http://%s:%s/items/", host, port);
+        }
+        return url;
+    }
+
+    private String eitherUrl() {
+        String url;
+        if (ribbon) { url = "http://items/items"; } else { url = "http://other/items"; }
+        return url;
+    }
+
+    public Item one(long id) {
+        return restTemplate.getForObject(itemsUrl() + id, Item.class);
+    }
+
+    public Item byCode(String code) {
+        return secured.getForObject("http://items/items/search/findByCode?code={code}", Item.class, code);
+    }
+
+    public Item either() {
+        return restTemplate.getForObject(eitherUrl(), Item.class);
+    }
+}
+"#;
+    let compose =
+        "services:\n  gateway:\n    build: ./gateway\n  config:\n    build: ./config\n  items:\n    build: ./items\n  orders:\n    build: ./orders\n";
+    let graph = index_sources(
+        &[
+            ("docker-compose.yml", compose),
+            ("items/src/main/java/shop/items/ItemRepository.java", items),
+            ("items/src/main/java/shop/items/HiddenRepository.java", hidden),
+            ("items/src/main/java/shop/items/PersonRepository.java", unnamed),
+            ("orders/src/main/java/shop/orders/ItemClient.java", client),
+            ("config/src/main/resources/application.yml", "spring.cloud.config.server.native.search-locations: classpath:/shared\n"),
+            ("config/src/main/resources/shared/gateway.yml", "zuul:\n  routes:\n    items:\n      path: /shop/**\n      serviceId: ITEMS\n"),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut routes: Vec<&str> =
+        graph.nodes.iter().filter(|n| n.attrs.contains_key("path")).map(|n| n.id.trim_start_matches("endpoint:http:")).collect();
+    routes.sort();
+    assert_eq!(
+        routes,
+        [
+            "gateway:* /shop/:rest*",
+            "items:GET /items",
+            "items:GET /items/:id",
+            "items:GET /items/search/findByCode",
+            "items:GET /items/search/named",
+            "items:PATCH /items/:id",
+            "items:POST /items",
+            "items:PUT /items/:id",
+        ]
+    );
+    let to = |from: &str| graph.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from.ends_with(from)).unwrap();
+    assert_eq!(to("ItemClient.one").to, "endpoint:http:items:GET /items/:id");
+    assert_eq!(to("ItemClient.byCode").to, "endpoint:http:items:GET /items/search/findByCode");
+    // Two known URLs, one per branch: neither is picked.
+    assert_eq!(to("ItemClient.either").to, "endpoint:http:GET {url}");
+    // The gateway serves the route its config server hands it, and forwards to the service.
+    let route = to("gateway:* /shop/:rest*");
+    assert_eq!(route.attrs["service"], "service:items");
+    assert!(graph.edges.iter().any(|e| e.from == "service:gateway" && e.to == "endpoint:http:gateway:* /shop/:rest*"));
+    let zuul = graph.nodes.iter().find(|n| n.id == "endpoint:http:gateway:* /shop/:rest*").unwrap();
+    assert_eq!(zuul.attrs["framework"], "zuul");
+}
+
+#[test]
 fn java_beans_retrofit_okhttp_and_gateway_routes() {
     let compose = r#"
 services:

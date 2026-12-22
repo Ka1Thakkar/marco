@@ -48,7 +48,7 @@ impl Language for Java {
     /// Liquibase changelogs and Flyway migrations, for column defaults;
     /// Spring `application*.yml`, for gateway routes.
     fn resource(&self, rel: &str) -> bool {
-        if crate::config::kind(rel) == Some(crate::config::Kind::Spring) {
+        if matches!(crate::config::kind(rel), Some(crate::config::Kind::Spring | crate::config::Kind::Shared)) {
             return true;
         }
         let lower = rel.to_ascii_lowercase();
@@ -60,7 +60,7 @@ impl Language for Java {
         let migrations: Vec<crate::source::TextFile> = files
             .resources
             .iter()
-            .filter(|f| crate::config::spring_profile(&f.rel).is_none())
+            .filter(|f| crate::config::spring_profile(&f.rel).is_none() && crate::config::kind(&f.rel) != Some(crate::config::Kind::Shared))
             .map(|f| crate::source::TextFile { rel: f.rel.clone(), text: f.text.clone() })
             .collect();
         let mut found = domains::domains(&files.sources, &migrations::defaults(&migrations));
