@@ -43,6 +43,10 @@ pub(crate) struct Service {
     pub env: BTreeMap<String, Vec<Setting>>,
     /// Spring Boot property → values, the file for every profile first.
     pub props: BTreeMap<String, Vec<Setting>>,
+    /// The image its Dockerfile builds on (`FROM`), for a service built from one.
+    pub from: Option<String>,
+    /// Compose services it `depends_on`, and where.
+    pub depends: Vec<(String, Location)>,
     pub at: Location,
 }
 
@@ -221,6 +225,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                             ports: BTreeSet::new(),
                             env: BTreeMap::new(),
                             props: BTreeMap::new(),
+                            from: None,
+                            depends: Vec::new(),
                             at,
                         });
                         list.len() - 1
@@ -246,6 +252,15 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                                 s.hosts.insert(a.to_ascii_lowercase());
                             }
                         }
+                    }
+                }
+                if let Some(d) = svc.get("depends_on") {
+                    let names: Vec<(String, &Yaml)> = match d.items() {
+                        [] => d.entries().iter().map(|(k, v)| (k.clone(), v)).collect(),
+                        items => items.iter().filter_map(|y| y.str().map(|n| (n.to_string(), y))).collect(),
+                    };
+                    for (n, y) in names {
+                        s.depends.push((n.to_ascii_lowercase(), yaml_at(&file.rel, y)));
                     }
                 }
                 for p in svc.get("ports").map(Yaml::items).unwrap_or_default() {
@@ -292,6 +307,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             ports: BTreeSet::new(),
             env: BTreeMap::new(),
             props: BTreeMap::new(),
+            from: None,
+            depends: Vec::new(),
             at: location(&file.rel, 1, 1),
         });
     }
@@ -343,6 +360,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                     ports: BTreeSet::new(),
                     env: BTreeMap::new(),
                     props: BTreeMap::new(),
+                    from: None,
+                    depends: Vec::new(),
                     at: location(&chart.rel, doc.line, doc.column),
                 });
                 list.len() - 1
@@ -389,6 +408,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 ports: BTreeSet::new(),
                 env: BTreeMap::new(),
                 props: BTreeMap::new(),
+                from: None,
+                depends: Vec::new(),
                 at: location(&manifest.unwrap_or_default(), 1, 1),
             });
         }
@@ -422,6 +443,13 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     }
     for f in of_kind(Kind::Dockerfile) {
         let Some(i) = services.owner(&f.rel) else { continue };
+        if services.list[i].from.is_none() {
+            services.list[i].from = f.text.lines().find_map(|l| {
+                let l = l.trim();
+                let rest = l.strip_prefix("FROM ").or_else(|| l.strip_prefix("from "))?;
+                rest.split_whitespace().find(|w| !w.starts_with("--")).map(str::to_string)
+            });
+        }
         for l in config::dockerfile_env(&f.text) {
             services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
         }
@@ -648,6 +676,9 @@ impl Services {
             if !s.ports.is_empty() {
                 attrs.insert("ports".into(), json!(s.ports));
             }
+            if let Some(engine) = datastore(s) {
+                attrs.insert("datastore".into(), json!(engine));
+            }
             graph.nodes.push(GraphNode {
                 id: s.id(),
                 kind: NodeKind::Service,
@@ -657,10 +688,203 @@ impl Services {
                 provenance: provenance(&format!("declared by {}", s.source)),
             });
         }
+        edges.extend(self.persists());
         graph.edges.extend(edges);
         graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
     }
+}
+
+impl Services {
+    /// `persistsTo` edges: a service whose settings name a database's host
+    /// (`jdbc:mysql://mysql/orders`, `REDIS_HOST=redis`) keeps data in it.
+    /// One edge per pair, carrying every setting that names it.
+    fn persists(&self) -> Vec<Edge> {
+        let mut found: BTreeMap<(String, String), Vec<(String, Setting)>> = BTreeMap::new();
+        for s in &self.list {
+            let lookup = |k: &str| s.env.get(k).or_else(|| s.props.get(k)).and_then(|v| v.first()).map(|v| v.value.clone());
+            // Environment values use compose's `${X:-default}`; Spring properties `${X:default}`.
+            let env = s.env.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::interpolate(&v.value, &lookup))));
+            let props =
+                s.props.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::spring_interpolate(&v.value, &mut |k: &str| lookup(k), 0))));
+            for (key, setting, value) in env.chain(props) {
+                for (host, port) in hosts_in(key, &value) {
+                    let url = format!("tcp://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default());
+                    let Some(t) = self.target(&url) else { continue };
+                    if t.service.name == s.name || datastore(t.service).is_none() {
+                        continue;
+                    }
+                    let shown = Setting { value: redact(&value), at: setting.at.clone() };
+                    let list = found.entry((s.id(), t.service.id())).or_default();
+                    if !list.iter().any(|(k, v)| k == key && v.at == shown.at) {
+                        list.push((key.clone(), shown));
+                    }
+                }
+            }
+        }
+        // `depends_on` a database, when no setting names it: the service most
+        // likely uses it, though the files do not say how.
+        let mut guessed = BTreeSet::new();
+        for s in &self.list {
+            for (name, at) in &s.depends {
+                let Some(d) = self.list.iter().find(|d| d.source == "compose" && d.hosts.contains(name)) else { continue };
+                if d.name == s.name || datastore(d).is_none() || found.contains_key(&(s.id(), d.id())) {
+                    continue;
+                }
+                guessed.insert((s.id(), d.id()));
+                found.entry((s.id(), d.id())).or_default().push(("depends_on".into(), Setting { value: name.clone(), at: at.clone() }));
+            }
+        }
+        found
+            .into_iter()
+            .map(|((from, to), settings)| Edge {
+                id: format!("persistsTo:{from}->{to}"),
+                kind: EdgeKind::PersistsTo,
+                locations: settings.iter().map(|(_, s)| s.at.clone()).collect(),
+                attrs: BTreeMap::from([(
+                    "config".into(),
+                    json!(
+                        settings
+                            .iter()
+                            .map(|(k, s)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line}))
+                            .collect::<Vec<_>>()
+                    ),
+                )]),
+                provenance: if guessed.contains(&(from.clone(), to.clone())) {
+                    Provenance {
+                        source: Source::Config,
+                        rule: Some("services/datastores".into()),
+                        confidence: Confidence::Medium,
+                        reason: Some("the service depends_on the database, but no setting names it".into()),
+                    }
+                } else {
+                    Provenance {
+                        source: Source::Config,
+                        rule: Some("services/datastores".into()),
+                        confidence: Confidence::High,
+                        reason: Some("a setting names the database's host".into()),
+                    }
+                },
+                from,
+                to,
+            })
+            .collect()
+    }
+}
+
+/// Database engines, by a word their image (or service name) carries.
+const ENGINES: &[(&str, &str)] = &[
+    ("postgis", "postgres"),
+    ("postgres", "postgres"),
+    ("timescale", "postgres"),
+    ("citus", "postgres"),
+    ("yugabyte", "yugabyte"),
+    ("cockroach", "cockroachdb"),
+    ("mariadb", "mariadb"),
+    ("mysql", "mysql"),
+    ("mssql", "sqlserver"),
+    ("sqlserver", "sqlserver"),
+    ("oracle", "oracle"),
+    ("mongo", "mongodb"),
+    ("redis", "redis"),
+    ("valkey", "valkey"),
+    ("keydb", "keydb"),
+    ("dragonfly", "dragonfly"),
+    ("memcached", "memcached"),
+    ("cassandra", "cassandra"),
+    ("scylla", "scylla"),
+    ("elasticsearch", "elasticsearch"),
+    ("opensearch", "opensearch"),
+    ("dynamodb", "dynamodb"),
+    ("clickhouse", "clickhouse"),
+    ("couchdb", "couchdb"),
+    ("couchbase", "couchbase"),
+    ("neo4j", "neo4j"),
+    ("influxdb", "influxdb"),
+    ("minio", "minio"),
+];
+
+/// The database a service runs, from its image or the image its Dockerfile
+/// builds on, else (for a compose or Helm service) its name. Helpers that only
+/// set one up or look at it (`-init`, `-setup`, `-migrator`, `-ui`) are not
+/// the database.
+fn datastore(s: &Service) -> Option<&'static str> {
+    let name = s.name.to_ascii_lowercase();
+    let helper = ["init", "setup", "migrate", "migrator", "migrations", "ui", "gui", "admin", "exporter", "client", "cli"]
+        .iter()
+        .any(|w| name.split(['-', '_', '.']).skip(1).any(|p| p == *w));
+    if helper {
+        return None;
+    }
+    let word = |text: &str| ENGINES.iter().find(|(w, _)| text.contains(w)).map(|(_, e)| *e);
+    // `registry/org/name:tag@sha256:…`: the repository, without tag or digest.
+    let repo = |image: &str| {
+        let image = image.split('@').next().unwrap_or(image);
+        let last = image.rsplit('/').next().unwrap_or(image);
+        let cut = image.len() - last.len() + last.find(':').unwrap_or(last.len());
+        image[..cut].to_ascii_lowercase()
+    };
+    if let Some(image) = s.image.as_deref().or(s.from.as_deref()) {
+        return word(&repo(image));
+    }
+    matches!(s.source, "compose" | "helm").then(|| word(&name)).flatten()
+}
+
+/// Hosts a setting names: every `scheme://[user@]host[:port]`, a libpq
+/// `host=…`, or the whole value when it is a bare host in a variable whose
+/// name says it holds one (`DB_HOST`, `REDIS_ADDR`, `spring.redis.host`).
+fn hosts_in(key: &str, value: &str) -> Vec<(String, Option<u16>)> {
+    let mut out = Vec::new();
+    let host_port = |text: &str| {
+        let end = text.find(['/', '?', ',', ';', ' ', '"', '\'']).unwrap_or(text.len());
+        let authority = &text[..end];
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p.parse().ok()),
+            _ => (authority, None),
+        };
+        let ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        ok.then(|| (host.to_ascii_lowercase(), port))
+    };
+    for (i, _) in value.match_indices("://") {
+        out.extend(host_port(&value[i + 3..]));
+    }
+    for (i, _) in value.match_indices("host=") {
+        if i == 0 || value.as_bytes()[i - 1] == b' ' {
+            out.extend(host_port(&value[i + 5..]));
+        }
+    }
+    let upper = key.to_ascii_uppercase();
+    let holds_host = ["HOST", "ADDR", "SERVER", "ENDPOINT"].iter().any(|w| upper.contains(w));
+    if out.is_empty() && holds_host && !value.contains(char::is_whitespace) {
+        out.extend(host_port(value));
+    }
+    out
+}
+
+/// A connection string with its password hidden: `user:secret@host` -> `user:***@host`.
+fn redact(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("://") {
+        out.push_str(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+        let end = rest.find(['/', '?', ' ']).unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@')
+            && let Some(colon) = rest[..at].find(':')
+        {
+            out.push_str(&rest[..colon + 1]);
+            out.push_str("***");
+            rest = &rest[at..];
+        }
+    }
+    out.push_str(rest);
+    // `password=…` in a key-value connection string.
+    if let Some(i) = out.to_ascii_lowercase().find("password=") {
+        let end = out[i..].find([' ', ';', '&']).map_or(out.len(), |e| i + e);
+        out.replace_range(i + 9..end, "***");
+    }
+    out
 }
 
 /// Does the endpoint have a handler (a route a server declares, not a URL a client calls)?
@@ -719,6 +943,114 @@ services:
         assert_eq!(s.list[2].image.as_deref(), Some("postgres:15"));
         assert_eq!(s.of_file("services/order/app/main.py").map(|s| s.name.as_str()), Some("order_app"));
         assert!(s.of_file("scripts/x.py").is_none());
+    }
+
+    #[test]
+    fn services_that_name_a_database_host_persist_to_it() {
+        let compose = r#"
+services:
+  orders:
+    build: ./orders
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql/orders
+      REDIS_HOST: redis
+      CACHE_URL: redis://${CACHE_USER:-app}:pw@redis:6379
+      CACHE_TTL: "60"
+  billing:
+    build: ./billing
+    environment:
+      DATABASE_URL: postgres://billing:hunter2@localhost:5433/billing?sslmode=disable
+  mysql:
+    build: ./mysql
+  mysql-init:
+    image: mysql:8
+    environment:
+      MYSQL_HOST: mysql
+  redis:
+    image: docker.io/library/redis:7@sha256:abc
+  pg:
+    image: bitnami/postgresql:16
+    ports: ["5433:5432"]
+  web:
+    image: nginx:1.27
+  worker:
+    build: ./worker
+    depends_on:
+      redis:
+        condition: service_healthy
+      web: {}
+"#;
+        let s = discover(&files(&[
+            ("docker-compose.yml", compose),
+            ("orders/Dockerfile", "FROM eclipse-temurin:21\n"),
+            ("orders/src/main/resources/application.yml", "spring:\n  data:\n    mongodb:\n      uri: ${MONGO_URI:mongodb://mongo:27017/orders}\n"),
+            ("billing/Dockerfile", "FROM node:22\n"),
+            ("mysql/Dockerfile", "FROM --platform=linux/amd64 mysql:8.0 AS db\n"),
+        ]));
+        let engines: Vec<(&str, Option<&str>)> = s.list.iter().map(|s| (s.name.as_str(), datastore(s))).collect();
+        assert_eq!(
+            engines,
+            [
+                ("orders", None),
+                ("billing", None),
+                ("mysql", Some("mysql")),
+                ("mysql-init", None),
+                ("redis", Some("redis")),
+                ("pg", Some("postgres")),
+                ("web", None),
+                ("worker", None)
+            ]
+        );
+        let mut graph = Graph {
+            schema_version: String::new(),
+            workspace: marco_graph::Workspace { root: String::new(), files: 0, recognizers: Vec::new() },
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            state_machines: Vec::new(),
+        };
+        s.append(&mut graph);
+        let edges: Vec<(&str, &str, Vec<String>)> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::PersistsTo)
+            .map(|e| {
+                let config = e.attrs["config"].as_array().unwrap();
+                (
+                    e.from.as_str(),
+                    e.to.as_str(),
+                    config.iter().map(|c| format!("{}={}", c["variable"].as_str().unwrap(), c["value"].as_str().unwrap())).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("service:billing", "service:pg", vec!["DATABASE_URL=postgres://billing:***@localhost:5433/billing?sslmode=disable".to_string()]),
+                // A helper that sets the database up uses it too.
+                ("service:mysql-init", "service:mysql", vec!["MYSQL_HOST=mysql".to_string()]),
+                ("service:orders", "service:mysql", vec!["SPRING_DATASOURCE_URL=jdbc:mysql://mysql/orders".to_string()]),
+                ("service:orders", "service:redis", vec!["CACHE_URL=redis://app:***@redis:6379".to_string(), "REDIS_HOST=redis".to_string()]),
+                ("service:worker", "service:redis", vec!["depends_on=redis".to_string()]),
+            ]
+        );
+        let worker = graph.edges.iter().find(|e| e.from == "service:worker").unwrap();
+        assert_eq!(worker.provenance.confidence, Confidence::Medium);
+        let mysql = graph.nodes.iter().find(|n| n.id == "service:mysql").unwrap();
+        assert_eq!(mysql.attrs["datastore"], "mysql");
+        // No service is named `mongo`, so the default URI names nothing.
+        assert!(!graph.edges.iter().any(|e| e.to == "service:mongo"));
+    }
+
+    #[test]
+    fn hosts_in_settings_and_redaction() {
+        assert_eq!(hosts_in("X", "redis://:pw@cache:6379/0"), [("cache".to_string(), Some(6379))]);
+        assert_eq!(hosts_in("DSN", "host=db port=5432 dbname=x"), [("db".to_string(), None)]);
+        assert_eq!(hosts_in("DB_HOST", "db:5432"), [("db".to_string(), Some(5432))]);
+        assert!(hosts_in("DB_NAME", "db").is_empty());
+        assert!(hosts_in("GREETING", "hello world").is_empty());
+        assert_eq!(redact("mongodb://u:p@a,b/x"), "mongodb://u:***@a,b/x");
+        assert_eq!(redact("Server=db;User=sa;Password=Secret1;"), "Server=db;User=sa;Password=***;");
+        assert_eq!(redact("http://svc/x"), "http://svc/x");
     }
 
     #[test]

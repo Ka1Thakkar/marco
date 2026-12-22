@@ -38,8 +38,8 @@ export function graphMap(graph: Graph, mode: string): Map_ {
 export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boolean }>(function SystemMapView({ graph, mapOnly = false }, ref) {
   const { s, dispatch } = useStore();
   const { svg, world, moved, zoom, fitBox, handlers } = useCamera(".mn,.ml");
-  const options = s.mapOptions;
-  const setOptions = (mapOptions: MapOptions) => dispatch({ type: "patch", value: { mapOptions } });
+  const options = s.mapFilters;
+  const setOptions = (mapFilters: MapOptions) => dispatch({ type: "patch", value: { mapFilters } });
   const all = useMemo(() => graphMap(graph, s.mode), [graph, s.mode]);
   const map = useMemo(() => filterMap(all, options), [all, options]);
   const L = useMemo(() => layoutMap(map), [map]);
@@ -52,11 +52,11 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
   const compare = s.mode === "compare";
   const fade = compare && s.fadeSame;
   const toggle = (p: Protocol) => {
-    const protocols = options.protocols.includes(p) ? options.protocols.filter((q) => q !== p) : [...options.protocols, p];
-    setOptions({ ...options, protocols });
+    const hidden = options.hidden.includes(p) ? options.hidden.filter((q) => q !== p) : [...options.hidden, p];
+    setOptions({ ...options, hidden });
   };
   const present = new Set(all.links.map((l) => l.protocol));
-  const services = all.nodes.filter((n) => n.kind === "service").length;
+  const services = all.nodes.filter((n) => n.kind !== "topic").length;
   const focusName = focus ? (map.nodes.find((n) => n.id === focus)?.name ?? linkName(map, focus)) : null;
   return (
     <div className="canvas mapview">
@@ -76,7 +76,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
         <ViewSwitch mapOnly={mapOnly} />
         <span className="views mapfilter" role="group" aria-label="Protocols">
           {PROTOCOLS.filter(([p]) => present.has(p)).map(([p, name]) => (
-            <button key={p} data-protocol={p} className={options.protocols.includes(p) ? "on" : ""} aria-pressed={options.protocols.includes(p)} onClick={() => toggle(p)}>
+            <button key={p} data-protocol={p} className={options.hidden.includes(p) ? "" : "on"} aria-pressed={!options.hidden.includes(p)} onClick={() => toggle(p)}>
               {name}
             </button>
           ))}
@@ -142,7 +142,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
                   if (!moved.current) pick(l.key);
                 }}
               >
-                <title>{`${linkName(map, l.key)}: ${count(l.calls.length)}, ${l.confidence} confidence`}</title>
+                <title>{`${linkName(map, l.key)}: ${count(l.calls.length, l.protocol === "data")}, ${l.confidence} confidence`}</title>
                 <path className="hit" d={p.d} />
                 <path d={p.d} markerEnd={`url(#ma-${marker})`} />
                 <text x={p.x} y={p.y} textAnchor="middle">
@@ -163,12 +163,19 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
                   if (!moved.current) pick(node.id);
                 }}
               >
-                <title>{`${node.name}\n${node.kind === "topic" ? "topic" : `service${node.source ? `, from ${node.source}` : ""}`}`}</title>
-                <rect x={x} y={y} width={w} height={MAP_NODE_H} rx={node.kind === "topic" ? MAP_NODE_H / 2 : 7} />
-                <text x={x + w / 2} y={y + 19} textAnchor="middle">
+                <title>{`${node.name}\n${kindText(node)}`}</title>
+                {node.kind === "datastore" ? (
+                  <>
+                    <path d={cylinder(x, y, w)} />
+                    <path className="lid" d={`M${x} ${y + LID} A${w / 2} ${LID} 0 0 0 ${x + w} ${y + LID}`} />
+                  </>
+                ) : (
+                  <rect x={x} y={y} width={w} height={MAP_NODE_H} rx={node.kind === "topic" ? MAP_NODE_H / 2 : 7} />
+                )}
+                <text x={x + w / 2} y={y + (node.kind === "datastore" ? 23 : 19)} textAnchor="middle">
                   {text}
                 </text>
-                <text className="sub" x={x + w / 2} y={y + 34} textAnchor="middle">
+                <text className="sub" x={x + w / 2} y={y + (node.kind === "datastore" ? 37 : 34)} textAnchor="middle">
                   {subtitle(node)}
                 </text>
               </g>
@@ -181,11 +188,25 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
   );
 });
 
-function count(n: number) {
-  return n === 1 ? "1 call" : `${n} calls`;
+function count(n: number, setting = false) {
+  return setting ? (n === 1 ? "1 setting" : `${n} settings`) : n === 1 ? "1 call" : `${n} calls`;
+}
+/** Half the height of a database's lid. */
+const LID = 6;
+/** A cylinder: a box whose top and bottom are half-ellipses. */
+function cylinder(x: number, y: number, w: number) {
+  const r = w / 2,
+    h = MAP_NODE_H;
+  return `M${x} ${y + LID} A${r} ${LID} 0 0 1 ${x + w} ${y + LID} V${y + h - LID} A${r} ${LID} 0 0 1 ${x} ${y + h - LID} Z`;
+}
+function kindText(n: MapNode) {
+  if (n.kind === "topic") return "topic";
+  if (n.kind === "datastore") return `database (${n.engine})${n.source ? `, from ${n.source}` : ""}`;
+  return `service${n.source ? `, from ${n.source}` : ""}`;
 }
 function subtitle(n: MapNode) {
   if (n.kind === "topic") return "topic";
+  if (n.kind === "datastore") return n.engine ?? "database";
   const parts = [n.endpoints.length === 1 ? "1 endpoint" : `${n.endpoints.length} endpoints`];
   if (n.unlinked.length) parts.push(`${n.unlinked.length} unlinked`);
   return parts.join(" · ");
@@ -201,7 +222,7 @@ function linkName(map: Map_, key: string) {
 export function MapInspector({ graph }: { graph: Graph }) {
   const { s, dispatch } = useStore();
   const all = useMemo(() => graphMap(graph, s.mode), [graph, s.mode]);
-  const map = useMemo(() => filterMap(all, s.mapOptions), [all, s.mapOptions]);
+  const map = useMemo(() => filterMap(all, s.mapFilters), [all, s.mapFilters]);
   const focus = s.mapFocus;
   const link = map.links.find((l) => l.key === focus);
   const node = all.nodes.find((n) => n.id === focus);
@@ -217,7 +238,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
     <button key={l.key} className={`it leave ${s.mode === "compare" ? (l.diff ?? "") : ""}`} data-link={l.key} onClick={() => pick(l.key)}>
       <i className={"cdot " + l.confidence} />
       <span className="sp-state">{name(other)}</span>
-      <small>{count(l.calls.length)}</small>
+      <small>{count(l.calls.length, l.protocol === "data")}</small>
     </button>
   );
   return (
@@ -239,7 +260,9 @@ export function MapInspector({ graph }: { graph: Graph }) {
         {link ? (
           <>
             <div className="head">
-              <div className="kicker">{link.protocol === "event" ? "events" : link.protocol === "http" ? "HTTP calls" : "calls"}</div>
+              <div className="kicker">
+                {{ event: "events", http: "HTTP calls", data: "keeps data in", other: "calls" }[link.protocol]}
+              </div>
               <h2>
                 <button className="nm" onClick={() => pick(link.from)}>
                   {name(link.from)}
@@ -254,11 +277,19 @@ export function MapInspector({ graph }: { graph: Graph }) {
                   <i className={"cdot " + link.confidence} />
                   {link.confidence} confidence
                 </span>
-                <span>{count(link.calls.length)}</span>
+                <span>{count(link.calls.length, link.protocol === "data")}</span>
               </div>
+              {link.protocol === "data" && (
+                <p className="reason">
+                  {link.confidence === "high"
+                    ? "These settings name the database's host."
+                    : "The service depends_on the database in compose, but no setting marco reads names it."}
+                </p>
+              )}
             </div>
             <h4>
-              Calls<span className="n">{link.calls.length}</span>
+              {link.protocol === "data" ? "Settings" : "Calls"}
+              <span className="n">{link.calls.length}</span>
             </h4>
             {link.calls.map((c, i) => (
               <CallItem key={i} call={c} open={open} topic={all.nodes.find((n) => n.id === link.from)?.kind === "topic"} />
@@ -267,7 +298,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
         ) : node ? (
           <>
             <div className="head">
-              <div className="kicker">{node.kind === "topic" ? "topic" : `service${node.source ? `, from ${node.source}` : ""}`}</div>
+              <div className="kicker">{kindText(node)}</div>
               <h2>{node.name}</h2>
               <div className="facts">
                 {node.hosts.length > 0 && <span>host {node.hosts.join(", ")}</span>}
@@ -279,17 +310,24 @@ export function MapInspector({ graph }: { graph: Graph }) {
                 )}
               </div>
             </div>
+            {(node.kind !== "datastore" || map.links.some((l) => l.from === node.id)) && (
+              <>
+                <h4>
+                  Calls<span className="n">{map.links.filter((l) => l.from === node.id).length}</span>
+                </h4>
+                {map.links.filter((l) => l.from === node.id).map((l) => linkRow(l, l.to))}
+                {!map.links.some((l) => l.from === node.id) && <div className="none">It calls no other service.</div>}
+              </>
+            )}
             <h4>
-              Calls<span className="n">{map.links.filter((l) => l.from === node.id).length}</span>
-            </h4>
-            {map.links.filter((l) => l.from === node.id).map((l) => linkRow(l, l.to))}
-            {!map.links.some((l) => l.from === node.id) && <div className="none">It calls no other service.</div>}
-            <h4>
-              Called by<span className="n">{map.links.filter((l) => l.to === node.id).length}</span>
+              {node.kind === "datastore" ? "Used by" : "Called by"}
+              <span className="n">{map.links.filter((l) => l.to === node.id).length}</span>
             </h4>
             {map.links.filter((l) => l.to === node.id).map((l) => linkRow(l, l.from))}
-            {!map.links.some((l) => l.to === node.id) && <div className="none">No other service calls it.</div>}
-            {node.kind === "service" && (
+            {!map.links.some((l) => l.to === node.id) && (
+              <div className="none">{node.kind === "datastore" ? "No service's settings name it." : "No other service calls it."}</div>
+            )}
+            {node.kind !== "topic" && node.endpoints.length + node.unlinked.length > 0 && (
               <>
                 <h4>
                   Endpoints<span className="n">{node.endpoints.length}</span>
@@ -318,12 +356,14 @@ export function MapInspector({ graph }: { graph: Graph }) {
               <h2>System</h2>
               <div className="facts">
                 <span>{all.nodes.filter((n) => n.kind === "service").length} services</span>
+                {all.nodes.some((n) => n.kind === "datastore") && <span>{all.nodes.filter((n) => n.kind === "datastore").length} databases</span>}
                 <span>{all.links.length} links</span>
                 {all.nodes.some((n) => n.kind === "topic") && <span>{all.nodes.filter((n) => n.kind === "topic").length} topics</span>}
               </div>
               <p className="reason">
                 Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one service's code
-                that marco matched to an endpoint another service serves, often through the URLs its deployment config sets.
+                that marco matched to an endpoint another service serves, often through the URLs its deployment config sets. A
+                database is a service whose image is one, linked from the services whose settings name its host.
               </p>
             </div>
             <h4>
@@ -335,7 +375,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
                 <button key={l.key} className={`it leave ${s.mode === "compare" ? (l.diff ?? "") : ""}`} data-link={l.key} onClick={() => pick(l.key)}>
                   <i className={"cdot " + l.confidence} />
                   <span className="n">{linkName(map, l.key)}</span>
-                  <small>{count(l.calls.length)}</small>
+                  <small>{count(l.calls.length, l.protocol === "data")}</small>
                 </button>
               ))}
             {!map.links.length && <div className="none">No calls between services were found.</div>}
@@ -350,6 +390,26 @@ const base = (file: string) => file.slice(file.lastIndexOf("/") + 1);
 
 /** One call: the code that makes it, the endpoint, the handler that answers, and the config that filled in its URL. */
 function CallItem({ call, open, topic = false }: { call: Call; open: (at?: Location) => void; topic?: boolean }) {
+  if (call.setting)
+    return (
+      <div className="it call" data-setting={call.endpoint.name}>
+        <div className="tr-top">
+          <span className="trig mono">{call.endpoint.name}</span>
+          <span className="tconf">
+            <i className={"cdot " + call.confidence} />
+            {call.confidence}
+          </span>
+        </div>
+        <div className="side">
+          <span className="who val">{call.client.name}</span>
+          {call.client.location && (
+            <button className="loc" title={`${call.client.location.file}:${call.client.location.line}`} onClick={() => open(call.client.location)}>
+              {base(call.client.location.file)}:{call.client.location.line}
+            </button>
+          )}
+        </div>
+      </div>
+    );
   const end = (label: string, side?: { name: string; location?: Location }) =>
     side && (
       <div className="side">

@@ -1,18 +1,21 @@
 import type { Diff, Graph, Location } from "./types";
 
 type Confidence = "high" | "medium" | "low";
-export type Protocol = "http" | "event" | "other";
+export type Protocol = "http" | "event" | "data" | "other";
 export const PROTOCOLS: readonly (readonly [Protocol, string])[] = [
   ["http", "HTTP"],
   ["event", "Events"],
+  ["data", "Data"],
   ["other", "Other"],
 ];
 
-/** A service, or a topic that services publish to and handle. */
+/** A service, a database, or a topic that services publish to and handle. */
 export interface MapNode {
   id: string;
   name: string;
-  kind: "service" | "topic";
+  kind: "service" | "datastore" | "topic";
+  /** The database a datastore runs: postgres, redis… */
+  engine?: string;
   location?: Location;
   /** How the service was found: compose, package, helm or dockerfile. */
   source?: string;
@@ -25,8 +28,12 @@ export interface MapNode {
   diff?: Diff;
 }
 
-/** One call behind a link: the code that makes it, what it asks for, and the code that answers. */
+/**
+ * One call behind a link: the code that makes it, what it asks for, and the
+ * code that answers. For a database link, a setting that names the database.
+ */
 export interface Call {
+  setting?: boolean;
   client: { name: string; location?: Location };
   endpoint: { id: string; name: string };
   handler?: { name: string; location?: Location };
@@ -57,14 +64,15 @@ export interface SystemMap {
 }
 
 export interface MapOptions {
-  protocols: Protocol[];
+  /** Protocols switched off; new ones start on. */
+  hidden: Protocol[];
   /** Leave out low-confidence calls. */
   sureOnly: boolean;
   /** Keep services that have no links. */
   isolated: boolean;
 }
 export const DEFAULT_OPTIONS: MapOptions = {
-  protocols: ["http", "event", "other"],
+  hidden: [],
   sureOnly: false,
   isolated: false,
 };
@@ -118,7 +126,8 @@ export function systemMap(graph: Graph): SystemMap {
     nodes.set(s.id, {
       id: s.id,
       name: s.name,
-      kind: "service",
+      kind: typeof a.datastore === "string" ? "datastore" : "service",
+      engine: typeof a.datastore === "string" ? a.datastore : undefined,
       location: s.locations[0],
       source: typeof a.source === "string" ? a.source : undefined,
       hosts: Array.isArray(a.hosts) ? a.hosts.map(String) : [],
@@ -145,6 +154,7 @@ export function systemMap(graph: Graph): SystemMap {
     if (!link) links.set(key, (link = { key, from, to, protocol, calls: [], confidence: call.confidence }));
     const same = (c: Call) =>
       c.endpoint.id === call.endpoint.id &&
+      c.endpoint.name === call.endpoint.name &&
       c.client.location?.file === call.client.location?.file &&
       c.client.location?.line === call.client.location?.line;
     if (link.calls.some(same)) return;
@@ -152,6 +162,18 @@ export function systemMap(graph: Graph): SystemMap {
     if (RANK[call.confidence] > RANK[link.confidence]) link.confidence = call.confidence;
   };
 
+  // A service whose settings name a database keeps data in it: one call per setting.
+  for (const e of graph.edges) {
+    if (e.kind !== "persistsTo" || !nodes.has(e.from) || !nodes.has(e.to)) continue;
+    const config = Array.isArray(e.attrs?.config) ? (e.attrs.config as NonNullable<Call["config"]>) : [];
+    for (const c of config)
+      add(e.from, e.to, "data", {
+        setting: true,
+        client: { name: c.value, location: { file: c.file, line: c.line } },
+        endpoint: { id: e.to, name: c.variable },
+        confidence: e.provenance.confidence,
+      });
+  }
   for (const e of graph.edges) {
     if (e.kind !== "requests") continue;
     const target = byId.get(e.to);
@@ -208,13 +230,14 @@ export function systemMap(graph: Graph): SystemMap {
 /** The map with the options applied: protocols, confidence, and whether services with no links stay. */
 export function filterMap(map: SystemMap, o: MapOptions): SystemMap & { hidden: number } {
   const links = map.links
-    .filter((l) => o.protocols.includes(l.protocol))
+    .filter((l) => !o.hidden.includes(l.protocol))
     .map((l) => (o.sureOnly ? { ...l, calls: l.calls.filter((c) => c.confidence !== "low") } : l))
     .filter((l) => l.calls.length);
   const linked = new Set(links.flatMap((l) => [l.from, l.to]));
   // A topic is only worth showing when something reaches it.
-  const nodes = map.nodes.filter((n) => linked.has(n.id) || (o.isolated && n.kind === "service"));
-  return { nodes, links, hidden: map.nodes.filter((n) => n.kind === "service").length - nodes.filter((n) => n.kind === "service").length };
+  const kept = (n: MapNode) => n.kind !== "topic";
+  const nodes = map.nodes.filter((n) => linked.has(n.id) || (o.isolated && kept(n)));
+  return { nodes, links, hidden: map.nodes.filter(kept).length - nodes.filter(kept).length };
 }
 
 /** The map in two refs, merged: what only head has is added, what only base has removed. */
