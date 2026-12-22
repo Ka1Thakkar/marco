@@ -623,6 +623,30 @@ Of the 11 edges counted as wrong, 7 are applications with the RabbitMQ bus libra
 
 All 19 goldens give identical reports. In the evaluation checkouts no node or existing edge changes; `uses` edges are added in four: ftgo (Kafka, Zookeeper, Zipkin), multi-framework-microservices (RabbitMQ), terrakube (Jaeger) and trigger.dev (Grafana to Prometheus).
 
+### Kotlin: states, writes and guards, 2026-12-22
+
+Kotlin files gave endpoints and HTTP links only. Their enum classes, and sealed types named as a state (`...State`, `...Status`, `...Stage`, `...Phase`), are now state domains.
+
+* **Holders.** A property of a class or of its primary constructor, typed with the enum or shown to hold it by its initializer. `MutableStateFlow`, `MutableLiveData` and Compose's `mutableStateOf` are opened up. Names resolve through enclosing classes, imports with aliases, the package and star imports.
+* **Writes.** An assignment, a `copy(status = ...)`, a new value for an observable (`_state.value = ...`, `_state.update { ... }`) and a constructor call, which creates. A value is followed through `if`, `when`, a `val` (also `val (who, next) = when ...`) and a parameter: the calls of its function, matched by name, at most 24 calls and two functions deep. Branches of a `when` that start from different states are separate transitions.
+* **Priors.** The `when` or `if` around the write, and `require`, `check` and early exits before it. The test may be a property or function of the class or enum (`if (!order.isOpen) return`), `in setOf(...)`, or in the function that passes the state. It must read the object that is written. A negative test leaves the enum's other states. The last value a function wrote to the same object replaces the tests before it, so `_state.value = Loading` followed by `_state.value = Failed(e)` is `Loading -> Failed`.
+
+There is no Kotlin golden yet, so there is no precision or recall figure. Seven public checkouts were run instead:
+
+| Repository | Commit | State machines shown as lifecycles | Updates | With a prior state |
+| --- | --- | --- | --- | --- |
+| navikt/tiltakspenger-saksbehandling-api | 629e85b | 3 | 58 | 45 |
+| ministryofjustice/hmpps-approved-premises-api | 86570b9 | 5 | 20 | 4 |
+| navikt/familie-ef-sak | 9b4dc31 | 3 | 10 | 2 |
+| spinnaker/keel | d839175 | 1 | 8 | 0 |
+| android/nowinandroid, kotlinconf-app, spring-petclinic-kotlin | 2982e63 for the first | 0 | 0 | 0 |
+
+The 51 prior states were compared with the source and none was wrong. The rules were written while reading these repositories, so this is not an independent measurement.
+
+Not read yet: `String` fields that hold a state, repository `@Query` updates, column defaults from migrations, an enum declared in Java and used from Kotlin (or the reverse), a state returned by another function, and guards behind a function that returns an error value (`canPay(user).onLeft { return it.left() }`) or a project's own version of `require`. Calls between Kotlin functions are still not followed, so an endpoint does not lead to the writes behind it.
+
+All 19 goldens and the 19 other evaluation graphs are identical before and after.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

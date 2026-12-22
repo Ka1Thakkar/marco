@@ -21,17 +21,17 @@ use crate::lang::Flow;
 use crate::source::SourceFile;
 use crate::syntax::{children, loc, named_children, one_line, text, walk};
 
-const CLASSES: [&str; 2] = ["class_declaration", "object_declaration"];
+pub(super) const CLASSES: [&str; 2] = ["class_declaration", "object_declaration"];
 const HTTP_VERBS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 /// Spring Cloud Gateway predicates: a route's `.uri(...)`, not a client's.
 const PREDICATES: [&str; 8] = ["and", "or", "path", "host", "header", "query", "predicate", "remoteAddr"];
 
-fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(super) fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     named_children(n).into_iter().find(|c| c.kind() == kind)
 }
 
 /// A declaration's name: the `type_identifier` of a class, the `simple_identifier` of a function.
-fn name_of<'s>(n: Node, src: &'s str) -> &'s str {
+pub(super) fn name_of<'s>(n: Node, src: &'s str) -> &'s str {
     let kind = if CLASSES.contains(&n.kind()) { "type_identifier" } else { "simple_identifier" };
     child(n, kind).map(|c| text(c, src)).unwrap_or("")
 }
@@ -41,15 +41,15 @@ fn is_interface(n: Node) -> bool {
 }
 
 /// A call's callee name, receiver, arguments (name, value) and trailing lambda.
-struct Call<'t> {
-    name: String,
-    receiver: Option<Node<'t>>,
-    args: Vec<(Option<String>, Node<'t>)>,
-    lambda: Option<Node<'t>>,
+pub(super) struct Call<'t> {
+    pub(super) name: String,
+    pub(super) receiver: Option<Node<'t>>,
+    pub(super) args: Vec<(Option<String>, Node<'t>)>,
+    pub(super) lambda: Option<Node<'t>>,
 }
 
 impl<'t> Call<'t> {
-    fn of(n: Node<'t>, src: &str) -> Option<Call<'t>> {
+    pub(super) fn of(n: Node<'t>, src: &str) -> Option<Call<'t>> {
         if n.kind() != "call_expression" {
             return None;
         }
@@ -89,7 +89,7 @@ impl<'t> Call<'t> {
 type Args<'t> = Vec<(Option<String>, Node<'t>)>;
 
 /// The annotations on a declaration or parameter: name and arguments.
-fn annotations<'t>(decl: Node<'t>, src: &str) -> Vec<(String, Args<'t>)> {
+pub(super) fn annotations<'t>(decl: Node<'t>, src: &str) -> Vec<(String, Args<'t>)> {
     let mut out = Vec::new();
     let mods: Vec<Node> = if matches!(decl.kind(), "modifiers" | "parameter_modifiers") {
         vec![decl]

@@ -1,8 +1,10 @@
-//! The Kotlin adapter: HTTP routes a Kotlin service declares (Spring and
-//! Ktor) and the HTTP calls its clients make (`flow.rs`), so calls between
-//! services link whichever language each side is written in. State domains
-//! are not read from Kotlin yet.
+//! The Kotlin adapter: enum classes and sealed types as state domains with
+//! the writes and guards around them (`domains.rs`), and the HTTP routes a
+//! Kotlin service declares (Spring and Ktor) with the HTTP calls its clients
+//! make (`flow.rs`), so calls between services link whichever language each
+//! side is written in.
 
+mod domains;
 mod flow;
 
 use ast_grep_language::SupportLang;
@@ -34,8 +36,8 @@ impl Language for Kotlin {
             || parts.iter().any(|p| *p == "build" || *p == "target")
             || ["Test.kt", "Tests.kt", "IT.kt"].iter().any(|t| rel.ends_with(t))
     }
-    fn domains(&self, _files: &LangFiles) -> Vec<Domain> {
-        Vec::new()
+    fn domains(&self, files: &LangFiles) -> Vec<Domain> {
+        domains::domains(&files.sources)
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
         flow::flow(&files.sources, graph)
