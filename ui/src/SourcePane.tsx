@@ -15,7 +15,7 @@ import type { Machine } from "./types";
 const SourceView = lazy(() =>
   import("./SourceView").then((m) => ({ default: m.SourceView })),
 );
-export function SourcePane({ machine }: { machine: Machine }) {
+export function SourcePane({ machine }: { machine?: Machine }) {
   const { s, dispatch } = useStore(),
     g = s.dataset!,
     head =
@@ -101,7 +101,7 @@ export function SourcePane({ machine }: { machine: Machine }) {
       </div>
       {s.bottomTab === "schema" ? (
         <div className="pbody">
-          <SchemaView machine={machine} />
+          {machine ? <SchemaView machine={machine} /> : <div className="empty">Shapes belong to state machines, and this folder has none.</div>}
         </div>
       ) : s.file ? (
         <Suspense fallback={<div className="empty">Loading source…</div>}>
@@ -119,7 +119,7 @@ export function SourcePane({ machine }: { machine: Machine }) {
             marks={
               ops || s.side === "base"
                 ? []
-                : machine.transitions
+                : (machine?.transitions ?? [])
                     .filter((t) => t.write.file === s.file)
                     .map((t) => t.write.line)
             }
@@ -150,7 +150,9 @@ export function SourcePane({ machine }: { machine: Machine }) {
         </Suspense>
       ) : (
         <div className="empty">
-          Walk the flow or click a transition, and its code shows here.
+          {machine
+            ? "Walk the flow or click a transition, and its code shows here."
+            : "Pick a call on the map, and its code shows here."}
         </div>
       )}
     </>

@@ -68,6 +68,9 @@ export function App() {
     model?.machines.find((m) => m.name === s.machine) ??
     model?.machines.find((m) => m.lifecycle) ??
     model?.machines[0];
+  // A folder with services but no state machines still has a system map.
+  const services = !!s.dataset?.nodes.some((n) => n.kind === "service");
+  const view = machine ? s.view : "map";
   /** Show a folder's dataset; the graph when it is now shown. `refresh` keeps
    * the view, for the folder already shown. */
   async function load(
@@ -346,7 +349,7 @@ export function App() {
       });
     }
     // The flow view frames what changed itself; the map has no machines.
-    if (s.view === "states") canvas.current?.fit(c.m);
+    if (view === "states") canvas.current?.fit(c.m);
   }
   useKeyboard((id) => {
     if (id.startsWith("panes."))
@@ -366,8 +369,8 @@ export function App() {
     else if (id === "zoom.out") canvas.current?.zoom(0.8);
     else if (id === "zoom.fit") canvas.current?.fit();
     else if (id === "zoom.machine") canvas.current?.fit(machine?.name);
-    else if (id.startsWith("walk.") && s.view === "map") return;
-    else if (id.startsWith("walk.") && s.view === "flow")
+    else if (id.startsWith("walk.") && view === "map") return;
+    else if (id.startsWith("walk.") && view === "flow")
       canvas.current?.walk?.(id === "walk.next" ? 1 : id === "walk.prev" ? -1 : "play");
     else if (id === "walk.next") {
       if (s.mode === "compare") change((s.ci ?? -1) + 1);
@@ -434,7 +437,7 @@ export function App() {
       storage.set(k, s[k]);
   }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow, s.mapOptions]);
   useEffect(() => {
-    if (!s.playing || s.view === "flow") return;
+    if (!s.playing || view !== "states") return;
     const timer = setInterval(() => step(1), stepDelay(s.speed));
     return () => clearInterval(timer);
   });
@@ -468,13 +471,13 @@ export function App() {
         {startList}
       </ErrorScreen>
     );
-  if (!model || !machine)
+  if (!model || (!machine && !services))
     return (
       <BootScreen
-        title={s.dataset ? "No state machines found" : "marco"}
+        title={s.dataset ? "No state machines or services found" : "marco"}
         open={() => void open()}
       >
-        <p>{s.busy ?? "Open a folder to see its state machines."}</p>
+        <p>{s.busy ?? "Open a folder to see its state machines and services."}</p>
         {windowControls}
         {startList}
       </BootScreen>
@@ -529,9 +532,9 @@ export function App() {
             gridTemplateRows: `minmax(0,1fr) ${s.panes.bottom ? "4px " + s.sizes.bottom + "px" : "0 0"}`,
           }}
         >
-          {s.view === "map" ? (
-            <SystemMapView ref={canvas} graph={s.dataset!} />
-          ) : s.view === "flow" ? (
+          {view === "map" || !machine ? (
+            <SystemMapView ref={canvas} graph={s.dataset!} mapOnly={!machine} />
+          ) : view === "flow" ? (
             <FlowView ref={canvas} graph={s.dataset!} machine={machine} />
           ) : (
           <Canvas
@@ -565,7 +568,7 @@ export function App() {
         </div>
         <Handle name="right" />
         <Pane name="right">
-          {s.view === "map" ? (
+          {view === "map" || !machine ? (
             <MapInspector graph={s.dataset!} />
           ) : (
             <Inspector key={`${root}:${machine.name}`} machine={machine} />

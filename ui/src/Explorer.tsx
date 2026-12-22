@@ -11,7 +11,8 @@ export function Explorer({
   walk,
 }: {
   model: Model;
-  machine: Machine;
+  /** None when the folder has no state machines. */
+  machine?: Machine;
   pick: (name: string) => void;
   change: (i: number) => void;
   walk: (t: WalkStep[]) => void;
@@ -42,10 +43,11 @@ export function Explorer({
         <span className="sp" /><button className="x" data-toggle="left" aria-label="Hide left panel" title={"Hide left panel" + keyHint("panes.left", s.kover)} onClick={() => dispatch({ type: "pane", pane: "left" })}><Icon name="close" /></button>
       </div>
       <div className="pbody">
+        {!model.machines.length && tab !== "changes" && <div className="empty">No state machines were found in this folder.</div>}
         {tab === "machines"
           ? model.machines.map((m) => (
               <button
-                className={"row" + (m.name === machine.name ? " on" : "")}
+                className={"row" + (m.name === machine?.name ? " on" : "")}
                 key={m.id}
                 data-pick={m.name}
                 onClick={() => pick(m.name)}
@@ -104,7 +106,7 @@ export function Explorer({
                     {c.text}
                   </button>
                 ))
-              : scenarios(machine).map((sc, i) => (
+              : (machine ? scenarios(machine) : []).map((sc, i) => (
                   <button
                     className="row scn-row"
                     data-scenario={i}
