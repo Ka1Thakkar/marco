@@ -41,6 +41,16 @@ pub(super) struct Class<'t> {
     constructors: bool,
 }
 
+impl<'t> Class<'t> {
+    /// The methods in the order they are written: of two that declare one
+    /// route, the same one comes first every time.
+    pub fn ordered(&self) -> Vec<Node<'t>> {
+        let mut out: Vec<Node> = self.methods.values().flatten().copied().collect();
+        out.sort_by_key(Node::start_byte);
+        out
+    }
+}
+
 /// `List<Order>` → `List`, `a.b.Order[]` → `Order`; `None` for `var` and primitives.
 pub(super) fn simple_type(ty: &str) -> Option<String> {
     let base = ty.split('<').next()?.trim_end_matches("[]").trim();
@@ -286,24 +296,22 @@ fn routes<'f>(
         }
         let prefixes =
             anns.iter().find(|(n, _)| n == "RequestMapping").map(|(_, a)| paths(*a, class.file, src, consts)).unwrap_or_else(|| vec![String::new()]);
-        for methods in class.methods.values() {
-            for &m in methods {
-                for (ann, args) in annotations(m, src) {
-                    let Some((_, verb)) = MAPPINGS.iter().find(|(a, _)| *a == ann) else { continue };
-                    let verbs: Vec<String> = if verb.is_empty() {
-                        let given: Vec<String> =
-                            arguments(args, &["method"], src).iter().map(|v| text(*v, src).rsplit('.').next().unwrap_or("").to_string()).collect();
-                        if given.is_empty() { vec!["*".into()] } else { given }
-                    } else {
-                        vec![verb.to_string()]
-                    };
-                    let (id, name) = fn_id(file, m);
-                    flow.function(&id, &name, loc(file, m));
-                    for prefix in &prefixes {
-                        for path in paths(args, class.file, src, consts) {
-                            for verb in &verbs {
-                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel), "spring", None));
-                            }
+        for m in class.ordered() {
+            for (ann, args) in annotations(m, src) {
+                let Some((_, verb)) = MAPPINGS.iter().find(|(a, _)| *a == ann) else { continue };
+                let verbs: Vec<String> = if verb.is_empty() {
+                    let given: Vec<String> =
+                        arguments(args, &["method"], src).iter().map(|v| text(*v, src).rsplit('.').next().unwrap_or("").to_string()).collect();
+                    if given.is_empty() { vec!["*".into()] } else { given }
+                } else {
+                    vec![verb.to_string()]
+                };
+                let (id, name) = fn_id(file, m);
+                flow.function(&id, &name, loc(file, m));
+                for prefix in &prefixes {
+                    for path in paths(args, class.file, src, consts) {
+                        for verb in &verbs {
+                            found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel), "spring", None));
                         }
                     }
                 }
@@ -355,53 +363,51 @@ fn listeners(files: &[SourceFile], classes: &[Class], consts: &Constants, flow: 
     for class in classes {
         let file = &files[class.file];
         let src = file.text.as_str();
-        for methods in class.methods.values() {
-            for &m in methods {
-                let (id, name) = fn_id(file, m);
-                for (ann, args) in annotations(m, src) {
-                    match ann.as_str() {
-                        "EventListener" | "TransactionalEventListener" => {
-                            let mut types: Vec<String> = arguments(args, &["value", "classes"], src)
-                                .iter()
-                                .filter(|v| v.kind() == "class_literal")
-                                .filter_map(|v| v.named_child(0).and_then(|t| simple_type(text(t, src))))
-                                .collect();
-                            if types.is_empty() {
-                                let first = m
-                                    .child_by_field_name("parameters")
-                                    .and_then(|p| named_children(p).into_iter().find(|c| c.kind() == "formal_parameter"));
-                                types.extend(first.and_then(|p| p.child_by_field_name("type")).and_then(|t| simple_type(text(t, src))));
-                            }
-                            for ty in types {
-                                flow.function(&id, &name, loc(file, m));
-                                event(flow, &ty, file, m, &id);
-                            }
+        for m in class.ordered() {
+            let (id, name) = fn_id(file, m);
+            for (ann, args) in annotations(m, src) {
+                match ann.as_str() {
+                    "EventListener" | "TransactionalEventListener" => {
+                        let mut types: Vec<String> = arguments(args, &["value", "classes"], src)
+                            .iter()
+                            .filter(|v| v.kind() == "class_literal")
+                            .filter_map(|v| v.named_child(0).and_then(|t| simple_type(text(t, src))))
+                            .collect();
+                        if types.is_empty() {
+                            let first = m
+                                .child_by_field_name("parameters")
+                                .and_then(|p| named_children(p).into_iter().find(|c| c.kind() == "formal_parameter"));
+                            types.extend(first.and_then(|p| p.child_by_field_name("type")).and_then(|t| simple_type(text(t, src))));
                         }
-                        "Scheduled" => {
-                            let every = |key: &str| arguments(args, &[key], src).first().map(|v| text(*v, src).trim_matches('"').to_string());
-                            let when = if let Some(c) = every("cron") {
-                                format!("cron {c}")
-                            } else if let Some(r) = every("fixedRate").or_else(|| every("fixedRateString")) {
-                                format!("every {r} ms")
-                            } else if let Some(d) = every("fixedDelay").or_else(|| every("fixedDelayString")) {
-                                format!("{d} ms after the last run")
-                            } else {
-                                "on a schedule".into()
-                            };
+                        for ty in types {
                             flow.function(&id, &name, loc(file, m));
-                            // `name` is already `Class.method`.
-                            let key = name.clone();
-                            let attrs = BTreeMap::from([("schedule".into(), json!(when))]);
-                            flow.endpoint("schedule", &key, format!("{key} ({when})"), loc(file, m), attrs, &id);
+                            event(flow, &ty, file, m, &id);
                         }
-                        other => {
-                            let Some((_, keys)) = LISTENERS.iter().find(|(a, _)| *a == other) else { continue };
-                            for t in arguments(args, keys, src).iter().filter_map(|v| consts.value(class.file, *v)) {
-                                flow.function(&id, &name, loc(file, m));
-                                let attrs = BTreeMap::from([("topic".into(), json!(t)), ("framework".into(), json!(other))]);
-                                flow.endpoint("topic", &t, format!("topic {t}"), loc(file, m), attrs, &id);
-                                topics.insert(t);
-                            }
+                    }
+                    "Scheduled" => {
+                        let every = |key: &str| arguments(args, &[key], src).first().map(|v| text(*v, src).trim_matches('"').to_string());
+                        let when = if let Some(c) = every("cron") {
+                            format!("cron {c}")
+                        } else if let Some(r) = every("fixedRate").or_else(|| every("fixedRateString")) {
+                            format!("every {r} ms")
+                        } else if let Some(d) = every("fixedDelay").or_else(|| every("fixedDelayString")) {
+                            format!("{d} ms after the last run")
+                        } else {
+                            "on a schedule".into()
+                        };
+                        flow.function(&id, &name, loc(file, m));
+                        // `name` is already `Class.method`.
+                        let key = name.clone();
+                        let attrs = BTreeMap::from([("schedule".into(), json!(when))]);
+                        flow.endpoint("schedule", &key, format!("{key} ({when})"), loc(file, m), attrs, &id);
+                    }
+                    other => {
+                        let Some((_, keys)) = LISTENERS.iter().find(|(a, _)| *a == other) else { continue };
+                        for t in arguments(args, keys, src).iter().filter_map(|v| consts.value(class.file, *v)) {
+                            flow.function(&id, &name, loc(file, m));
+                            let attrs = BTreeMap::from([("topic".into(), json!(t)), ("framework".into(), json!(other))]);
+                            flow.endpoint("topic", &t, format!("topic {t}"), loc(file, m), attrs, &id);
+                            topics.insert(t);
                         }
                     }
                 }

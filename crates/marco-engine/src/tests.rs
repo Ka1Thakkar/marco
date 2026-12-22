@@ -1436,6 +1436,26 @@ fn java_enums_fields_and_guarded_writes() {
 }
 
 #[test]
+fn a_route_with_two_handlers_is_at_the_first_every_time() {
+    // By media type, as Spring allows: one endpoint, declared on lines 4 and 6.
+    let java = r#"package shop;
+@RestController
+public class Products {
+    @GetMapping(value = "/{name}", produces = "text/html")
+    public String page() { return ""; }
+    @GetMapping(value = "/{name}", produces = "application/json")
+    public Product data() { return null; }
+}
+"#;
+    // Unordered maps differ from one to the next, so a few runs would show it.
+    for _ in 0..16 {
+        let g = index_sources(&[("src/Products.java", java)], &[]).unwrap();
+        let route = g.nodes.iter().find(|n| n.name == "GET /:name").unwrap();
+        assert_eq!(route.locations[0].line, 4);
+    }
+}
+
+#[test]
 fn java_flow_from_spring_routes_events_and_schedules_to_writes() {
     let order = r#"
         package shop.domain;

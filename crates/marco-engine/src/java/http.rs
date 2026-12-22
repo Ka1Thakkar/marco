@@ -208,17 +208,17 @@ impl<'a, 't> Http<'a, 't> {
         for (i, c) in classes.iter().enumerate() {
             let file = &files[c.file];
             let src = file.text.as_str();
-            for m in c.methods.values().flatten() {
-                let Some((_, a)) = annotations(*m, src).into_iter().find(|(n, _)| n == "Bean") else { continue };
-                let (Some(ty), Some(returns)) = (m.child_by_field_name("type").and_then(|t| simple_type(text(t, src))), returned(*m)) else {
+            for m in c.ordered() {
+                let Some((_, a)) = annotations(m, src).into_iter().find(|(n, _)| n == "Bean") else { continue };
+                let (Some(ty), Some(returns)) = (m.child_by_field_name("type").and_then(|t| simple_type(text(t, src))), returned(m)) else {
                     continue;
                 };
                 let name = arguments(a, &["value", "name"], src)
                     .first()
                     .and_then(|v| consts.value(c.file, *v))
-                    .unwrap_or_else(|| method_name(*m, src).to_string());
+                    .unwrap_or_else(|| method_name(m, src).to_string());
                 // `@Bean @ConfigurationProperties(prefix = "clients.orders") OrdersProps ordersProps()`
-                if let Some((_, cp)) = annotations(*m, src).into_iter().find(|(n, _)| n == "ConfigurationProperties")
+                if let Some((_, cp)) = annotations(m, src).into_iter().find(|(n, _)| n == "ConfigurationProperties")
                     && let Some(prefix) = arguments(cp, &["prefix", "value"], src).first().and_then(|v| consts.value(c.file, *v))
                     && let Some(class) = http.resolve(c.file, &ty)
                 {
