@@ -58,7 +58,7 @@ pub(super) fn machines(files: &[SourceFile]) -> Vec<Domain> {
         let src = file.text.as_str();
         let mut made = Vec::new();
         walk(file.tree_root(), &mut |n| {
-            if n.kind() == "call" && n.child_by_field_name("function").is_some_and(|f| matches!(last(text(f, src)), "StateGraph" | "MessageGraph")) {
+            if starts(n, src) {
                 made.push(n);
             }
         });
@@ -76,6 +76,11 @@ pub(super) fn machines(files: &[SourceFile]) -> Vec<Domain> {
         }
     }
     out
+}
+
+/// Is this the call that makes a graph?
+fn starts(n: Node, src: &str) -> bool {
+    n.kind() == "call" && n.child_by_field_name("function").is_some_and(|f| matches!(last(text(f, src)), "StateGraph" | "MessageGraph"))
 }
 
 fn builds(file: &SourceFile) -> bool {
@@ -116,10 +121,11 @@ impl Names<'_> {
             return None;
         }
         let name = text(n, self.src).trim_end_matches(".value");
+        // Another file's lowercase name is as likely a function or a setting.
+        let loud = !last(name).contains(|c: char| c.is_lowercase());
+        let find = |name: &str| self.own.get(name).or_else(|| self.shared.get(name).filter(|_| loud));
         // `nodes.AGENT` is `AGENT` of a module.
-        let find = |name: &str| self.own.get(name).or_else(|| self.shared.get(name));
-        let short = || last(name).chars().any(|c| c.is_ascii_uppercase()).then(|| last(name));
-        find(name).or_else(|| find(short()?)).cloned()
+        find(name).or_else(|| find(last(name)).filter(|_| loud)).cloned()
     }
 
     /// The node or nodes an argument names: a string, a constant, `START`/`END`, or a list of them.
@@ -203,9 +209,10 @@ fn function<'t>(root: Node<'t>, scope: Option<Node<'t>>, n: Node<'t>, src: &str)
 
 /// What a chain of calls is made on: `builder` in `builder.add_node(...).add_edge(...)`,
 /// or the `StateGraph(...)` call that starts it.
-fn base(call: Node) -> Node {
+fn base<'t>(call: Node<'t>, src: &str) -> Node<'t> {
     let mut n = call;
     while n.kind() == "call"
+        && !starts(n, src)
         && let Some(f) = n.child_by_field_name("function").filter(|f| f.kind() == "attribute")
         && let Some(o) = f.child_by_field_name("object")
     {
@@ -256,8 +263,8 @@ fn machine(file: &SourceFile, made: Node, shared: &HashMap<String, String>) -> O
                 && n.start_byte() > a.start_byte()
                 && same(enclosing(n, "function_definition"), scope)
                 && target(n).as_ref() == Some(var)
-                && let Some(r) = n.child_by_field_name("right").filter(|r| r.kind() == "call")
-                && text(base(r), src) != var
+                // `graph = add_tools(graph)` is still this graph.
+                && n.child_by_field_name("right").is_some_and(|r| starts(base(r, src), src))
             {
                 until = until.min(n.start_byte());
             }
@@ -266,7 +273,7 @@ fn machine(file: &SourceFile, made: Node, shared: &HashMap<String, String>) -> O
     let mut calls = Vec::new();
     walk(scope.unwrap_or(root), &mut |n| {
         let Some(f) = (n.kind() == "call").then(|| n.child_by_field_name("function")).flatten().filter(|f| f.kind() == "attribute") else { return };
-        let on = base(n);
+        let on = base(n, src);
         let named = || {
             assignment.is_some_and(|a| on.start_byte() > a.start_byte() && on.start_byte() < until)
                 && var.as_deref() == Some(text(on, src))
@@ -300,7 +307,8 @@ fn machine(file: &SourceFile, made: Node, shared: &HashMap<String, String>) -> O
                 let Some(first) = arg(call, 0, "node", src) else { continue };
                 let action = arg(call, 1, "action", src);
                 // `add_node(fn)` is named after its function.
-                let (name, func) = match string(first, src).or_else(|| names.constant(first)) {
+                let own = function(root, scope, first, src).is_some() && action.is_none();
+                let (name, func) = match string(first, src).or_else(|| names.constant(first).filter(|_| !own)) {
                     Some(name) => (name, action),
                     None => (last(text(first, src)).to_string(), action.or(Some(first))),
                 };
@@ -566,5 +574,28 @@ def named():
 "#;
         let names = SourceFile::parse("agents/names.py", "WRITE = \"write\"\n".to_string());
         assert_eq!(read(&[file(src), names]), ["chained: ^>a a>b", "named.builder: ^>agent agent>tools tools>write"]);
+    }
+
+    #[test]
+    fn node_functions_keep_their_names_and_helpers_the_graph() {
+        let src = r#"
+import langgraph.graph as lg
+from .config import settings
+
+def model(s): ...
+def agent(s): ...
+
+def build():
+    graph = lg.StateGraph(S)
+    graph.add_node(model).add_node(agent)
+    graph = add_tools(graph)
+    graph.add_node(retrieve)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", "model")
+    graph.add_edge("model", "retrieve")
+    return graph.compile()
+"#;
+        let config = SourceFile::parse("agents/config.py", "model = \"gpt\"\nagent = \"bot\"\nretrieve = \"all\"\n".to_string());
+        assert_eq!(read(&[file(src), config]), ["build.graph: ^>agent agent>model model>retrieve"]);
     }
 }

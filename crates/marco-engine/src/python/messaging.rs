@@ -357,11 +357,16 @@ impl<'t> Cx<'_, 't> {
         }
         // The project's own method (a `publish` wrapper) is not the library's.
         let src = self.src(def.fi);
-        if self.callee(def, f, &locals(def.node, src)).is_some_and(|(d, _)| !std::ptr::eq(d, def)) {
-            return None;
+        let call = f.parent()?;
+        if let Some((d, sure)) = self.callee(def, f, &locals(def.node, src)) {
+            // Told by the receiver's name alone, it is not the class the call is
+            // in (`self.producer` in `Producer`), nor a method the arguments do not fit.
+            let guessed = sure == Confidence::Medium && (d.class == def.class || !fits(d.node, call));
+            if !guessed && !std::ptr::eq(d, def) {
+                return None;
+            }
         }
         // `QueueUrl` says SQS whatever the client is called.
-        let call = f.parent()?;
         if method.contains("_message") && keyword(call, "QueueUrl", src).is_some() {
             return Some((Library::Boto, Confidence::High));
         }
@@ -430,7 +435,10 @@ impl<'t> Cx<'_, 't> {
     /// `self.attr = ...` in the class and its ancestors.
     fn bindings<'a>(&'a self, place: Place<'a, 't>, n: Node<'t>) -> Vec<(Place<'a, 't>, Node<'t>)> {
         let src = self.src(place.fi);
-        let global = |f: usize, name: &str| self.globals[f].get(name).map(|v| (Place { fi: f, def: None }, *v));
+        let global = |f: usize, name: &str| -> Vec<(Place<'a, 't>, Node<'t>)> {
+            let set = self.set_globally(f, name);
+            self.globals[f].get(name).copied().into_iter().chain(set).map(|v| (Place { fi: f, def: None }, v)).collect()
+        };
         match n.kind() {
             "identifier" => {
                 let name = text(n, src);
@@ -454,11 +462,12 @@ impl<'t> Cx<'_, 't> {
                         return Vec::new();
                     }
                 }
-                if let Some(v) = global(place.fi, name) {
-                    return vec![v];
+                let own = global(place.fi, name);
+                if !own.is_empty() {
+                    return own;
                 }
                 let Some(imp) = self.ix.imports[place.fi].get(name) else { return Vec::new() };
-                imp.files.iter().find_map(|&f| global(f, &imp.name)).into_iter().collect()
+                imp.files.iter().map(|&f| global(f, &imp.name)).find(|v| !v.is_empty()).unwrap_or_default()
             }
             "attribute" => {
                 let (Some(object), Some(attr)) = (n.child_by_field_name("object"), n.child_by_field_name("attribute")) else { return Vec::new() };
@@ -469,10 +478,28 @@ impl<'t> Cx<'_, 't> {
                     return self.ix.lineage(class).iter().flat_map(set).map(|(m, v)| (Place { fi: m.fi, def: Some(m) }, v)).collect();
                 }
                 let Some(imp) = self.ix.imports[place.fi].get(text(object, src)) else { return Vec::new() };
-                imp.modules.iter().find_map(|&f| global(f, attr)).into_iter().collect()
+                imp.modules.iter().map(|&f| global(f, attr)).find(|v| !v.is_empty()).unwrap_or_default()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// What functions that declare `global name` set it to (a client made on first use).
+    fn set_globally(&self, fi: usize, name: &str) -> Vec<Node<'t>> {
+        let src = self.src(fi);
+        let mut out = Vec::new();
+        if !src.contains("global ") {
+            return out;
+        }
+        walk(self.ix.files[fi].tree_root(), &mut |n| {
+            if n.kind() == "global_statement"
+                && named_children(n).into_iter().any(|c| text(c, src) == name)
+                && let Some(f) = enclosing(n, "function_definition")
+            {
+                out.extend(locals(f, src).get(name).into_iter().flatten().filter(|b| !b.2).map(|b| b.1));
+            }
+        });
+        out
     }
 
     /// The text of a value where it is written.
@@ -624,6 +651,14 @@ impl<'t> Cx<'_, 't> {
             _ => None,
         }
     }
+}
+
+/// Can a call's positional arguments go to a method's parameters (after `self`)?
+fn fits(method: Node, call: Node) -> bool {
+    let params = params(method);
+    let given = call.child_by_field_name("arguments").map(named_children).unwrap_or_default();
+    let given = given.iter().filter(|a| !matches!(a.kind(), "keyword_argument" | "dictionary_splat" | "comment")).count();
+    params.iter().any(|p| p.kind() == "list_splat_pattern") || given < params.len()
 }
 
 fn params(func: Node) -> Vec<Node> {

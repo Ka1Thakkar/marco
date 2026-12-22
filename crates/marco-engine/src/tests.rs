@@ -5499,6 +5499,32 @@ class Producer:
         self.producer.produce("orders", payload)
 "#;
     assert_eq!(read(&[("a.py", own)]), ["Producer.produce > orders (High)"]);
+    // The same class around a client it is given, and a function beside it.
+    let given = r#"
+from kafka import KafkaProducer
+class Producer:
+    def __init__(self, producer):
+        self.producer = producer
+    def send(self, event):
+        self.producer.send("main", event)
+    def audit(self, event):
+        self.producer.send("audit", event)
+def emit(producer, e):
+    producer.send("orders", e)
+"#;
+    assert_eq!(read(&[("a.py", given)]), ["Producer.audit > audit (Medium)", "Producer.send > main (Medium)", "emit > orders (Medium)"]);
+    // A client made on first use, also imported.
+    let lazy = r#"
+import redis
+_client = None
+def init():
+    global _client
+    _client = redis.Redis()
+def emit(m):
+    _client.publish("orders", m)
+"#;
+    let user = "from .lazy import _client\ndef other(m):\n    _client.publish(\"news\", m)\n";
+    assert_eq!(read(&[("app/lazy.py", lazy), ("app/user.py", user)]), ["emit > redis-channel:orders (High)", "other > redis-channel:news (High)"]);
     // Queue URLs asked for by name, and resources used on the spot.
     let sqs = r#"
 import boto3
