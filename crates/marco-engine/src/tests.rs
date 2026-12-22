@@ -6045,3 +6045,114 @@ fn kotlin_observable_and_sealed_states() {
     assert_eq!(kotlin_moves(&g, "Phase"), ["* -> PLAYING @ Model.play", "* -> PLAYING @ Model.play"]);
     assert!(!g.state_machines.iter().any(|m| m.domain.ends_with(":Outcome")), "a sealed result is not a state");
 }
+
+/// What Kotlin functions over an `Order` with a `var status` move it from and to.
+fn kotlin_order_moves(functions: &str) -> Vec<String> {
+    let order = r#"
+        package shop
+        enum class St { NEW, PAID, SHIPPED, CANCELLED }
+        class Order(var status: St = St.NEW, var other: Int = 0) {
+            fun pay() { status = St.PAID }
+            fun print() = println(status)
+        }
+    "#;
+    let functions = format!("package shop\n{functions}");
+    let g = index_sources(&[("src/Order.kt", order), ("src/F.kt", &functions)], &[]).unwrap();
+    let moves = kotlin_moves(&g, "St");
+    moves.into_iter().filter(|m| !m.ends_with(" @ Order.pay")).collect()
+}
+
+#[test]
+fn kotlin_prior_states_end_at_the_last_change() {
+    let after_new = |body: &str| kotlin_order_moves(&format!("fun f(o: Order, x: Boolean) {{ require(o.status == St.NEW)\n{body}\n}}"));
+    let last = |body: &str| after_new(body).pop().unwrap();
+    assert_eq!(last("o.print(); o.status = St.SHIPPED"), "NEW -> SHIPPED @ f");
+    assert_eq!(last("o.status = St.PAID; o.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+    assert_eq!(last("o.status = next(); o.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("o.pay(); o.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("if (x) { o.status = St.PAID }\no.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("if (x) { o.status = St.PAID } else { o.status = St.CANCELLED }\no.status = St.SHIPPED"), "PAID|CANCELLED -> SHIPPED @ f");
+    assert_eq!(last("o.apply { status = St.PAID }\no.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+    assert_eq!(last("o?.let { it.status = St.PAID }\no.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("while (x) { o.status = St.SHIPPED }"), "* -> SHIPPED @ f");
+    assert_eq!(last("try { go(); o.status = St.PAID; go() } catch (e: Exception) { o.status = St.CANCELLED }"), "* -> CANCELLED @ f");
+    // A click comes later, and a state that was saved is not the state now.
+    assert_eq!(last("button.onClick { o.status = St.SHIPPED }"), "* -> SHIPPED @ f");
+    assert_eq!(last("val before = o.status\no.status = St.PAID\nif (before == St.NEW) o.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+
+    let when = "when (o.status) { St.NEW -> o.status = St.PAID; else -> return }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order) {{ {when} }}")), ["NEW -> PAID @ f", "PAID -> SHIPPED @ f"]);
+    // A branch that leaves for a reason not read leaves the others' states open.
+    let odd = "when { o.status == St.NEW -> log(); x > 3 -> return; else -> log() }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order, x: Int) {{ {odd} }}")), ["* -> SHIPPED @ f"]);
+    let left = "when (o.status) { St.NEW, St.PAID -> log(); else -> { return // done\n } }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order) {{ {left} }}")), ["NEW|PAID -> SHIPPED @ f"]);
+    // Only the first write to a new object is part of making it.
+    let made = "val o = Order()\no.status = St.PAID\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f() {{ {made} }}")), ["+ PAID @ f", "PAID -> SHIPPED @ f"]);
+}
+
+#[test]
+fn kotlin_objects_and_members_of_one_name_are_told_apart() {
+    let shadowed = r#"
+        fun a(order: Order, others: List<Order>) {
+            if (order.status != St.NEW) return
+            others.forEach { order -> order.status = St.PAID }
+            for (order in others) { order.status = St.CANCELLED }
+        }
+        fun b(xs: List<Order>, ys: List<Order>) {
+            xs.forEach { if (it.status == St.NEW) ys.forEach { it.status = St.SHIPPED } }
+        }
+        fun c(xs: List<Order>) { xs.forEach { if (it.status == St.NEW) it.status = St.SHIPPED } }
+    "#;
+    assert_eq!(kotlin_order_moves(shadowed), ["* -> PAID @ a", "* -> CANCELLED @ a", "* -> SHIPPED @ b", "NEW -> SHIPPED @ c"]);
+
+    // `Order` answers in a way that is not read, so `Cart` must not answer for it.
+    let answers = r#"
+        class Ticket { var status = St.NEW
+            val startedNew = status == St.NEW
+            fun isOpen(): Boolean { log(); return status == St.PAID }
+            fun go() { if (startedNew) status = St.SHIPPED } }
+        class Cart { var status = St.NEW
+            fun isOpen() = status == St.NEW }
+        fun f(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
+    "#;
+    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f"]);
+
+    // A set's `add` is not the order's.
+    let named = r#"
+        class Bag { var status = St.NEW
+            fun add(s: St) { status = s } }
+        fun f(bag: Bag, seen: MutableSet<St>) { bag.add(St.PAID); seen.add(St.CANCELLED) }
+    "#;
+    assert_eq!(kotlin_order_moves(named), ["* -> PAID @ Bag.add"]);
+}
+
+#[test]
+fn kotlin_copies_put_back_are_the_new_state() {
+    let ui = r#"
+        package app
+        enum class St { NEW, PAID, SHIPPED, CANCELLED }
+        data class Ui(val status: St = St.NEW, val n: Int = 0)
+        class Vm {
+            private val _ui = MutableStateFlow(Ui())
+            fun load() {
+                if (_ui.value.status != St.NEW) return
+                _ui.update { it.copy(status = St.PAID) }
+                _ui.update { it.copy(n = 1) }
+                _ui.update { it.copy(status = St.SHIPPED) }
+            }
+            fun local(first: Ui) {
+                var u = first
+                require(u.status == St.NEW)
+                u = u.copy(status = St.PAID)
+                u = u.copy(status = St.CANCELLED)
+            }
+        }
+    "#;
+    let g = index_sources(&[("src/Vm.kt", ui)], &[]).unwrap();
+    assert_eq!(
+        kotlin_moves(&g, "St"),
+        ["NEW -> PAID @ Vm.load", "PAID -> SHIPPED @ Vm.load", "NEW -> PAID @ Vm.local", "PAID -> CANCELLED @ Vm.local"]
+    );
+}
