@@ -205,6 +205,14 @@ try {
   await page.locator(".flowview .fn.sel").waitFor();
   await page.locator('.flowview [data-view="states"]').click();
   await page.locator(".cl").first().waitFor();
+  console.log("Opening the system map");
+  await page.locator('[data-view="map"]').first().click();
+  await page.locator(".mapview").waitFor();
+  assert.ok((await page.locator(".mapview .mn").count()) + (await page.locator(".mapview .empty").count()) >= 1, "the map draws services or says why it is empty");
+  await page.locator(".mapins").waitFor();
+  await page.locator(".mapview").screenshot({ path: resolve(screenshots, "map.png") });
+  await page.locator('.mapview [data-view="states"]').click();
+  await page.locator(".cl").first().waitFor();
   await page.locator('[data-pane="left"]').screenshot({ path: resolve(screenshots, "explorer.png") });
   await page.locator('[data-pane="right"]').screenshot({ path: resolve(screenshots, "inspector.png") });
   await page.locator(".ins .schema").first().screenshot({ path: resolve(screenshots, "inspector-shape.png") });

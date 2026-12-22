@@ -23,6 +23,7 @@ import { Handle, Pane } from "./Pane";
 import { BootScreen, BusyToast, ErrorScreen } from "./Screens";
 import { SHORTCUTS } from "./shortcuts";
 import { SourcePane } from "./SourcePane";
+import { MapInspector, SystemMapView } from "./MapView";
 import { storage } from "./storage";
 import { useStore, type AppState, type PaneName } from "./store";
 import { ProjectMenu, Toolbar } from "./Toolbar";
@@ -344,8 +345,8 @@ export function App() {
         edge: layout(m).edges.find((e) => e.transitions.includes(c.t!))?.key,
       });
     }
-    // The flow view frames what changed itself.
-    if (s.view !== "flow") canvas.current?.fit(c.m);
+    // The flow view frames what changed itself; the map has no machines.
+    if (s.view === "states") canvas.current?.fit(c.m);
   }
   useKeyboard((id) => {
     if (id.startsWith("panes."))
@@ -365,6 +366,7 @@ export function App() {
     else if (id === "zoom.out") canvas.current?.zoom(0.8);
     else if (id === "zoom.fit") canvas.current?.fit();
     else if (id === "zoom.machine") canvas.current?.fit(machine?.name);
+    else if (id.startsWith("walk.") && s.view === "map") return;
     else if (id.startsWith("walk.") && s.view === "flow")
       canvas.current?.walk?.(id === "walk.next" ? 1 : id === "walk.prev" ? -1 : "play");
     else if (id === "walk.next") {
@@ -427,9 +429,10 @@ export function App() {
       "imported",
       "flow",
       "follow",
+      "mapOptions",
     ] as const)
       storage.set(k, s[k]);
-  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow]);
+  }, [s.panes, s.sizes, s.theme, s.themeId, s.accents, s.imported, s.flow, s.follow, s.mapOptions]);
   useEffect(() => {
     if (!s.playing || s.view === "flow") return;
     const timer = setInterval(() => step(1), stepDelay(s.speed));
@@ -526,7 +529,9 @@ export function App() {
             gridTemplateRows: `minmax(0,1fr) ${s.panes.bottom ? "4px " + s.sizes.bottom + "px" : "0 0"}`,
           }}
         >
-          {s.view === "flow" ? (
+          {s.view === "map" ? (
+            <SystemMapView ref={canvas} graph={s.dataset!} />
+          ) : s.view === "flow" ? (
             <FlowView ref={canvas} graph={s.dataset!} machine={machine} />
           ) : (
           <Canvas
@@ -560,7 +565,11 @@ export function App() {
         </div>
         <Handle name="right" />
         <Pane name="right">
-          <Inspector key={`${root}:${machine.name}`} machine={machine} />
+          {s.view === "map" ? (
+            <MapInspector graph={s.dataset!} />
+          ) : (
+            <Inspector key={`${root}:${machine.name}`} machine={machine} />
+          )}
         </Pane>
       </main>
       {s.settings && <ShortcutSheet save={save} />}

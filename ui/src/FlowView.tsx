@@ -111,15 +111,16 @@ export function ViewSwitch() {
   const { s, dispatch } = useStore();
   return (
     <span className="views" role="group" aria-label="Canvas view">
-      {(["states", "flow"] as const).map((v) => (
+      {(["states", "flow", "map"] as const).map((v) => (
         <button
           key={v}
           data-view={v}
           className={s.view === v ? "on" : ""}
           aria-pressed={s.view === v}
+          title={v === "map" ? "Services and how they call each other" : undefined}
           onClick={() => dispatch({ type: "patch", value: { view: v, walk: null, flowWalk: null, playing: false } })}
         >
-          {v === "states" ? "States" : "Flow"}
+          {{ states: "States", flow: "Flow", map: "Map" }[v]}
         </button>
       ))}
     </span>

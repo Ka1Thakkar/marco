@@ -7,6 +7,7 @@ import {
 } from "react";
 import type { Ref } from "./refs";
 import { storage } from "./storage";
+import { DEFAULT_OPTIONS, type MapOptions } from "./mapgraph";
 import type { Theme } from "./themes";
 import type { Comparison, Graph, Transition } from "./types";
 import type { WalkStep } from "./walk";
@@ -60,8 +61,12 @@ export interface AppState {
   imported: Theme[];
   themeProblem: string | null;
   flow: string;
-  /** What the canvas shows: the machines, or how state flows to the picked machine. */
-  view: "states" | "flow";
+  /** What the canvas shows: the machines, how state flows to the picked machine, or the services and how they call each other. */
+  view: "states" | "flow" | "map";
+  /** On the system map: the service, topic or link (`from->to`) picked. */
+  mapFocus: string | null;
+  /** What the system map shows: protocols, confidence, services with no links. */
+  mapOptions: MapOptions;
   /** The flow node a transition's "Show flow" points at, highlighted with its path. */
   flowFocus: string | null;
   walk: { steps: WalkStep[]; i: number } | null;
@@ -112,7 +117,9 @@ export function initialState(): AppState {
     imported: storage.get("imported", []),
     themeProblem: null,
     flow: params.get("flow") ?? storage.get("flow", "choices"),
-    view: params.get("view") === "flow" ? "flow" : "states",
+    view: params.get("view") === "flow" ? "flow" : params.get("view") === "map" ? "map" : "states",
+    mapFocus: null,
+    mapOptions: storage.get("mapOptions", DEFAULT_OPTIONS),
     flowFocus: null,
     walk: null,
     flowWalk: null,
@@ -149,6 +156,7 @@ export function reducer(s: AppState, a: Action): AppState {
         busy: null,
         mode: "explore",
         machine: null,
+        mapFocus: null,
         state: null,
         edge: null,
         file: null,
