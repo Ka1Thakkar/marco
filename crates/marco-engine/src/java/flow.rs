@@ -18,6 +18,7 @@ use super::domains::{enclosing_method, package_of, trigger_of};
 use super::gateway::{self, Forward};
 use super::http::Http;
 use super::{annotations, arguments};
+use crate::config;
 use crate::lang::Flow;
 use crate::source::SourceFile;
 use crate::source::TextFile;
@@ -163,20 +164,116 @@ fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
     (crate::lang::fn_id(&file.rel, owner.as_deref(), &name), shown)
 }
 
+/// What a Spring Data repository offers beyond the methods it declares.
+const CRUD: [&str; 4] = ["CrudRepository", "ListCrudRepository", "JpaRepository", "MongoRepository"];
+/// Before Spring Data 3 these are CRUD repositories too; since then they only
+/// read the collection.
+const PAGING: [&str; 2] = ["PagingAndSortingRepository", "ListPagingAndSortingRepository"];
+
+/// The routes Spring Data REST serves for a repository:
+/// `@RepositoryRestResource(path = "items")` on an interface gives `/items`,
+/// `/items/{id}` and `/items/search/<method>` for each query it declares. Only
+/// a path the code names is used; one derived from the entity's plural is not.
+/// Returns (verb, path, where).
+fn repository_routes<'t>(
+    file: &'t SourceFile,
+    class: &Class,
+    decl: Node<'t>,
+    consts: &Constants,
+    base: &str,
+    old: bool,
+) -> Vec<(&'static str, String, Node<'t>)> {
+    let src = file.text.as_str();
+    // `(path, exported)` of an annotation of the resource kind.
+    let resource = |n: Node<'t>| {
+        let (_, a) = annotations(n, src).into_iter().find(|(a, _)| matches!(a.as_str(), "RepositoryRestResource" | "RestResource"))?;
+        let exported = !arguments(a, &["exported"], src).iter().any(|v| text(*v, src) == "false");
+        Some((arguments(a, &["path"], src).first().and_then(|v| consts.value(class.file, *v)), exported))
+    };
+    let Some((Some(path), true)) = resource(decl) else { return Vec::new() };
+    let extends = |names: &[&str]| class.supers.iter().any(|s| names.contains(&s.as_str()));
+    let crud = extends(&CRUD) || (old && extends(&PAGING));
+    if !crud && !extends(&PAGING) {
+        return Vec::new();
+    }
+    let item = format!("{path}/{{id}}");
+    let mut out = vec![("GET", path.clone(), decl)];
+    if crud {
+        out.push(("POST", path.clone(), decl));
+        out.extend(["GET", "PUT", "PATCH", "DELETE"].map(|v| (v, item.clone(), decl)));
+    }
+    for m in body_members(decl).into_iter().filter(|m| m.kind() == "method_declaration" && m.child_by_field_name("body").is_none()) {
+        let Some(name) = m.child_by_field_name("name").map(|v| text(v, src)) else { continue };
+        let (given, exported) = resource(m).unwrap_or((None, true));
+        // An overridden CRUD method can take its verb away.
+        let verbs: &[&str] = match name {
+            "save" => &["POST", "PUT", "PATCH"],
+            "delete" | "deleteById" => &["DELETE"],
+            "findById" | "findAll" => &["GET"],
+            _ => &[],
+        };
+        if !verbs.is_empty() {
+            let gone = if name == "findAll" { &path } else { &item };
+            out.retain(|(v, p, _)| exported || !verbs.contains(v) || (*v == "GET" && p != gone));
+            continue;
+        }
+        let query = ["find", "read", "get", "query", "search", "stream", "count", "exists"].iter().any(|w| name.starts_with(w))
+            || annotations(m, src).iter().any(|(a, _)| a == "Query");
+        if exported && query {
+            out.push(("GET", format!("{path}/search/{}", given.unwrap_or_else(|| name.to_string())), m));
+        }
+    }
+    out.into_iter().map(|(v, p, n)| (v, spring_path(base, &p), n)).collect()
+}
+
 /// Spring MVC routes: `@RequestMapping` on the class gives the prefix, a
 /// mapping annotation on a method gives the method and path.
 /// Spring Cloud Gateway routes are routes too, each forwarding to a URL.
-fn routes<'f>(files: &'f [SourceFile], classes: &[Class], consts: &Constants, gateways: &'f [(Forward, Location, String)], flow: &mut Flow) {
-    // (verb, path, location, handler, module, forwarded URL) for every route, before the ids are named.
+fn routes<'f>(
+    files: &'f [SourceFile],
+    resources: &[TextFile],
+    classes: &[Class],
+    consts: &Constants,
+    gateways: &'f [(Forward, Location, String)],
+    flow: &mut Flow,
+) {
+    // (verb, path, location, handler, module, framework, forwarded URL) for every route, before the ids are named.
     #[allow(clippy::type_complexity)]
-    let mut found: Vec<(String, String, Location, String, Option<&str>, Option<(String, String)>)> = Vec::new();
+    let mut found: Vec<(String, String, Location, String, Option<&str>, &str, Option<(String, String)>)> = Vec::new();
     for (route, at, handler) in gateways {
         let verbs = if route.verbs.is_empty() { vec!["*".to_string()] } else { route.verbs.clone() };
+        let framework = if route.zuul { "zuul" } else { "spring-cloud-gateway" };
         for pattern in &route.patterns {
             for verb in &verbs {
                 let forward = (verb.clone(), route.url(pattern));
-                found.push((verb.clone(), spring_path("", pattern), at.clone(), handler.clone(), service(&at.file), Some(forward)));
+                found.push((
+                    verb.clone(),
+                    spring_path("", pattern),
+                    at.clone(),
+                    handler.clone(),
+                    route.app.as_deref().or_else(|| service(&at.file)),
+                    framework,
+                    Some(forward),
+                ));
             }
+        }
+    }
+    let mut bases: HashMap<Option<&str>, String> = HashMap::new();
+    let mut olds: HashMap<Option<&str>, bool> = HashMap::new();
+    for class in classes.iter().filter(|c| c.interface && files[c.file].text.contains("RepositoryRestResource")) {
+        let file = &files[class.file];
+        let Some(decl) = declaration(file, class) else { continue };
+        let module = service(&file.rel);
+        let base = bases.entry(module).or_insert_with(|| {
+            let own = resources.iter().filter(|r| service(&r.rel) == module && r.text.contains("rest"));
+            let mut set = own.flat_map(|r| config::spring_properties(&r.rel, &r.text));
+            set.find(|p| matches!(p.key.as_str(), "spring.data.rest.base-path" | "spring.data.rest.basePath")).map(|p| p.value).unwrap_or_default()
+        });
+        // Spring Data 3 moved from `javax.persistence` to `jakarta.persistence`.
+        let old =
+            *olds.entry(module).or_insert_with(|| files.iter().any(|f| service(&f.rel) == module && f.text.contains("import javax.persistence")));
+        for (verb, path, at) in repository_routes(file, class, decl, consts, base, old) {
+            found.push((verb.to_string(), path, loc(file, at), String::new(), module, "spring-data-rest", None));
         }
     }
     for class in classes.iter().filter(|c| !c.interface) {
@@ -205,7 +302,7 @@ fn routes<'f>(files: &'f [SourceFile], classes: &[Class], consts: &Constants, ga
                     for prefix in &prefixes {
                         for path in paths(args, class.file, src, consts) {
                             for verb in &verbs {
-                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel), None));
+                                found.push((verb.clone(), spring_path(prefix, &path), loc(file, m), id.clone(), service(&file.rel), "spring", None));
                             }
                         }
                     }
@@ -216,8 +313,7 @@ fn routes<'f>(files: &'f [SourceFile], classes: &[Class], consts: &Constants, ga
     // Several services in one repository each serve their own routes.
     let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).collect();
     let qualify = services.len() > 1;
-    for (verb, path, at, id, service, forward) in found {
-        let framework = if forward.is_some() { "spring-cloud-gateway" } else { "spring" };
+    for (verb, path, at, id, service, framework, forward) in found {
         let route = flow.http_route(&verb, &path, at.clone(), &id, framework, service.filter(|_| qualify));
         if let Some((method, url)) = forward {
             flow.http_forward(&route, &method, &url, at);
@@ -604,7 +700,7 @@ pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) 
     let http = Http::new(files, &classes, &consts);
     let mut gateways: Vec<(Forward, Location, String)> = gateway::configured(resources).into_iter().map(|(f, at)| (f, at, String::new())).collect();
     gateways.extend(http.gateway_routes(&mut flow));
-    routes(files, &classes, &consts, &gateways, &mut flow);
+    routes(files, resources, &classes, &consts, &gateways, &mut flow);
     let (events, topics) = listeners(files, &classes, &consts, &mut flow);
     publishers(files, &events, &topics, &consts, &mut flow);
     http.clients(&mut flow);

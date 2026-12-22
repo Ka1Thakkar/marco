@@ -4,7 +4,7 @@
 //! line it was set on, so a link resolved through it can show where a URL came
 //! from.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_language::SupportLang;
@@ -32,6 +32,9 @@ pub(crate) enum Kind {
     Manifest,
     /// A Spring Boot `application*.yml` or `.properties` (also `bootstrap*`).
     Spring,
+    /// A file in a folder of `src/main/resources`, which a Spring Cloud Config
+    /// server may hand to the service it is named after (`shared/orders.yml`).
+    Shared,
 }
 
 const MANIFESTS: [&str; 11] = [
@@ -80,7 +83,70 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     if spring_profile(rel).is_some() && !rel.split('/').any(|p| p == "test" || p.starts_with("test-") || p.ends_with("Test")) {
         return Some(Kind::Spring);
     }
+    if (yaml || lower.ends_with(".properties"))
+        && !lower.starts_with("messages")
+        && let Some((_, inside)) = rel.split_once("src/main/resources/")
+        && inside.contains('/')
+        && !["i18n/", "static/", "templates/"].iter().any(|w| inside.contains(w))
+        // Migrations, wherever the path says so.
+        && !["changelog", "liquibase", "migration", "flyway"].iter().any(|w| rel.to_ascii_lowercase().contains(w))
+    {
+        return Some(Kind::Shared);
+    }
     None
+}
+
+/// The folders Spring Cloud Config servers in the workspace serve from their
+/// classpath (`search-locations: classpath:/shared`), each with the file that
+/// says so. `files` are (path, text).
+pub(crate) fn served_folders<'a>(files: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, &'a str)> {
+    let mut out: Vec<(String, &str)> = Vec::new();
+    for (rel, text) in files.filter(|(rel, text)| text.contains("classpath:") && kind(rel) == Some(Kind::Spring)) {
+        let Some(at) = rel.find("src/main/resources/").map(|i| i + "src/main/resources".len()) else { continue };
+        for p in spring_properties(rel, text) {
+            let key = p.key.replace(['-', '_'], "").to_ascii_lowercase();
+            if !key.starts_with("spring.cloud.config.server.native.searchlocations") {
+                continue;
+            }
+            for place in p.value.split(',') {
+                let folder = place.trim().strip_prefix("classpath:").and_then(|f| join(&rel[..at], f.trim_matches('/')));
+                // The root of the classpath holds the server's own configuration.
+                if let Some(f) = folder.filter(|f| f.len() > at && !out.iter().any(|(o, _)| o == f)) {
+                    out.push((f, rel));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The application and profile a served file's name stands for: `orders`, or
+/// `orders-docker` when `docker` is one of the `profiles`. `known` names are
+/// applications whatever they end in.
+pub(crate) fn application<'s>(stem: &'s str, known: impl Fn(&str) -> bool, profiles: &BTreeSet<String>) -> (&'s str, &'s str) {
+    if let Some(profile) = stem.strip_prefix("application-") {
+        return ("application", profile);
+    }
+    if known(stem) {
+        return (stem, "");
+    }
+    let mut parts = stem.match_indices('-').map(|(i, _)| (&stem[..i], &stem[i + 1..]));
+    parts.find(|(name, profile)| !name.is_empty() && profiles.contains(*profile)).unwrap_or((stem, ""))
+}
+
+/// The Spring profiles a workspace uses: the usual names, and those its
+/// `application-<profile>` files are for.
+pub(crate) fn profiles<'a>(files: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let usual =
+        ["default", "dev", "development", "docker", "k8s", "kubernetes", "local", "prod", "production", "qa", "stage", "staging", "test", "uat"];
+    let named = files.filter_map(spring_profile).filter(|p| !p.is_empty());
+    usual.into_iter().chain(named).map(str::to_string).collect()
+}
+
+/// A file's name without its folder and extension.
+pub(crate) fn stem(rel: &str) -> &str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
 /// For a Spring Boot configuration file, the profile it is for: `""` for
@@ -671,6 +737,9 @@ mod tests {
         assert_eq!(kind("orders/src/main/resources/bootstrap.yaml"), Some(Kind::Spring));
         assert_eq!(kind("orders/src/test/resources/application.yml"), None);
         assert_eq!(kind("orders/src/main/resources/applications.yml"), None);
+        assert_eq!(kind("config/src/main/resources/shared/orders.yml"), Some(Kind::Shared));
+        assert_eq!(kind("config/src/main/resources/shared/application.yml"), Some(Kind::Spring));
+        assert_eq!(kind("orders/src/main/resources/db/changelog/001.yaml"), None);
         assert_eq!(spring_profile("a/application-docker.yml"), Some("docker"));
     }
 
@@ -693,6 +762,18 @@ mod tests {
         let p = spring_properties("r/application-k8s.properties", "# c\nserver.port=8081\norders.url : http://orders\\:80/\\\n  api\nflag\n");
         let got: Vec<(&str, &str, usize, &str)> = p.iter().map(|p| (p.key.as_str(), p.value.as_str(), p.line, p.profile.as_str())).collect();
         assert_eq!(got, [("server.port", "8081", 2, "k8s"), ("orders.url", "http://orders:80/api", 3, "k8s"), ("flag", "", 5, "k8s")]);
+    }
+
+    #[test]
+    fn served_files_name_an_application_and_a_profile() {
+        let profiles = profiles(["orders/src/main/resources/application-blue.yml"].into_iter());
+        let of = |stem: &'static str| application(stem, |n| n == "orders-dev", &profiles);
+        assert_eq!(of("orders"), ("orders", ""));
+        assert_eq!(of("orders-docker"), ("orders", "docker"));
+        assert_eq!(of("orders-blue"), ("orders", "blue"));
+        assert_eq!(of("orders-history"), ("orders-history", ""));
+        assert_eq!(of("orders-dev"), ("orders-dev", ""));
+        assert_eq!(of("application-anything"), ("application", "anything"));
     }
 
     #[test]

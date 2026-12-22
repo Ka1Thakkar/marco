@@ -554,7 +554,7 @@ These goldens score state machines, not links, so the scores are the check that 
 | customers-orders, ftgo | 14 and 36 services from compose files and Dockerfiles; no HTTP clients in these repositories. |
 | the rest | No link changes. |
 
-Indexing time is unchanged (trigger, the largest checkout, takes 17.6 to 18.4 seconds with either build). Java HTTP clients (`RestTemplate`, `RestClient`, `WebClient`, Feign) and Spring `application.yml` placeholders are next; the system map view will draw these services and the links between them. Accuracy against the 2024 architecture recovery dataset (plan §7.4) is not measured yet.
+Indexing time is unchanged (trigger, the largest checkout, takes 17.6 to 18.4 seconds with either build). Java HTTP clients (`RestTemplate`, `RestClient`, `WebClient`, Feign) and Spring `application.yml` placeholders are next; the system map view will draw these services and the links between them. Accuracy against the 2024 architecture recovery dataset is measured below.
 
 ### Java HTTP clients and Spring configuration, 2026-12-21
 
@@ -574,6 +574,34 @@ Indexing time is unchanged within run-to-run noise (opencode took 4.4 to 6.6 sec
 Databases on the system map: a compose or Helm service whose image (or the image its Dockerfile builds `FROM`) is a known database engine is marked as one, and every service whose settings name its host gets a `persistsTo` link that lists those settings, with passwords masked. A compose `depends_on` on a database, with no setting naming it, gives a medium-confidence link. Across the evaluation checkouts this adds 33 links and changes nothing else; no golden report changes. ftgo's services reach `mysql` and `dynamodblocal` through `SPRING_DATASOURCE_URL` and the DynamoDB endpoint; trigger.dev's webapp reaches Postgres, ClickHouse, Redis and MinIO; multi-framework-microservices only names its databases through `depends_on`, so its two links are medium. Compose interpolation now also reads nested defaults (`${URL:-http://${USER:-default}@clickhouse}`), which ended trigger.dev's ClickHouse URL in a stray `}` before.
 
 Python messaging and LangGraph: none of the evaluation checkouts use Kafka, SQS or LangGraph from Python, so none of their graphs or golden reports change. Checked by hand on four public projects instead. In react-agent and open_deep_research, all eight `StateGraph`s are read with the nodes and edges their source declares, `Command(goto=...)` and `Send` fan-outs included. In cosmicpython's code, the Redis channel it consumes and the one it publishes are both found; the publisher is handed in as a parameter, so that link is low confidence. confluent-kafka-python's examples mostly take their topic from the command line, which is not read, and give one topic. Redis streams and SQS are covered by tests only.
+
+### Architecture recovery dataset, 2026-12-22
+
+The system map is now scored on the dataset of Schneider et al., "Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications" ([paper](https://arxiv.org/abs/2412.08352), [dataset](https://github.com/M3SOulu/SARbenchmarks) at 1b89944): 17 Java and Spring applications whose 182 components, 385 connections and 160 endpoints were listed by hand. Precision / recall / F1:
+
+| | marco before | marco after | Code2DFD | MicroDepGraph (10 apps) | RAD (13 apps) |
+| --- | --- | --- | --- | --- | --- |
+| Components | 0.61 / 0.75 / 0.67 | 0.92 / 0.75 / 0.82 | 0.97 / 0.98 / 0.98 | 1.00 / 0.76 / 0.87 | |
+| Connections | 0.93 / 0.06 / 0.12 | 0.96 / 0.11 / 0.20 | 0.95 / 0.83 / 0.89 | 0.98 / 0.51 / 0.67 | none found |
+| between application services and databases only | 0.96 / 0.25 / 0.40 | 0.98 / 0.46 / 0.63 | | | |
+| Endpoints | 0.98 / 0.77 / 0.86 | 0.87 / 0.84 / 0.85 | 0.87 / 0.54 / 0.66 | | 0.94 / 0.68 / 0.79 |
+
+The other tools' scores are recomputed from the verdicts in the dataset. The paper's authors judged matches by hand; marco's were matched by a script, on names without case and separators plus six pairs set by hand. A service listed twice counts as wrong, a database link counts in either direction, and a gateway's wildcard routes are not scored as endpoints. "Before" is the state these fixes started from. They were chosen by reading this dataset's misses, so the "after" column is not an independent measurement.
+
+What changed:
+
+- A compose service that only names an image joins the folder the image is built from. A shared name alone is not enough (`temporalio/ui` is not built from `ui/`): the publisher's images must be called like two or more folders, or an image and its service both like one. This removes 44 of 47 duplicates.
+- A Dockerfile in `docker/` or `src/main/docker/` belongs to the module around it. One at the root of a Maven or Gradle build of several modules is shared by them and is not a service.
+- Zuul routes (`zuul.routes`) are routes of the gateway that forward to a service, like Spring Cloud Gateway's.
+- Files a Spring Cloud Config server serves from its classpath (`search-locations: classpath:/shared`) are read as the properties of the service each is named after.
+- Client URLs are followed through a method of the same class, with its arguments filled in, and through a local set in branches when only one branch gives a known URL. `RestOperations` and `OAuth2RestOperations` count as clients.
+- `@RepositoryRestResource(path = "items")` declares the routes Spring Data REST serves.
+
+Endpoint precision fell because of the last one: 18 of the 20 endpoints counted as wrong are item and search routes (`/items/{id}`, `/items/search/findByName`) that Spring Data REST serves and the ground truth does not list. The other two lack the service's context path (`/uaa/users`).
+
+Of the 341 connections still missed, 292 involve a config server, a registry, monitoring, tracing or logs, a message broker, an external site or the "user", which the map does not draw. The other 49 are mostly gateways with no route marco reads (Zuul routing by registry name alone, Apache configuration), token checks against an auth server, and databases that no compose file declares.
+
+All 19 goldens give identical reports before and after. Across the evaluation checkouts, services change in four: terrakube's API, executor, registry and UI and trigger.dev's webapp and supervisor are now one service each instead of two, actual's `docker` folder is no longer a service of its own, and woodpecker's is now the server at the root of the repository, which owns its endpoints.
 
 ## Baseline, 2026-12-08
 

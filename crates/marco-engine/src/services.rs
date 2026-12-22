@@ -77,6 +77,8 @@ impl Service {
 #[derive(Default, Debug)]
 pub(crate) struct Services {
     pub list: Vec<Service>,
+    /// Files a config server hands to another service, and that service.
+    served: BTreeMap<String, usize>,
 }
 
 /// A URL a client may call, with the settings that gave its placeholders values.
@@ -179,6 +181,136 @@ fn env_rank(rel: &str) -> u8 {
     } else {
         2
     }
+}
+
+/// The repository an image names, lowercased: `registry/org/name:tag@sha256:…`
+/// without its tag or digest.
+fn repository(image: &str) -> String {
+    let image = image.split('@').next().unwrap_or(image);
+    let last = image.rsplit('/').next().unwrap_or(image);
+    let cut = image.len() - last.len() + last.find(':').unwrap_or(last.len());
+    image[..cut].to_ascii_lowercase()
+}
+
+/// A name with its case and separators dropped: `OrderService`, `order-service`.
+fn plain(name: &str) -> String {
+    name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The folder of the module a Dockerfile at `folder` packages. A folder that
+/// only holds build files (`orders/docker`, `orders/src/main/docker`) belongs to
+/// the module around it. `None` for one at the root of a Maven or Gradle build of
+/// several modules (`builds`), where it is shared by them and deploys none in
+/// particular; any other root is a module with code of its own.
+fn packaged(folder: &str, modules: &BTreeSet<&str>, builds: &BTreeSet<&str>) -> Option<String> {
+    if folder.is_empty() || modules.contains(folder) {
+        return Some(folder.to_string());
+    }
+    let inside = |m: &str| if m.is_empty() { Some(folder) } else { folder.strip_prefix(m).and_then(|r| r.strip_prefix('/')) };
+    let Some((module, rest)) = modules.iter().filter_map(|m| Some((*m, inside(m)?))).max_by_key(|(m, _)| m.len()) else {
+        return Some(folder.to_string());
+    };
+    if !rest.starts_with("src/main/") && !basename(folder).eq_ignore_ascii_case("docker") {
+        return Some(folder.to_string());
+    }
+    let aggregator = module.is_empty() && builds.contains("") && builds.len() > 1;
+    (!aggregator).then(|| module.to_string())
+}
+
+/// Join each compose service that only names an image to the folder the image
+/// is built from, so one service is not listed twice. A shared name is not
+/// enough: `temporalio/ui` is not built from `ui/`. The image's publisher has to
+/// be this repository's: its images and the compose services running them are
+/// called like two or more folders, or one is called like a folder twice over
+/// (`orders: shop/orders`). Then each of its images joins the folder it, or its
+/// compose service, is called or ends in (`shop/basic-orders`, `shop-orders`),
+/// or whose application (`named`) the compose service is called after. The
+/// same goes for images several of which put one prefix before folder names.
+fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
+    // Folder → the names it goes by.
+    let folders: Vec<(String, String, Option<String>)> = list
+        .iter()
+        .filter(|s| matches!(s.source, "dockerfile" | "package"))
+        .filter_map(|s| s.root.clone().filter(|r| !r.is_empty()))
+        .map(|r| (basename(&r).to_ascii_lowercase(), named.get(&r).map(|n| plain(n)), r))
+        .map(|(name, app, root)| (root, name, app))
+        .collect();
+    let only = |mut found: Vec<&String>| {
+        found.dedup();
+        match found.as_slice() {
+            [one] => Some(one.to_string()),
+            _ => None,
+        }
+    };
+    let images: Vec<(usize, String)> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.source == "compose" && s.root.is_none() && datastore(s).is_none())
+        .filter_map(|(i, s)| s.image.as_deref().map(|image| (i, repository(image))))
+        .collect();
+    let publisher = |repo: &str| repo.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    let called = |name: &str| {
+        let name = plain(name);
+        only(folders.iter().filter(|f| !name.is_empty() && plain(&f.1) == name).map(|f| &f.0).collect())
+    };
+    let application = |name: &str| {
+        let name = plain(name);
+        only(folders.iter().filter(|f| !name.is_empty() && f.2.as_ref() == Some(&name)).map(|f| &f.0).collect())
+    };
+    // The folder a name ends in after a separator, the longest that fits.
+    let ending = |name: &str| {
+        let fits = |f: &str| name.strip_suffix(f).is_some_and(|p| p.ends_with(['-', '_', '.']));
+        let longest = folders.iter().map(|f| f.1.as_str()).filter(|f| fits(f)).max_by_key(|f| f.len())?;
+        only(folders.iter().filter(|f| f.1 == longest).map(|f| &f.0).collect())
+    };
+    // Publisher → the folders its images are called like, and whether one is so twice over.
+    let mut evidence: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+    for (i, repo) in &images {
+        let image = basename(repo);
+        let service = list[*i].name.to_ascii_lowercase();
+        let Some(root) = called(image).or_else(|| ending(image)) else { continue };
+        let twice = called(image).is_some() && (called(&service).as_ref() == Some(&root) || application(&service).as_ref() == Some(&root));
+        let known = evidence.entry(publisher(repo)).or_default();
+        known.0.insert(root);
+        known.1 |= twice;
+    }
+    // An application named after its compose service backs an image of the same publisher up.
+    for (i, repo) in &images {
+        if let (Some(known), Some(root)) = (evidence.get_mut(&publisher(repo)), application(&list[*i].name)) {
+            known.0.insert(root);
+        }
+    }
+    let mut joined: BTreeMap<usize, String> = BTreeMap::new();
+    for (i, repo) in &images {
+        let publisher = publisher(repo);
+        if !evidence.get(&publisher).is_some_and(|(roots, twice)| *twice || roots.len() > 1) {
+            continue;
+        }
+        let image = basename(repo);
+        let service = list[*i].name.to_ascii_lowercase();
+        // An image without a publisher may be anyone's (`nginx`): only its own name counts.
+        let root = if publisher.is_empty() {
+            called(image)
+        } else {
+            called(image).or_else(|| called(&service)).or_else(|| application(&service)).or_else(|| ending(&service)).or_else(|| ending(image))
+        };
+        joined.extend(root.map(|root| (*i, root)));
+    }
+
+    let of_folder = |s: &Service, root: &str| matches!(s.source, "dockerfile" | "package") && s.root.as_deref() == Some(root);
+    for (i, root) in &joined {
+        let Some(folder) = list.iter().position(|s| of_folder(s, root)) else { continue };
+        let (hosts, env) = (list[folder].hosts.clone(), list[folder].env.clone());
+        let s = &mut list[*i];
+        s.root = Some(root.clone());
+        s.hosts.extend(hosts);
+        for (key, settings) in env {
+            for setting in settings {
+                s.set(&key, setting.value, setting.at);
+            }
+        }
+    }
+    list.retain(|s| !joined.values().any(|root| of_folder(s, root)));
 }
 
 /// Discover the services of a workspace from its configuration files.
@@ -292,9 +424,12 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     }
 
     // A folder with a Dockerfile that no compose service builds.
+    let modules: BTreeSet<&str> = of_kind(Kind::Manifest).map(|f| dir(&f.rel)).collect();
+    let jvm = |rel: &str| matches!(basename(rel), "pom.xml" | "build.gradle" | "build.gradle.kts");
+    let builds: BTreeSet<&str> = of_kind(Kind::Manifest).filter(|f| jvm(&f.rel)).map(|f| dir(&f.rel)).collect();
     for file in of_kind(Kind::Dockerfile) {
-        let root = dir(&file.rel).to_string();
-        if built.contains(&file.rel) || list.iter().any(|s| s.root.as_deref() == Some(root.as_str())) {
+        let Some(root) = packaged(dir(&file.rel), &modules, &builds) else { continue };
+        if built.contains(&file.rel) || list.iter().any(|s| s.root.as_deref().is_some_and(|r| r == root || r == dir(&file.rel))) {
             continue;
         }
         let name = if root.is_empty() { "app".to_string() } else { basename(&root).to_string() };
@@ -415,6 +550,16 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
 
+    let mut named: BTreeMap<String, String> = BTreeMap::new();
+    for f in of_kind(Kind::Spring) {
+        let Some((root, _)) = f.rel.split_once("/src/main/") else { continue };
+        let name = config::spring_properties(&f.rel, &f.text).into_iter().find(|p| p.key == "spring.application.name" && !p.value.contains("${"));
+        if let Some(p) = name {
+            named.entry(root.to_string()).or_insert(p.value);
+        }
+    }
+    join_images(&mut list, &named);
+
     // Names are ids: the same name twice is told apart by folder, then by number.
     let mut taken: BTreeSet<String> = BTreeSet::new();
     for s in &mut list {
@@ -430,7 +575,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         s.name = name;
     }
 
-    let mut services = Services { list };
+    let mut services = Services { list, served: BTreeMap::new() };
 
     // `.env` files in a service's folder, the real file before templates.
     let mut envs: Vec<&ConfigFile> = of_kind(Kind::Env).collect();
@@ -477,6 +622,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             }
         }
     }
+    services.serve(files);
     services
 }
 
@@ -510,9 +656,62 @@ fn host_port(url: &str) -> Option<(String, Option<u16>)> {
 }
 
 impl Services {
-    /// The service whose folder holds `rel`: the most specific one.
+    /// Give each service the properties a Spring Cloud Config server in the
+    /// workspace hands it: with `search-locations: classpath:/shared`,
+    /// `shared/orders.yml` is for the application called `orders`, and
+    /// `shared/application.yml` for all of them. They win over a service's own.
+    fn serve(&mut self, files: &[ConfigFile]) {
+        let served = config::served_folders(files.iter().map(|f| (f.rel.as_str(), f.text.as_str())));
+        let hosts: BTreeSet<String> = self.list.iter().filter(|s| s.root.is_some()).flat_map(|s| s.hosts.iter().cloned()).collect();
+        let profiles = config::profiles(files.iter().map(|f| f.rel.as_str()));
+        // (application, profile, server, file)
+        let mut found: Vec<(&str, &str, usize, &ConfigFile)> = Vec::new();
+        for (folder, by) in &served {
+            let Some(server) = self.owner(by) else { continue };
+            for f in files.iter().filter(|f| dir(&f.rel) == folder && matches!(config::kind(&f.rel), Some(Kind::Shared | Kind::Spring))) {
+                let (name, profile) = config::application(config::stem(&f.rel), |n| hosts.contains(&n.to_ascii_lowercase()), &profiles);
+                found.push((name, profile, server, f));
+            }
+        }
+        // What a server hands out does not configure the server itself.
+        for (_, _, server, f) in &found {
+            let props = &mut self.list[*server].props;
+            props.values_mut().for_each(|v| v.retain(|s| s.at.file != f.rel));
+            props.retain(|_, v| !v.is_empty());
+        }
+        // Each file goes before the ones read so far: a service's own file wins
+        // over the one for every service, and no profile over any profile.
+        found.sort_by_key(|(name, profile, _, f)| (*name != "application", profile.is_empty(), std::cmp::Reverse(f.rel.clone())));
+        for (name, _, server, f) in found {
+            let own = self.list.iter().position(|s| s.root.is_some() && s.hosts.contains(&name.to_ascii_lowercase()));
+            let to: Vec<usize> = match own {
+                Some(i) => vec![i],
+                None if name == "application" => (0..self.list.len()).filter(|&i| i != server && !self.list[i].props.is_empty()).collect(),
+                None => continue,
+            };
+            if let Some(i) = own {
+                self.served.insert(f.rel.clone(), i);
+            }
+            for p in config::spring_properties(&f.rel, &f.text).into_iter().rev() {
+                for &i in &to {
+                    let values = self.list[i].props.entry(p.key.clone()).or_default();
+                    values.retain(|v| v.value != p.value);
+                    values.insert(0, Setting { value: p.value.clone(), at: location(&f.rel, p.line, 1) });
+                }
+            }
+        }
+    }
+
+    /// The service a file is for: the one a config server hands it to, else
+    /// the one whose folder holds it, the most specific.
     pub fn owner(&self, rel: &str) -> Option<usize> {
-        self.list.iter().enumerate().filter_map(|(i, s)| s.owns(rel).map(|depth| (depth, i))).max().map(|(_, i)| i)
+        if let Some(i) = self.served.get(rel) {
+            return Some(*i);
+        }
+        // Two services of one folder (`orders`, `orders-migrate`): the one called
+        // like the folder, else one that publishes a port.
+        let rank = |s: &Service| (s.root.as_deref().is_some_and(|r| plain(basename(r)) == plain(&s.name)), !s.ports.is_empty());
+        self.list.iter().enumerate().filter_map(|(i, s)| s.owns(rel).map(|depth| (depth, rank(s), i))).max().map(|(_, _, i)| i)
     }
 
     pub fn of_file(&self, rel: &str) -> Option<&Service> {
@@ -522,6 +721,9 @@ impl Services {
     /// The services whose folders hold `rel`, the most specific first: a
     /// package, then the monorepo image built around it.
     fn enclosing(&self, rel: &str) -> Vec<&Service> {
+        if let Some(i) = self.served.get(rel) {
+            return vec![&self.list[*i]];
+        }
         let mut found: Vec<(usize, &Service)> = self.list.iter().filter_map(|s| s.owns(rel).map(|d| (d, s))).collect();
         found.sort_by_key(|f| std::cmp::Reverse(f.0));
         found.into_iter().map(|(_, s)| s).collect()
@@ -831,15 +1033,8 @@ fn datastore(s: &Service) -> Option<&'static str> {
         return None;
     }
     let word = |text: &str| ENGINES.iter().find(|(w, _)| text.contains(w)).map(|(_, e)| *e);
-    // `registry/org/name:tag@sha256:…`: the repository, without tag or digest.
-    let repo = |image: &str| {
-        let image = image.split('@').next().unwrap_or(image);
-        let last = image.rsplit('/').next().unwrap_or(image);
-        let cut = image.len() - last.len() + last.find(':').unwrap_or(last.len());
-        image[..cut].to_ascii_lowercase()
-    };
     if let Some(image) = s.image.as_deref().or(s.from.as_deref()) {
-        return word(&repo(image));
+        return word(&repository(image));
     }
     matches!(s.source, "compose" | "helm").then(|| word(&name)).flatten()
 }
@@ -1130,6 +1325,107 @@ services:
         // A package's code reads the environment of the image built around it.
         assert_eq!(s.expand("apps/server/src/client.ts", "{env:API_URL}/x")[0].url, "http://api:8000/x");
         assert_eq!(s.of_file("apps/server/src/client.ts").map(|s| s.name.as_str()), Some("server"));
+    }
+
+    fn roots(s: &Services) -> Vec<(&str, Option<&str>)> {
+        s.list.iter().map(|s| (s.name.as_str(), s.root.as_deref())).collect()
+    }
+
+    #[test]
+    fn a_compose_image_joins_the_folder_it_is_built_from() {
+        let compose = "services:\n  orders:\n    image: shop/order-service:1.0\n    environment:\n      STOCK_URL: http://shop-stock:80\n  shop-stock:\n    image: shop/inventory\n  reminder:\n    image: shop/reminders\n  proxy:\n    image: nginx:1.27\n  agent:\n    image: vendor/collector\n  db:\n    image: postgres\n";
+        let s = discover(&files(&[
+            ("docker-compose.yml", compose),
+            ("order-service/pom.xml", ""),
+            ("stock/Dockerfile", "FROM x\n"),
+            ("remainder/pom.xml", ""),
+            ("remainder/src/main/resources/application.yml", "spring.application.name: reminder\n"),
+            // Named like services that run someone else's image: not joined by that alone.
+            ("agent/package.json", "{}"),
+            ("db/package.json", "{}"),
+        ]));
+        assert_eq!(
+            roots(&s),
+            [
+                ("orders", Some("order-service")),
+                ("shop-stock", Some("stock")),
+                ("reminder", Some("remainder")),
+                ("proxy", None),
+                ("agent", None),
+                ("db", None),
+                ("agent-2", Some("agent")),
+                ("db-2", Some("db")),
+            ]
+        );
+        // The folder's code reads the compose service's environment, and answers to both names.
+        assert_eq!(s.expand("order-service/src/A.java", "{env:STOCK_URL}/x")[0].url, "http://shop-stock:80/x");
+        assert_eq!(s.target("http://order-service/x").map(|t| t.service.name.as_str()), Some("orders"));
+
+        // Someone else's image is not built from a folder of the same name.
+        let ui = ("ui/package.json", "{}");
+        let s = discover(&files(&[("docker-compose.yml", "services:\n  temporal-ui:\n    image: temporalio/ui\n"), ui, ("api/go.mod", "")]));
+        assert_eq!(roots(&s), [("temporal-ui", None), ("api", Some("api")), ("ui", Some("ui"))]);
+
+        // Two services of one image: the code is the one's called like its folder, or that has a port.
+        let compose = "services:\n  orders:\n    image: shop/orders\n  orders-migrate:\n    image: shop/orders\n    command: migrate\n";
+        let s = discover(&files(&[("docker-compose.yml", compose), ("orders/Dockerfile", "")]));
+        assert_eq!(roots(&s), [("orders", Some("orders")), ("orders-migrate", Some("orders"))]);
+        assert_eq!(s.of_file("orders/a.py").map(|s| s.name.as_str()), Some("orders"));
+
+        // One prefix before the names of several folders.
+        let compose = "services:\n  a:\n    image: shop/basic-orders\n  b:\n    image: shop/basic-carts\n  c:\n    image: other/my-users\n";
+        let s = discover(&files(&[("docker-compose.yml", compose), ("orders/pom.xml", ""), ("carts/pom.xml", ""), ("users/pom.xml", "")]));
+        assert_eq!(roots(&s), [("a", Some("orders")), ("b", Some("carts")), ("c", None), ("users", Some("users"))]);
+    }
+
+    #[test]
+    fn a_docker_folder_belongs_to_the_module_around_it() {
+        let s = discover(&files(&[
+            ("pom.xml", ""),
+            ("docker/Dockerfile", "FROM x\n"),
+            ("orders/pom.xml", ""),
+            ("orders/src/main/docker/Dockerfile", "FROM x\nENV PORT=1\n"),
+            ("web/package.json", "{}"),
+            ("web/docker/Dockerfile", "FROM node\n"),
+            ("web/nginx/Dockerfile", "FROM nginx\n"),
+        ]));
+        // The one shared by every module is not a service.
+        assert_eq!(roots(&s), [("orders", Some("orders")), ("web", Some("web")), ("nginx", Some("web/nginx"))]);
+        assert_eq!(s.list[0].env["PORT"][0].value, "1");
+        // A root with code of its own beside other packages is a service.
+        let s = discover(&files(&[("package.json", "{}"), ("docs/package.json", "{}"), ("docker/Dockerfile", "FROM node\n")]));
+        assert_eq!(roots(&s), [("app", Some("")), ("docs", Some("docs"))]);
+        assert_eq!(s.of_file("src/a.ts").map(|s| s.name.as_str()), Some("app"));
+        // One module: its Dockerfile deploys it. No manifest at all: the folder is all there is.
+        assert_eq!(roots(&discover(&files(&[("go.mod", ""), ("docker/Dockerfile", "")]))), [("app", Some(""))]);
+        assert_eq!(roots(&discover(&files(&[("docker/Dockerfile", "")]))), [("docker", Some("docker"))]);
+    }
+
+    #[test]
+    fn a_config_server_hands_files_to_the_services_they_name() {
+        let s = discover(&files(&[
+            ("docker-compose.yml", "services:\n  config:\n    build: ./config\n  orders:\n    build: ./orders\n  mongo:\n    image: mongo\n"),
+            ("config/src/main/resources/application.yml", "spring.cloud.config.server.native.search-locations: classpath:/shared\n"),
+            ("config/src/main/resources/shared/application.yml", "stock.url: http://everyone\nusers.url: http://users\n"),
+            (
+                "config/src/main/resources/shared/orders.yml",
+                "stock.url: http://stock\nspring.data.mongodb.host: mongo\n---\nspring.profiles: dev\nstock.url: http://stock-dev\n",
+            ),
+            ("config/src/main/resources/shared/orders-docker.yml", "stock.url: http://stock-docker\n"),
+            ("config/src/main/resources/other/orders.yml", "users.url: http://not-served\n"),
+            ("orders/src/main/resources/application.yml", "stock.url: http://localhost\n"),
+        ]));
+        let first = |name: &str| s.expand("orders/src/A.java", &format!("{{env:{name}}}"))[0].url.clone();
+        assert_eq!(first("stock.url"), "http://stock");
+        assert_eq!(first("users.url"), "http://users");
+        // No profile first, then the file's other documents, then a profile's file.
+        let all: Vec<String> = s.expand("orders/src/A.java", "{env:stock.url}").into_iter().map(|e| e.url).collect();
+        assert_eq!(all, ["http://stock", "http://stock-dev", "http://stock-docker", "http://everyone", "http://localhost"]);
+        assert_eq!(s.of_file("config/src/main/resources/shared/orders.yml").map(|s| s.name.as_str()), Some("orders"));
+        assert_eq!(s.of_file("config/src/main/resources/other/orders.yml").map(|s| s.name.as_str()), Some("config"));
+        assert!(s.list[0].props.keys().all(|k| k.starts_with("spring.cloud")), "the server does not read what it serves");
+        let links: Vec<(String, String)> = s.persists().into_iter().map(|e| (e.from, e.to)).collect();
+        assert_eq!(links, [("service:orders".to_string(), "service:mongo".to_string())]);
     }
 
     #[test]
