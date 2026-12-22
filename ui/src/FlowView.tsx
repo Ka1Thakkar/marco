@@ -107,7 +107,7 @@ export function FlowKey({ flow }: { flow: Flow }) {
 }
 
 /** Switch the canvas between the machines and the flow into the picked one. */
-export function ViewSwitch() {
+export function ViewSwitch({ mapOnly = false }: { mapOnly?: boolean }) {
   const { s, dispatch } = useStore();
   return (
     <span className="views" role="group" aria-label="Canvas view">
@@ -115,9 +115,10 @@ export function ViewSwitch() {
         <button
           key={v}
           data-view={v}
-          className={s.view === v ? "on" : ""}
-          aria-pressed={s.view === v}
-          title={v === "map" ? "Services and how they call each other" : undefined}
+          className={s.view === v || (mapOnly && v === "map") ? "on" : ""}
+          aria-pressed={s.view === v || (mapOnly && v === "map")}
+          disabled={mapOnly && v !== "map"}
+          title={v === "map" ? "Services and how they call each other" : mapOnly ? "No state machines were found in this folder" : undefined}
           onClick={() => dispatch({ type: "patch", value: { view: v, walk: null, flowWalk: null, playing: false } })}
         >
           {{ states: "States", flow: "Flow", map: "Map" }[v]}

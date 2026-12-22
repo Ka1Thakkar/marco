@@ -35,7 +35,7 @@ export function graphMap(graph: Graph, mode: string): Map_ {
  * direction calls go. Events go through a topic. Clicking a service or an arrow
  * lights it and lists its calls in the inspector.
  */
-export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph }>(function SystemMapView({ graph }, ref) {
+export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boolean }>(function SystemMapView({ graph, mapOnly = false }, ref) {
   const { s, dispatch } = useStore();
   const { svg, world, moved, zoom, fitBox, handlers } = useCamera(".mn,.ml");
   const options = s.mapOptions;
@@ -73,7 +73,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph }>(function Sy
             </button>
           </>
         )}
-        <ViewSwitch />
+        <ViewSwitch mapOnly={mapOnly} />
         <span className="views mapfilter" role="group" aria-label="Protocols">
           {PROTOCOLS.filter(([p]) => present.has(p)).map(([p, name]) => (
             <button key={p} data-protocol={p} className={options.protocols.includes(p) ? "on" : ""} aria-pressed={options.protocols.includes(p)} onClick={() => toggle(p)}>

@@ -44,7 +44,8 @@ code did to them.
 - **System map.** Services from docker-compose, Helm, Dockerfiles and package
   manifests, and the calls between them: HTTP requests matched to the endpoint
   another service serves, and events through their topic. Pick an arrow to see
-  each call's client code, handler and the config that filled in its URL.
+  each call's client code, handler and the config that filled in its URL. A
+  folder with services but no state machines opens on its map.
 - **Compare.** Diff the machines on any two Git refs, or a ref and your working
   tree. Added, removed and changed states and transitions are marked in place.
 - **Data shapes.** The fields of the record that holds each state.
