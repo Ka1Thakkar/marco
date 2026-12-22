@@ -27,7 +27,7 @@ use crate::syntax::{loc, named_children, one_line, text, walk};
 use marco_graph::Location;
 
 /// `RestTemplate` methods and the HTTP method each sends (`""`: given as an argument).
-const REST_TEMPLATE: [(&str, &str); 12] = [
+pub(crate) const REST_TEMPLATE: [(&str, &str); 12] = [
     ("getForObject", "GET"),
     ("getForEntity", "GET"),
     ("postForObject", "POST"),
@@ -43,11 +43,11 @@ const REST_TEMPLATE: [(&str, &str); 12] = [
 ];
 const TEMPLATES: [&str; 3] = ["RestTemplate", "TestRestTemplate", "OAuth2RestTemplate"];
 /// The verbs of the fluent clients: `webClient.get().uri(...)`.
-const VERBS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
+pub(crate) const VERBS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
 
 /// Spring placeholders in an annotation value as `{env:...}` markers:
 /// `${orders.url}` → `{env:orders.url}`, `${orders.url:http://x}` → `{env:orders.url=http://x}`.
-pub(super) fn placeholders(s: &str) -> String {
+pub(crate) fn placeholders(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("${") {
@@ -100,7 +100,7 @@ fn gateway(mut n: Node, src: &str) -> bool {
 }
 
 /// `base` and `path` joined by one slash; an empty side adds nothing.
-fn join(base: &str, path: &str) -> String {
+pub(crate) fn join(base: &str, path: &str) -> String {
     match (base.is_empty(), path.is_empty()) {
         (true, _) => path.to_string(),
         (_, true) => base.to_string(),
@@ -876,7 +876,7 @@ impl<'a, 't> Http<'a, 't> {
 }
 
 /// `"%s/orders/%d"` with its arguments put in.
-fn format_spec(spec: &str, values: &mut dyn Iterator<Item = String>) -> String {
+pub(crate) fn format_spec(spec: &str, values: &mut dyn Iterator<Item = String>) -> String {
     let mut out = String::new();
     let mut chars = spec.chars().peekable();
     while let Some(c) = chars.next() {

@@ -469,6 +469,10 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
             return None;
         }
     }
+    // Only unknowns lined up against the route's literals: nothing says it is this route.
+    if exact == 0 && !certain {
+        return None;
+    }
     (route.len() == client.len()).then_some((exact, certain))
 }
 
