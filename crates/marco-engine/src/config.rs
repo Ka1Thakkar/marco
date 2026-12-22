@@ -140,13 +140,16 @@ pub(crate) fn jvm_build(rel: &str) -> bool {
 }
 
 /// The libraries a Maven or Gradle build file declares, by artifact name, each
-/// with its line. Commented ones, managed versions and test libraries are left out.
+/// with its line. Commented ones, managed versions, and what
+/// tests and build plugins use are left out.
 pub(crate) fn libraries(rel: &str, text: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     if rel.ends_with("pom.xml") {
         // Blank a region but keep its lines.
         let mut text = text.to_string();
-        for (open, close) in [("<!--", "-->"), ("<dependencyManagement>", "</dependencyManagement>"), ("<exclusions>", "</exclusions>")] {
+        for (open, close) in
+            [("<!--", "-->"), ("<dependencyManagement>", "</dependencyManagement>"), ("<exclusions>", "</exclusions>"), ("<build>", "</build>")]
+        {
             while let Some(i) = text.find(open) {
                 let end = text[i..].find(close).map_or(text.len(), |e| i + e + close.len());
                 let blank: String = text[i..end].chars().filter(|c| *c == '\n').collect();
@@ -164,8 +167,15 @@ pub(crate) fn libraries(rel: &str, text: &str) -> Vec<(String, usize)> {
             out.push((name.trim().to_string(), line));
         }
     } else if jvm_build(rel) {
+        let mut commented = false;
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
+            // Only where a line starts with it: `"**/*.java"` opens no comment.
+            commented |= line.starts_with("/*");
+            if commented {
+                commented = !line.contains("*/");
+                continue;
+            }
             let word = line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
             if !matches!(word, "compile" | "implementation" | "api" | "runtime" | "runtimeOnly") {
                 continue;
@@ -729,10 +739,14 @@ mod tests {
 
     #[test]
     fn build_files_declare_libraries() {
-        let pom = "<project>\n<artifactId>self</artifactId>\n<!-- <dependency><artifactId>old</artifactId></dependency>\n-->\n<dependencyManagement><dependencies><dependency><artifactId>managed</artifactId></dependency></dependencies></dependencyManagement>\n<dependencies>\n<dependency>\n<groupId>g</groupId>\n<artifactId>used</artifactId>\n<exclusions><exclusion><artifactId>left-out</artifactId></exclusion></exclusions>\n</dependency>\n<dependency><artifactId>checks</artifactId><scope>test</scope></dependency>\n</dependencies></project>";
+        let pom = "<project>\n<artifactId>self</artifactId>\n<!-- <dependency><artifactId>old</artifactId></dependency>\n-->\n<dependencyManagement><dependencies><dependency><artifactId>managed</artifactId></dependency></dependencies></dependencyManagement>\n<dependencies>\n<dependency>\n<groupId>g</groupId>\n<artifactId>used</artifactId>\n<exclusions><exclusion><artifactId>left-out</artifactId></exclusion></exclusions>\n</dependency>\n<dependency><artifactId>checks</artifactId><scope>test</scope></dependency>\n</dependencies>\n<build><plugins><plugin><dependencies><dependency><artifactId>tool</artifactId></dependency></dependencies></plugin></plugins></build></project>";
         assert_eq!(libraries("a/pom.xml", pom), [("used".to_string(), 9)]);
-        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies {\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n}";
-        assert_eq!(libraries("build.gradle", gradle), [("one".to_string(), 3), ("two".to_string(), 4)]);
+        let gradle = "bootJar { requiresUnpack = ['g:unpacked'] }\ndependencies { exclude '**/*.x'\n  compile 'g:one:1'\n  implementation(\"g:two\")\n  testImplementation 'g:three'\n  // api 'g:four'\n  implementation project(':five')\n  /*\n  api 'g:six'\n  */\n  api 'g:seven'\n}";
+        assert_eq!(libraries("build.gradle", gradle), [("one".to_string(), 3), ("two".to_string(), 4), ("seven".to_string(), 11)]);
+        // Malformed: no panic, nothing made up.
+        for text in ["<!-- <dependency>", "<dependency><artifactId>é", "<dependency>\r\n</dependency>", "<build>"] {
+            assert!(libraries("pom.xml", text).is_empty());
+        }
         assert!(libraries("package.json", "{}").is_empty());
     }
 

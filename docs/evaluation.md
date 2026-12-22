@@ -615,7 +615,7 @@ Components, endpoints and connections between application services and databases
 
 Three kinds of evidence make the 207 edges found:
 
-- A setting names its host (105, high confidence): `eureka.client.serviceUrl.defaultZone`, `KAFKA_BROKERS`, `OTEL_EXPORTER_OTLP_ENDPOINT`. A setting a config server hands to every service is ignored for one whose build file has none of the product's client libraries.
+- A setting names its host (105, high confidence): `eureka.client.serviceUrl.defaultZone`, `KAFKA_BROKERS`, `OTEL_EXPORTER_OTLP_ENDPOINT`. A setting a config server hands to every service is ignored for one whose build file has client libraries marco knows, but none for that product.
 - The build file has the client library (87, medium): `spring-cloud-starter-config` with exactly one config server in the workspace, and no setting that turns it off. Maven and Gradle only.
 - Compose `depends_on` or `links` (15, medium), when neither of the others applies.
 

@@ -202,6 +202,11 @@ it("draws infrastructure only when asked, apart from the calls between the same 
   const drawn = (o: typeof DEFAULT_OPTIONS) => filterMap(map, o).links.filter((l) => l.to === "service:users").map((l) => [l.from, l.protocol]);
   expect(drawn(DEFAULT_OPTIONS)).toEqual([["service:orders", "http"]]);
   expect(drawn({ hidden: [], sureOnly: false, isolated: false })).toEqual([["service:orders", "http"]]);
+  // Infrastructure in use is not among the services without links.
+  const only = { ...map, links: map.links.filter((l) => l.protocol === "infra") };
+  const off = filterMap(only, { ...DEFAULT_OPTIONS, isolated: true });
+  expect(off.nodes.map((n) => n.name)).toEqual(["billing", "orders", "postgres", "web"]);
+  expect(filterMap(only, DEFAULT_OPTIONS).hidden).toBe(4);
   const on = toggled(DEFAULT_OPTIONS, "infra");
   expect(shows(on, "infra")).toBe(true);
   expect(drawn(on)).toEqual([

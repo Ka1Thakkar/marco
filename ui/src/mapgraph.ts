@@ -259,8 +259,10 @@ export function filterMap(map: SystemMap, o: MapOptions): SystemMap & { hidden: 
     .map((l) => (o.sureOnly ? { ...l, calls: l.calls.filter((c) => c.confidence !== "low") } : l))
     .filter((l) => l.calls.length);
   const linked = new Set(links.flatMap((l) => [l.from, l.to]));
+  // Infrastructure that is in use is hidden by its own switch, not for want of links.
+  const inUse = new Set(o.infra ? [] : map.links.filter((l) => l.protocol === "infra").map((l) => l.to));
   // A topic is only worth showing when something reaches it.
-  const kept = (n: MapNode) => n.kind !== "topic";
+  const kept = (n: MapNode) => n.kind !== "topic" && !(inUse.has(n.id) && !linked.has(n.id));
   const nodes = map.nodes.filter((n) => linked.has(n.id) || (o.isolated && kept(n)));
   return { nodes, links, hidden: map.nodes.filter(kept).length - nodes.filter(kept).length };
 }

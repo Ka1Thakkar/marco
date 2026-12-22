@@ -127,7 +127,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
         <g ref={world}>
           {L.rest !== null && (
             <text className="maprest" x={40} y={L.rest - 10}>
-              No links found
+              {!options.infra && all.links.some((l) => l.protocol === "infra") ? "No links found, except to infrastructure" : "No links found"}
             </text>
           )}
           {map.links.map((l) => {
