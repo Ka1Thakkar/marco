@@ -295,7 +295,11 @@ impl Flow {
     /// `why` is how sure the link is, and the reason.
     pub fn request(&mut self, from: &str, endpoint: &str, location: Location, via: &str, code: String, why: (Confidence, &str)) {
         let (confidence, reason) = why;
-        let id = format!("requests:{}:{}:{}", location.file, location.line, location.column);
+        let mut id = format!("requests:{}:{}:{}", location.file, location.line, location.column);
+        // One call can reach two endpoints (`publish("orders", "orders.dlq", m)`).
+        if self.edges.get(&id).is_some_and(|e| e.to != endpoint) {
+            id = format!("{id}:{endpoint}");
+        }
         let protocol = endpoint.split(':').nth(1).unwrap_or("");
         self.edges.entry(id.clone()).or_insert_with(|| Edge {
             id,

@@ -1,10 +1,13 @@
 //! The Python adapter: enums and Django `choices` fields as state domains,
 //! the fields that hold them, and the writes that move them (`domains.rs`);
-//! routes, jobs and calls that lead to those writes (`flow.rs`).
+//! routes, jobs and calls that lead to those writes (`flow.rs`); HTTP clients
+//! (`http.rs`) and message brokers (`messaging.rs`) that link services.
 
 mod domains;
 mod flow;
 mod http;
+mod langgraph;
+mod messaging;
 mod shape;
 
 use ast_grep_language::SupportLang;
@@ -46,6 +49,7 @@ impl Language for Python {
     fn domains(&self, files: &LangFiles) -> Vec<Domain> {
         let mut found = domains::domains(&files.sources);
         shape::attach(&files.sources, &mut found);
+        found.extend(langgraph::machines(&files.sources));
         found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {

@@ -68,6 +68,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     let tasks = cx.tasks(&mut flow);
     cx.calls(&tasks, &mut flow);
     cx.http_clients(&mut flow);
+    cx.messaging(&mut flow);
     flow.prune(graph);
     flow
 }
@@ -674,7 +675,7 @@ impl<'t> Cx<'_, 't> {
     }
 
     /// The module-level function an expression names: `fn`, an imported `fn`, or `module.fn`.
-    fn function(&self, fi: usize, n: Node) -> Option<&Def<'t>> {
+    pub(super) fn function(&self, fi: usize, n: Node) -> Option<&Def<'t>> {
         let src = self.src(fi);
         let at = |f: usize, name: &str| self.defs.top.get(&(f, name.to_string())).map(|&d| &self.defs.all[d]);
         match n.kind() {
@@ -755,7 +756,7 @@ impl<'t> Cx<'_, 't> {
     }
 
     /// The class of a receiver: `self`, a local made from a class, or an annotated parameter.
-    fn class_of(&self, fi: usize, object: Node, func: Node, locals: &Locals<'t>) -> Option<usize> {
+    pub(super) fn class_of(&self, fi: usize, object: Node, func: Node, locals: &Locals<'t>) -> Option<usize> {
         let src = self.src(fi);
         if object.kind() != "identifier" {
             return None;
@@ -840,7 +841,7 @@ impl<'t> Cx<'_, 't> {
     /// Only a name nothing else explains: a local last bound to a literal or a
     /// builtin container (`data = {}`) is not a project object, and an
     /// attribute counts only directly on `self` or `cls`.
-    fn named_like(&self, fi: usize, object: Node, locals: &Locals<'t>) -> Option<usize> {
+    pub(super) fn named_like(&self, fi: usize, object: Node, locals: &Locals<'t>) -> Option<usize> {
         let src = self.src(fi);
         let name = match object.kind() {
             "identifier" => {
@@ -875,7 +876,7 @@ impl<'t> Cx<'_, 't> {
     }
 
     /// A method of a class or its ancestors.
-    fn method(&self, class: usize, name: &str) -> Option<&Def<'t>> {
+    pub(super) fn method(&self, class: usize, name: &str) -> Option<&Def<'t>> {
         self.ix.lineage(class).iter().find_map(|&c| self.defs.methods.get(&(c, name.to_string()))).map(|&d| &self.defs.all[d])
     }
 

@@ -75,7 +75,7 @@ fn http_imports(root: Node, src: &str) -> Imports {
 }
 
 /// The positional arguments of a call, and one keyword argument's value.
-fn positional<'t>(call: Node<'t>, i: usize) -> Option<Node<'t>> {
+pub(super) fn positional<'t>(call: Node<'t>, i: usize) -> Option<Node<'t>> {
     call.child_by_field_name("arguments")
         .and_then(|a| named_children(a).into_iter().filter(|x| !matches!(x.kind(), "keyword_argument" | "comment")).nth(i))
 }
@@ -95,11 +95,11 @@ fn env_marker(name: &str, default: Option<String>) -> String {
 /// Where a value is read: its file, the class of the method it is in, and
 /// that method's locals (with the byte the read happens at).
 #[derive(Clone, Copy)]
-struct Scope<'s, 't> {
-    fi: usize,
-    class: Option<usize>,
-    locals: Option<&'s Locals<'t>>,
-    at: usize,
+pub(super) struct Scope<'s, 't> {
+    pub fi: usize,
+    pub class: Option<usize>,
+    pub locals: Option<&'s Locals<'t>>,
+    pub at: usize,
 }
 
 impl<'t> Cx<'_, 't> {
@@ -245,7 +245,7 @@ impl<'t> Cx<'_, 't> {
     }
 
     /// `self.<attr> = value` in the methods of a class: (method, value).
-    fn self_assignments(&self, class: usize, attr: &str) -> Vec<(&Def<'t>, Node<'t>)> {
+    pub(super) fn self_assignments(&self, class: usize, attr: &str) -> Vec<(&Def<'t>, Node<'t>)> {
         let want = format!("self.{attr}");
         let mut out = Vec::new();
         for m in self.defs.all.iter().filter(|d| d.class == Some(class)) {
@@ -263,7 +263,7 @@ impl<'t> Cx<'_, 't> {
     }
 
     /// The text a URL expression builds, with placeholders for what is not known.
-    fn value(&self, scope: Scope<'_, 't>, n: Node<'t>, depth: usize) -> String {
+    pub(super) fn value(&self, scope: Scope<'_, 't>, n: Node<'t>, depth: usize) -> String {
         if depth > 12 {
             return "{?}".into();
         }
@@ -348,7 +348,7 @@ impl<'t> Cx<'_, 't> {
 
     /// The project class an expression is or makes: `Settings`, `settings`
     /// where `settings = Settings()`, also imported.
-    fn class_of_value(&self, scope: Scope<'_, 't>, n: Node<'t>, depth: usize) -> Option<usize> {
+    pub(super) fn class_of_value(&self, scope: Scope<'_, 't>, n: Node<'t>, depth: usize) -> Option<usize> {
         if depth > 12 {
             return None;
         }
