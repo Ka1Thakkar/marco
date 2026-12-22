@@ -254,6 +254,8 @@ struct Reader<'t> {
     /// The files with a function of a name that has a body, and every call by name.
     bodies: HashMap<&'t str, Vec<usize>>,
     calls: HashMap<String, Vec<(usize, Node<'t>)>>,
+    /// Calls that are given a function by name (`order.let(::pay)`), by that name.
+    references: HashMap<&'t str, Vec<(usize, Node<'t>)>>,
     names: Vec<Names>,
     /// The classes and interfaces (file, node) with a property that holds the
     /// domain, and whether it can change on an object.
@@ -280,6 +282,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         members: HashMap::new(),
         bodies: HashMap::new(),
         calls: HashMap::new(),
+        references: HashMap::new(),
         names: Vec::new(),
         owners: Vec::new(),
         supers: HashMap::new(),
@@ -366,6 +369,9 @@ impl<'t> Reader<'t> {
             let mut properties = Vec::new();
             walk(file.tree_root(), &mut |n| {
                 if let Some(call) = Call::of(n, src) {
+                    for (name, _) in call.args.iter().filter_map(|(_, a)| referred(*a, src)) {
+                        self.references.entry(name).or_default().push((fi, n));
+                    }
                     self.calls.entry(call.name).or_default().push((fi, n));
                 }
                 if n.kind() == "function_declaration" && child(n, "function_body").is_some() {
@@ -696,7 +702,7 @@ impl<'t> Reader<'t> {
             "simple_identifier" => match self.passed(fi, n, text(n, src)) {
                 Some((r, update)) => format!("{}{}", self.object(fi, r, depth + 1), if update { ".value" } else { "" }),
                 None => match self.bound(fi, n, text(n, src)) {
-                    Some((_, Local::Init(v, None))) if matches!(v.kind(), "simple_identifier" | "this_expression") => self.object(fi, v, depth + 1),
+                    Some((_, Local::Init(v, None))) if self.lasting(fi, v) => self.object(fi, v, depth + 1),
                     Some((id, _)) => format!("{}#{id}", text(n, src)),
                     None if text(n, src) == "it" => format!("it#{}", self.unnamed(fi, n).map_or(0, |l| l.id())),
                     None => text(n, src).trim_start_matches('_').to_string(),
@@ -715,6 +721,24 @@ impl<'t> Reader<'t> {
                 _ => path(n, src),
             },
             _ => path(n, src),
+        }
+    }
+
+    /// Does a name stand for one object for good, so that another `val` set to it is that object too?
+    fn lasting(&self, fi: usize, n: Node<'t>) -> bool {
+        let src = self.src(fi);
+        match n.kind() {
+            "this_expression" => true,
+            "simple_identifier" => match self.local(fi, n, text(n, src)) {
+                Some(l) => !matches!(l, Local::Other),
+                None => class_of(n).is_none_or(|c| {
+                    let body = child(c, "class_body").map(named_children).unwrap_or_default();
+                    let params = child(c, "primary_constructor").map(named_children).unwrap_or_default();
+                    let mine = body.into_iter().chain(params).find(|p| declared(*p, src).is_some_and(|(name, _, _)| name == text(n, src)));
+                    mine.and_then(|p| child(p, "binding_pattern_kind")).is_none_or(|k| text(k, src) != "var")
+                }),
+            },
+            _ => false,
         }
     }
 
@@ -925,8 +949,7 @@ impl<'t> Reader<'t> {
             .filter(|p| p.kind() == "parameter")
             .collect();
         let params: Vec<&str> = nodes.iter().map(|p| child(*p, "simple_identifier").map(|s| text(s, src)).unwrap_or("")).collect();
-        let calls: Vec<&(usize, Node)> =
-            self.calls.get(name)?.iter().filter(|(f, n)| seen(f) && (private || self.meant(fi, function, *f, *n))).collect();
+        let calls: Vec<&(usize, Node)> = self.calls.get(name)?.iter().filter(|(f, n)| seen(f) && self.meant(fi, function, *f, *n)).collect();
         if calls.len() > MAX_CALLERS {
             return None;
         }
@@ -1092,7 +1115,7 @@ impl<'t> Reader<'t> {
         // Functions that call one of those, however far away.
         let mut next: Vec<&str> = writers.iter().copied().collect();
         while let Some(name) = next.pop() {
-            for (fi, n) in self.calls.get(name).into_iter().flatten() {
+            for (fi, n) in self.calls.get(name).into_iter().chain(self.references.get(name)).flatten() {
                 if let Some(f) = function_of(*n).map(|f| name_of(f, self.src(*fi)))
                     && writers.insert(f)
                 {
@@ -1101,10 +1124,15 @@ impl<'t> Reader<'t> {
             }
         }
         for name in writers {
-            for (fi, n) in self.calls.get(name).into_iter().flatten() {
+            for (fi, n) in self.calls.get(name).into_iter().chain(self.references.get(name)).flatten() {
                 let Some(call) = Call::of(*n, self.src(*fi)) else { continue };
                 let on = call.receiver.map_or_else(|| self.implicit(*fi, *n), |r| self.object(*fi, r, 0));
                 let given = call.args.iter().map(|(_, a)| self.object(*fi, *a, 0)).collect();
+                // `this::pay` runs on this object, whatever it is given to.
+                let own = call.args.iter().any(|(_, a)| referred(*a, self.src(*fi)).is_some_and(|(f, own)| f == name && own));
+                if own && on != "this" {
+                    all[*fi].push(Event { node: *n, change: Change::Call { on: "this".into(), given: vec![] } });
+                }
                 all[*fi].push(Event { node: *n, change: Change::Call { on, given } });
             }
         }
@@ -1358,7 +1386,7 @@ impl<'t> Reader<'t> {
             && let Some(Local::Init(v, None)) = self.local(of.fi, n, text(n, self.src(of.fi)))
         {
             // What was read before a change is not the state after it.
-            return !self.touched(of, v.end_byte(), n.start_byte()) && self.reads(of, v, depth + 1);
+            return !self.stale(of, v, n) && self.reads(of, v, depth + 1);
         }
         // `_state.update { if (it is Idle) ... }`, `order.status.let { if (it == NEW) ... }`
         if n.kind() == "simple_identifier"
@@ -1422,7 +1450,7 @@ impl<'t> Reader<'t> {
             "parenthesized_expression" => self.implied(of, *parts.first()?, truth, depth + 1),
             "prefix_expression" if text(cond, src).starts_with('!') => self.implied(of, *parts.first()?, !truth, depth + 1),
             "simple_identifier" | "navigation_expression" => match self.local(of.fi, cond, text(cond, src)) {
-                Some(Local::Init(v, None)) if self.touched(of, v.end_byte(), cond.start_byte()) => None,
+                Some(Local::Init(v, None)) if self.stale(of, v, cond) => None,
                 Some(Local::Init(v, None)) => self.implied(of, v, truth, depth + 1),
                 Some(_) => None,
                 None if cond.kind() == "simple_identifier" => self.answered(of, None, text(cond, src), cond, truth, depth),
@@ -1606,30 +1634,50 @@ impl<'t> Reader<'t> {
                         }
                     }
                 }
-                // A lambda that runs later, or again, finds what others left.
-                "lambda_literal" => {
-                    let Some(call) = called(p) else { return false };
-                    let name = Call::of(call, src).map(|c| c.name).unwrap_or_default();
-                    let later = !AT_ONCE.contains(&name.as_str()) && !self.fixed(of, p);
-                    let again = AGAIN.contains(&name.as_str()) && self.touched(of, p.start_byte(), p.end_byte());
-                    if later || again || self.touched(of, call.start_byte(), p.start_byte()) {
-                        return false;
-                    }
+                "lambda_literal" | "anonymous_function" | "for_statement" | "while_statement" | "do_while_statement" if self.reruns(of, p) => {
+                    return false;
                 }
-                "for_statement" | "while_statement" | "do_while_statement" if self.touched(of, p.start_byte(), p.end_byte()) => return false,
                 "catch_block" | "finally_block" => {
                     if p.parent().is_some_and(|t| self.touched(of, t.start_byte(), p.start_byte())) {
                         return false;
                     }
                 }
                 "function_declaration" => return true,
-                "anonymous_function" => return false,
                 k if CLASSES.contains(&k) => return false,
                 _ => {}
             }
             cur = p;
         }
         false
+    }
+
+    /// Does this lambda or loop run later, or again, so that it finds what others left?
+    fn reruns(&self, of: &Of, p: Node<'t>) -> bool {
+        let changes = |n: Node| self.touched(of, n.start_byte(), n.end_byte());
+        if p.kind() != "lambda_literal" {
+            return p.kind() == "anonymous_function" || changes(p);
+        }
+        let Some(call) = called(p) else { return true };
+        let name = Call::of(call, self.src(of.fi)).map(|c| c.name).unwrap_or_default();
+        !AT_ONCE.contains(&name.as_str()) && !self.fixed(of, p)
+            || AGAIN.contains(&name.as_str()) && changes(p)
+            || self.touched(of, call.start_byte(), p.start_byte())
+    }
+
+    /// May the state have changed between `v`, where a local read it, and `at`, where the local is used?
+    fn stale(&self, of: &Of, v: Node<'t>, at: Node<'t>) -> bool {
+        if of.itself {
+            return false;
+        }
+        let mut cur = at.parent();
+        while let Some(p) = cur.filter(|p| p.start_byte() > v.start_byte()) {
+            let runs = matches!(p.kind(), "lambda_literal" | "anonymous_function" | "for_statement" | "while_statement" | "do_while_statement");
+            if runs && self.reruns(of, p) {
+                return true;
+            }
+            cur = p.parent();
+        }
+        self.touched(of, v.end_byte(), at.start_byte())
     }
 
     /// Can the object's state not change at all: `this` or a local whose class
@@ -1738,6 +1786,18 @@ fn answer<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>
         _ => None,
     };
     Some((name, expression, false))
+}
+
+/// The function `::pay`, `Order::pay` or `this::pay` names, and whether it is this object's.
+fn referred<'s>(n: Node, src: &'s str) -> Option<(&'s str, bool)> {
+    match n.kind() {
+        "callable_reference" => child(n, "simple_identifier").map(|f| (text(f, src), false)),
+        "navigation_expression" => {
+            let suffix = child(n, "navigation_suffix").filter(|s| text(*s, src).starts_with("::"))?;
+            Some((text(child(suffix, "simple_identifier")?, src), n.named_child(0)?.kind() == "this_expression"))
+        }
+        _ => None,
+    }
 }
 
 /// The last thing in a block that is not a comment.

@@ -6080,6 +6080,17 @@ fn kotlin_prior_states_end_at_the_last_change() {
     assert_eq!(last("button.onClick { o.status = St.SHIPPED }"), "* -> SHIPPED @ f");
     assert_eq!(last("val before = o.status\no.status = St.PAID\nif (before == St.NEW) o.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
 
+    for later in ["scope.launch", "while (x)", "xs.forEach"] {
+        let body = format!("val s = o.status\n{later} {{ if (s == St.NEW) o.status = St.PAID }}");
+        assert_eq!(kotlin_order_moves(&format!("fun f(o: Order, x: Boolean) {{ {body} }}")), ["* -> PAID @ f"], "{later}");
+    }
+    let given = "fun pay(o: Order) { o.status = St.PAID }\nfun f(o: Order) { if (o.status != St.NEW) return\no.let(::pay)\no.status = St.SHIPPED }";
+    assert_eq!(kotlin_order_moves(given), ["* -> PAID @ pay", "* -> SHIPPED @ f"]);
+    let alias = "class H(var current: Order) { fun a(n: Order) { val previous = current\ncurrent = n\nif (previous.status != St.NEW) return\ncurrent.status = St.SHIPPED } }";
+    assert_eq!(kotlin_order_moves(alias), ["* -> SHIPPED @ H.a"]);
+    let same = "fun f(o: Order) { val p = o\nif (p.status != St.NEW) return\no.status = St.SHIPPED }";
+    assert_eq!(kotlin_order_moves(same), ["NEW -> SHIPPED @ f"]);
+
     let when = "when (o.status) { St.NEW -> o.status = St.PAID; else -> return }\no.status = St.SHIPPED";
     assert_eq!(kotlin_order_moves(&format!("fun f(o: Order) {{ {when} }}")), ["NEW -> PAID @ f", "PAID -> SHIPPED @ f"]);
     // A branch that leaves for a reason not read leaves the others' states open.
@@ -6126,6 +6137,13 @@ fn kotlin_objects_and_members_of_one_name_are_told_apart() {
         fun f(bag: Bag, seen: MutableSet<St>) { bag.add(St.PAID); seen.add(St.CANCELLED) }
     "#;
     assert_eq!(kotlin_order_moves(named), ["* -> PAID @ Bag.add"]);
+    let private = r#"
+        class R(val o: Order) {
+            private fun add(s: St) { o.status = s }
+            fun go() { val set = mutableSetOf<St>(); set.add(St.CANCELLED); add(St.PAID) }
+        }
+    "#;
+    assert_eq!(kotlin_order_moves(private), ["* -> PAID @ R.add"]);
 }
 
 #[test]
