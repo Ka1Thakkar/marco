@@ -5,13 +5,15 @@
 //! declared type, a constructor call, what a function returns, an element of a
 //! `List<Order>`, the `it` of a scope function. The receiver's class gives the
 //! function, or a class it extends; an interface gives the classes that
-//! implement it. Extension functions count when they are in scope and extend
-//! that type. A call without a receiver is looked up as Kotlin does: local
-//! functions, the objects that are `this` there, then the package and the
-//! imports. Anything else stays unresolved; nothing is guessed by name.
+//! implement it, and an `open` function its overrides too. Extension functions
+//! count when they are in scope and extend that type. A call without a receiver
+//! is looked up as Kotlin does: local functions, the objects that are `this`
+//! there, then the imports and the package. Overloads are told apart by the
+//! number of arguments and the types that are known. Anything else stays
+//! unresolved; nothing is guessed by name.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use marco_graph::Confidence;
@@ -19,7 +21,7 @@ use tree_sitter::Node;
 
 use super::domains::exits;
 use super::flow::{CLASSES, Call, caller, child, name_of};
-use super::scope::{Code, Local, called, class_of, declared, dotted, last, member, trigger_of};
+use super::scope::{Code, Local, called, class_of, class_path, declared, dotted, is_type, last, member, reference, trigger_of};
 use crate::java::service;
 use crate::lang::{Flow, fn_id};
 use crate::source::SourceFile;
@@ -28,9 +30,64 @@ use crate::syntax::{children, loc, named_children, text, walk};
 /// A call that could run more functions than this says too little.
 const MAX_TARGETS: usize = 3;
 const MAX_DEPTH: usize = 40;
+/// How many types that depend on themselves may be worked out again for another question.
+const MAX_AGAIN: usize = 20_000;
 
 const AS_THIS: [&str; 3] = ["apply", "run", "with"];
-const AS_IT: [&str; 4] = ["let", "also", "takeIf", "takeUnless"];
+const AS_IT: [&str; 5] = ["let", "also", "takeIf", "takeUnless", "use"];
+/// Their lambda is given nothing, so an `it` inside is the one of a lambda further out.
+const NOTHING_GIVEN: [&str; 17] = [
+    "async",
+    "coroutineScope",
+    "either",
+    "ifBlank",
+    "ifEmpty",
+    "inTransaction",
+    "launch",
+    "lazy",
+    "measureTime",
+    "runBlocking",
+    "runCatching",
+    "supervisorScope",
+    "synchronized",
+    "thread",
+    "transaction",
+    "withContext",
+    "withLock",
+];
+/// Their lambda adds to a collection or text that is `this` in it.
+const BUILDERS: [&str; 7] = ["buildList", "buildMap", "buildSet", "buildString", "flow", "iterator", "sequence"];
+const BUILDING: [&str; 14] =
+    ["add", "addAll", "append", "appendLine", "clear", "emit", "emitAll", "insert", "put", "putAll", "remove", "set", "yield", "yieldAll"];
+/// What gives its lambda each value of a container, by the start of the name (`mapNotNull`, `sortedBy`).
+const EACH_PREFIX: [&str; 15] =
+    ["associate", "doOn", "filter", "find", "first", "flatMap", "last", "map", "max", "min", "single", "sort", "sum", "then", "dropWhile"];
+const EACH: [&str; 24] = [
+    "all",
+    "any",
+    "collect",
+    "collectLatest",
+    "count",
+    "distinctBy",
+    "forEach",
+    "forEachIndexed",
+    "groupBy",
+    "ifPresent",
+    "ifPresentOrElse",
+    "indexOfFirst",
+    "indexOfLast",
+    "joinToString",
+    "none",
+    "onEach",
+    "onEachIndexed",
+    "onRight",
+    "onSuccess",
+    "partition",
+    "removeAll",
+    "removeIf",
+    "retainAll",
+    "takeWhile",
+];
 /// What gives back the object or the kind of container it is called on.
 const SAME: [&str; 30] = [
     "asFlow",
@@ -115,12 +172,27 @@ const BLOCK: [&str; 13] = [
     "withLock",
     "withTransaction",
 ];
-const LISTS: [&str; 10] =
-    ["listOf", "listOfNotNull", "setOf", "mutableListOf", "mutableSetOf", "sequenceOf", "flowOf", "arrayOf", "MutableStateFlow", "mutableStateOf"];
+const LISTS: [&str; 12] = [
+    "emptyList",
+    "emptySet",
+    "listOf",
+    "listOfNotNull",
+    "setOf",
+    "mutableListOf",
+    "mutableSetOf",
+    "sequenceOf",
+    "flowOf",
+    "arrayOf",
+    "MutableStateFlow",
+    "mutableStateOf",
+];
 /// One is another where an extension function is concerned.
 const ITERABLES: [&str; 8] = ["Iterable", "Collection", "List", "Set", "MutableList", "MutableSet", "MutableCollection", "MutableIterable"];
-/// Their last type argument is only half of what a lambda is given.
-const PAIRED: [&str; 5] = ["Map", "MutableMap", "Pair", "Triple", "HashMap"];
+const MAPS: [&str; 4] = ["Map", "MutableMap", "HashMap", "LinkedHashMap"];
+/// They have parts of their own types: `val (who, order) = pair`.
+const PARTS: [&str; 3] = ["Entry", "Pair", "Triple"];
+/// Types nothing but themselves can be given for.
+const BASIC: [&str; 9] = ["String", "Int", "Long", "Short", "Byte", "Boolean", "Double", "Float", "Char"];
 
 /// A type as far as the code states it: one of the project's classes, or the name of another.
 #[derive(Clone, Debug)]
@@ -128,20 +200,26 @@ struct Type {
     class: Option<usize>,
     name: String,
     args: Vec<Option<Type>>,
+    /// Just made here, so it is not one of a class that extends this one.
+    exact: bool,
 }
 
 impl Type {
     fn of(class: usize, name: &str) -> Type {
-        Type { class: Some(class), name: name.into(), args: Vec::new() }
+        Type { class: Some(class), name: name.into(), args: Vec::new(), exact: false }
     }
 
     fn holding(name: &str, args: Vec<Option<Type>>) -> Type {
-        Type { class: None, name: name.into(), args }
+        Type { class: None, name: name.into(), args, exact: false }
     }
 
     /// What a container of another library holds: `Order` of `List<Order>`, `Either<Error, Order>`.
     fn element(&self) -> Option<Type> {
         self.args.last().filter(|_| self.class.is_none())?.clone()
+    }
+
+    fn is(&self, names: &[&str]) -> bool {
+        self.class.is_none() && names.contains(&self.name.as_str())
     }
 }
 
@@ -152,21 +230,66 @@ struct Class<'t> {
     interface: bool,
     /// Its functions by name, its companion's too.
     functions: HashMap<&'t str, Vec<Node<'t>>>,
-    /// It has an `init` block or a constructor with a body.
-    runs: bool,
+    /// The members of its companion, or of the object it is: they need no instance.
+    fixed: HashSet<usize>,
+    /// It has an `init` block.
+    starts: bool,
+    /// Its constructors besides the primary one.
+    makers: Vec<Node<'t>>,
+    /// The class it extends comes first.
     supers: Vec<Type>,
+    /// It extends a class of another library, which can have functions we do not see.
+    library: bool,
 }
 
 /// The functions a call can run, and whether that is certain.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Found<'t> {
     functions: Vec<(usize, Node<'t>)>,
+    /// The functions the call names, also where they have no body: what it returns.
+    declared: Vec<(usize, Node<'t>)>,
     /// An object that is `this` where the call is may have the function instead.
     unsure: bool,
+    /// More overrides exist than are listed.
+    more: bool,
 }
 
-/// How a function is called: the arguments given, `None` for a reference (`::pay`).
-type Given<'a, 't> = Option<&'a Call<'t>>;
+impl<'t> Found<'t> {
+    fn sure(functions: Vec<(usize, Node<'t>)>) -> Self {
+        Found { declared: functions.clone(), functions, unsure: false, more: false }
+    }
+}
+
+/// An object that is `this` at a node.
+struct This {
+    /// `None` when its type is not stated.
+    ty: Option<Type>,
+    /// There is no instance here (a companion, a nested class): only what needs none.
+    fixed: bool,
+}
+
+/// Where a call is and what it gives; `given` is `None` for a reference (`::pay`).
+#[derive(Clone, Copy)]
+struct Site<'a, 't> {
+    fi: usize,
+    at: Node<'t>,
+    given: Option<&'a Call<'t>>,
+    depth: usize,
+}
+
+/// A parameter of a function or constructor.
+struct Param<'t> {
+    name: &'t str,
+    ty: Option<Node<'t>>,
+    many: bool,
+    default: bool,
+}
+
+/// A type being worked out, at this place in the chain of questions, or the answer.
+enum Slot {
+    Open(usize),
+    Done(Option<Type>),
+}
 
 struct Calls<'t> {
     code: Code<'t>,
@@ -183,44 +306,60 @@ struct Calls<'t> {
     aliases: HashMap<String, Vec<(usize, Node<'t>)>>,
     /// The names of functions declared inside another one.
     local: HashSet<&'t str>,
-    types: RefCell<HashMap<(usize, usize), Option<Type>>>,
+    types: RefCell<HashMap<(usize, usize), Slot>>,
+    /// How many types are being worked out, and the outermost of them that was asked for again.
+    open: Cell<usize>,
+    lowest: Cell<usize>,
+    again: Cell<usize>,
     /// What the early exits of a block say about types, by file and node.
     checked: RefCell<HashMap<(usize, usize), Checks<'t>>>,
+    /// The type a lambda has as `this`; the outer `None` when it has none of its own.
+    this: RefCell<HashMap<(usize, usize), Option<Stated>>>,
+    /// Where a function gives its variables new values: the ends of each assignment, by name.
+    assigned: RefCell<HashMap<(usize, usize), Assigned<'t>>>,
 }
 
-/// From this byte on, the expression (as text) is of the type written at the node.
-type Check<'t> = (usize, String, Node<'t>);
-type Checks<'t> = Rc<Vec<Check<'t>>>;
+/// A type, or `None` where the code does not state it.
+type Stated = Option<Type>;
+type Assigned<'t> = Rc<HashMap<&'t str, Vec<usize>>>;
 
-fn is_type(n: &Node) -> bool {
-    matches!(n.kind(), "user_type" | "nullable_type" | "function_type" | "parenthesized_type")
-}
+/// By expression (as text): from this byte on, it is of the type written at the node.
+type Checks<'t> = Rc<HashMap<String, Vec<(usize, Node<'t>)>>>;
 
 fn parameters(f: Node) -> Vec<Node> {
     child(f, "function_value_parameters").map(named_children).unwrap_or_default()
 }
 
+/// What a function, or the primary constructor of a class, takes.
+fn signature<'t>(f: Node<'t>, src: &'t str) -> Vec<Param<'t>> {
+    let name = |p: Node<'t>| child(p, "simple_identifier").map(|s| text(s, src)).unwrap_or("");
+    let vararg = |m: Node| text(m, src).split_whitespace().any(|w| w == "vararg");
+    if CLASSES.contains(&f.kind()) {
+        let all = child(f, "primary_constructor").map(named_children).unwrap_or_default();
+        return all
+            .into_iter()
+            .filter(|p| p.kind() == "class_parameter")
+            .map(|p| {
+                let parts = named_children(p);
+                let ty = parts.iter().position(is_type);
+                let many = parts.iter().any(|m| m.kind().ends_with("modifiers") && vararg(*m));
+                Param { name: name(p), ty: ty.map(|i| parts[i]), many, default: ty.is_some_and(|i| i + 1 < parts.len()) }
+            })
+            .collect();
+    }
+    let parts = parameters(f);
+    let mut out = Vec::new();
+    for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.kind() == "parameter") {
+        let many = i > 0 && parts[i - 1].kind() == "parameter_modifiers" && vararg(parts[i - 1]);
+        let default = parts.get(i + 1).is_some_and(|d| !matches!(d.kind(), "parameter" | "parameter_modifiers") && !d.kind().contains("comment"));
+        out.push(Param { name: name(*p), ty: named_children(*p).into_iter().find(is_type), many, default });
+    }
+    out
+}
+
 /// What a function says it returns: the type after its parameters.
 fn returns(f: Node) -> Option<Node> {
     named_children(f).into_iter().skip_while(|c| c.kind() != "function_value_parameters").find(is_type)
-}
-
-/// Can the function be called with these arguments?
-fn fits(f: Node, call: Given, src: &str) -> bool {
-    let Some(call) = call else { return true };
-    let parts = parameters(f);
-    let mut names = Vec::new();
-    let mut needed = 0;
-    let mut many = false;
-    for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.kind() == "parameter") {
-        names.push(child(*p, "simple_identifier").map(|s| text(s, src)).unwrap_or(""));
-        let vararg = i > 0 && parts[i - 1].kind() == "parameter_modifiers" && text(parts[i - 1], src).contains("vararg");
-        let default = parts.get(i + 1).is_some_and(|d| !matches!(d.kind(), "parameter" | "parameter_modifiers") && !d.kind().contains("comment"));
-        many |= vararg;
-        needed += usize::from(!vararg && !default);
-    }
-    let given = call.args.len() + usize::from(call.lambda.is_some());
-    given >= needed && (many || given <= names.len()) && call.args.iter().filter_map(|(k, _)| k.as_deref()).all(|k| names.contains(&k))
 }
 
 fn type_parameters<'s>(n: Node, src: &'s str) -> Vec<&'s str> {
@@ -252,7 +391,12 @@ impl<'t> Calls<'t> {
             aliases: HashMap::new(),
             local: HashSet::new(),
             types: RefCell::default(),
+            open: Cell::new(0),
+            lowest: Cell::new(usize::MAX),
+            again: Cell::new(0),
             checked: RefCell::default(),
+            this: RefCell::default(),
+            assigned: RefCell::default(),
         };
         for (fi, file) in files.iter().enumerate() {
             let src = c.src(fi);
@@ -270,35 +414,60 @@ impl<'t> Calls<'t> {
                 if n.kind() == "function_declaration" && n.parent().is_some_and(|p| p.kind() == "statements") {
                     c.local.insert(name_of(n, src));
                 }
-                if !CLASSES.contains(&n.kind()) {
+                let named = CLASSES.contains(&n.kind());
+                if !named && n.kind() != "object_literal" {
                     return;
                 }
                 let i = c.classes.len();
                 c.index.insert((fi, n.id()), i);
-                c.by_name.entry(c.code.qualified(fi, n)).or_default().push(i);
-                let mut functions: HashMap<&str, Vec<Node>> = HashMap::new();
-                let mut runs = false;
-                for m in members(n) {
+                if named {
+                    c.by_name.entry(c.code.qualified(fi, n)).or_default().push(i);
+                }
+                let mut class = Class {
+                    fi,
+                    node: n,
+                    name: if named { name_of(n, src) } else { "object" },
+                    interface: children(n).iter().any(|c| c.kind() == "interface"),
+                    functions: HashMap::new(),
+                    fixed: HashSet::new(),
+                    starts: false,
+                    makers: Vec::new(),
+                    supers: Vec::new(),
+                    library: false,
+                };
+                for (m, fixed) in members(n) {
+                    if fixed {
+                        class.fixed.insert(m.id());
+                    }
                     match m.kind() {
-                        "function_declaration" => functions.entry(name_of(m, src)).or_default().push(m),
-                        "anonymous_initializer" | "secondary_constructor" => runs = true,
+                        "function_declaration" => class.functions.entry(name_of(m, src)).or_default().push(m),
+                        "anonymous_initializer" => class.starts |= !fixed || n.kind() == "object_declaration",
+                        "secondary_constructor" => class.makers.push(m),
                         _ => {}
                     }
                 }
-                let interface = children(n).iter().any(|c| c.kind() == "interface");
-                c.classes.push(Class { fi, node: n, name: name_of(n, src), interface, functions, runs, supers: Vec::new() });
+                c.classes.push(class);
             });
         }
         c.subs = vec![Vec::new(); c.classes.len()];
         for i in 0..c.classes.len() {
             let (fi, node) = (c.classes[i].fi, c.classes[i].node);
-            let supers: Vec<Type> = named_children(node)
+            let mut supers: Vec<(Type, bool)> = named_children(node)
                 .into_iter()
                 .filter(|s| s.kind() == "delegation_specifier")
                 .filter_map(|s| s.named_child(0))
-                .filter_map(|s| if s.kind() == "user_type" { Some(s) } else { child(s, "user_type") })
-                .filter_map(|t| c.written(fi, t, 0))
+                .filter_map(|s| {
+                    if s.kind() == "user_type" { Some((s, false)) } else { Some((child(s, "user_type")?, s.kind() == "constructor_invocation")) }
+                })
+                .filter_map(|(t, made)| Some((c.written(fi, t, 0)?, made)))
+                .map(|(t, made)| {
+                    let class = made || t.class.is_some_and(|s| !c.classes[s].interface);
+                    (t, class)
+                })
                 .collect();
+            supers.sort_by_key(|(_, class)| !class);
+            c.classes[i].library = supers.iter().any(|(t, class)| *class && t.class.is_none());
+            let supers: Vec<Type> = supers.into_iter().map(|(t, _)| t).collect();
             for s in supers.iter().filter_map(|s| s.class).filter(|s| *s != i) {
                 c.subs[s].push(i);
             }
@@ -311,20 +480,47 @@ impl<'t> Calls<'t> {
         self.code.src(fi)
     }
 
+    /// Can a declaration be seen from a file? A private one at the top of another file cannot.
+    fn seen(&self, fi: usize, (at, n): (usize, Node)) -> bool {
+        at == fi || !private(n, self.src(at)) || n.parent().is_some_and(|p| p.kind() != "source_file")
+    }
+
     /// Of several declarations of one name, the one in this file's service.
-    fn mine<T: Copy>(&self, fi: usize, all: &[T], file: impl Fn(T) -> usize) -> Option<T> {
-        if let [one] = all {
-            return Some(*one);
+    fn mine<T: Copy>(&self, fi: usize, all: &[T], place: impl Fn(T) -> (usize, Node<'t>)) -> Option<T> {
+        let all: Vec<T> = all.iter().copied().filter(|x| self.seen(fi, place(*x))).collect();
+        if let [one] = all[..] {
+            return Some(one);
         }
         let here = service(&self.code.files[fi].rel);
-        let mut own = all.iter().filter(|x| service(&self.code.files[file(**x)].rel) == here);
+        let mut own = all.into_iter().filter(|x| service(&self.code.files[place(*x).0].rel) == here);
         let one = own.next()?;
-        own.next().is_none().then_some(*one)
+        own.next().is_none().then_some(one)
     }
 
     fn class(&self, fi: usize, at: Node, name: &str) -> Option<usize> {
         let found = self.code.lookup(fi, at, name, |q| self.by_name.get(q))?;
-        self.mine(fi, found, |i| self.classes[i].fi)
+        self.mine(fi, found, |i| (self.classes[i].fi, self.classes[i].node))
+    }
+
+    /// The type parameter (`<T : Order>`) of a function or class around a node.
+    fn generic(&self, fi: usize, at: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let src = self.src(fi);
+        let mut cur = Some(at);
+        while let Some(p) = cur {
+            if let Some(all) = child(p, "type_parameters") {
+                let found = named_children(all).into_iter().find(|t| child(*t, "type_identifier").is_some_and(|t| text(t, src) == name));
+                if found.is_some() {
+                    return found;
+                }
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
+    /// The type a declaration states.
+    fn stated(&self, fi: usize, n: Node<'t>) -> Option<Type> {
+        named_children(n).into_iter().find(is_type).and_then(|t| self.written(fi, t, 0))
     }
 
     fn class_type(&self, fi: usize, at: Node, name: &str) -> Option<Type> {
@@ -342,11 +538,14 @@ impl<'t> Calls<'t> {
                 let name = parts.join(".");
                 let args = child(n, "type_arguments").map(|a| self.arguments(fi, a, depth)).unwrap_or_default();
                 if let Some(class) = self.class(fi, n, &name) {
-                    return Some(Type { class: Some(class), name: self.classes[class].name.into(), args });
+                    if parts.len() == 1 && self.generic(fi, n, &name).is_some() {
+                        return Some(Type::holding(&name, args));
+                    }
+                    return Some(Type { class: Some(class), name: self.classes[class].name.into(), args, exact: false });
                 }
                 if depth < 4
                     && let Some(all) = self.code.lookup(fi, n, &name, |q| self.aliases.get(q))
-                    && let Some((afi, alias)) = self.mine(fi, all, |a| a.0)
+                    && let Some((afi, alias)) = self.mine(fi, all, |a| a)
                 {
                     let names = type_parameters(alias, self.src(afi));
                     let meant = named_children(alias).into_iter().find(is_type).and_then(|t| self.written(afi, t, depth + 1))?;
@@ -362,22 +561,24 @@ impl<'t> Calls<'t> {
         named_children(n).into_iter().map(|p| named_children(p).into_iter().find(is_type).and_then(|t| self.written(fi, t, depth))).collect()
     }
 
-    /// The type and everything it extends, nearest first, each with its type arguments.
+    /// The type and everything it extends, each with its type arguments: the
+    /// classes first, nearest first, then the interfaces.
     fn up(&self, t: &Type) -> Vec<Type> {
-        let mut out = vec![t.clone()];
+        let mut out = Vec::new();
         let mut seen: HashSet<usize> = t.class.into_iter().collect();
-        let mut i = 0;
-        while i < out.len() {
-            if let Some(c) = out[i].class.map(|c| &self.classes[c]) {
+        let mut next = VecDeque::from([t.clone()]);
+        while let Some(t) = next.pop_front() {
+            if let Some(c) = t.class.map(|c| &self.classes[c]) {
                 let names = type_parameters(c.node, self.src(c.fi));
-                let args = out[i].args.clone();
                 for s in &c.supers {
-                    if s.class.is_none_or(|s| seen.insert(s)) {
-                        out.extend(filled(s.clone(), &names, &args));
+                    if s.class.is_none_or(|s| seen.insert(s))
+                        && let Some(s) = filled(s.clone(), &names, &t.args)
+                    {
+                        if s.class.is_some_and(|s| !self.classes[s].interface) { next.push_front(s) } else { next.push_back(s) }
                     }
                 }
             }
-            i += 1;
+            out.push(t);
         }
         out
     }
@@ -398,6 +599,61 @@ impl<'t> Calls<'t> {
 
     fn element(&self, t: &Type) -> Option<Type> {
         self.container(t)?.element()
+    }
+
+    /// What going through a container gives: the entries of a map.
+    fn each(&self, t: &Type) -> Option<Type> {
+        let t = self.container(t)?;
+        if t.is(&MAPS) {
+            return Some(Type::holding("Entry", t.args));
+        }
+        t.element().filter(|_| !t.is(&PARTS))
+    }
+
+    /// One part of a value taken apart: `val (_, order) = line`.
+    fn part(&self, whole: &Type, i: usize) -> Option<Type> {
+        let Some(class) = whole.class.map(|c| &self.classes[c]) else {
+            return whole.args.get(i).filter(|_| whole.is(&PARTS))?.clone();
+        };
+        let ty = signature(class.node, self.src(class.fi)).get(i)?.ty?;
+        self.seen_from(whole, self.written(class.fi, ty, 0)?)
+    }
+
+    /// The type both have: one of them, or the nearest one both extend.
+    fn common(&self, a: Type, b: Type) -> Option<Type> {
+        if a.is(&["Nothing"]) {
+            return Some(b);
+        }
+        if b.is(&["Nothing"]) {
+            return Some(a);
+        }
+        let same = match (a.class, b.class) {
+            (None, None) => a.name == b.name || a.is(&ITERABLES) && b.is(&ITERABLES),
+            (x, y) => x == y,
+        };
+        if same {
+            let args = a.args.into_iter().zip(b.args).map(|(x, y)| self.common(x?, y?)).collect();
+            return Some(Type { args, exact: a.exact && b.exact, ..b });
+        }
+        let up = self.up(&b);
+        self.up(&a).into_iter().find(|t| t.class.is_some() && up.iter().any(|u| u.class == t.class)).map(|t| Type { exact: false, ..t })
+    }
+
+    /// The type of a value that is one of these; `None` when one of them is not known.
+    fn joined(&self, fi: usize, all: impl IntoIterator<Item = Node<'t>>, depth: usize) -> Option<Type> {
+        let mut out: Option<Type> = None;
+        for n in all {
+            let n = settled(n);
+            if n.kind() == "null_literal" || exits(n, self.src(fi)) {
+                continue;
+            }
+            let t = self.ty(fi, n, depth)?;
+            out = Some(match out {
+                Some(o) => self.common(o, t)?,
+                None => t,
+            });
+        }
+        out.filter(|t| !t.is(&["Nothing"]))
     }
 
     /// The types that checks around a node, or early exits before it, give an
@@ -440,20 +696,76 @@ impl<'t> Calls<'t> {
                 }
                 "statements" => {
                     let checks = self.checks(fi, p);
-                    found.extend(checks.iter().filter(|(from, on, _)| *from <= cur.start_byte() && on == what).map(|c| c.2));
+                    found.extend(checks.get(what).into_iter().flatten().filter(|(from, _)| *from <= cur.start_byte()).map(|c| c.1));
                 }
                 "function_declaration" => return None,
                 k if CLASSES.contains(&k) => return None,
                 _ => {}
             }
             // An inner `it` is not the outer one that was checked.
-            let same = |t: &Node<'t>| self.binding(fi, *t, root) == self.binding(fi, at, root);
+            let same = |t: &Node<'t>| self.binding(fi, *t, root) == self.binding(fi, at, root) && self.holds(fi, *t, at, root, what);
             if let Some(t) = found.into_iter().rfind(same).and_then(|t| self.written(fi, t, 0)) {
                 return Some(t);
             }
             cur = p;
         }
         None
+    }
+
+    /// Is what a check at `test` said about an expression still so at `at`? Not
+    /// when the variable can have a new value since, or is a `var` of an object.
+    fn holds(&self, fi: usize, test: Node<'t>, at: Node<'t>, root: &str, what: &str) -> bool {
+        if what == "this" {
+            return true;
+        }
+        let src = self.src(fi);
+        if self.binding(fi, at, root).is_some() {
+            let mut outer = at;
+            // A loop or lambda around the use but not the test can run after any assignment in it.
+            let mut again = None;
+            while let Some(p) = outer.parent().filter(|p| !CLASSES.contains(&p.kind())) {
+                let repeats = matches!(p.kind(), "for_statement" | "while_statement" | "do_while_statement" | "lambda_literal");
+                if repeats && !(p.start_byte() <= test.start_byte() && test.end_byte() <= p.end_byte()) {
+                    again = Some(p);
+                }
+                outer = p;
+            }
+            let assigned = self.assignments(fi, outer);
+            let changes = |end: &usize| {
+                *end > test.end_byte() && *end <= at.start_byte() || again.is_some_and(|l| *end > l.start_byte() && *end <= l.end_byte())
+            };
+            if assigned.get(root).is_some_and(|all| all.iter().any(changes)) {
+                return false;
+            }
+        }
+        let property = match at.kind() {
+            "navigation_expression" => {
+                let on = at.named_child(0).and_then(|o| self.ty(fi, o, 0));
+                on.zip(member(at, src)).and_then(|(on, name)| self.find_property(&on, name, false))
+            }
+            _ if self.binding(fi, at, root).is_some() => None,
+            _ => self.receivers(fi, at, 0).iter().find_map(|r| self.find_property(r.ty.as_ref()?, what, r.fixed)),
+        };
+        property.is_none_or(|(_, pfi, p)| child(p, "binding_pattern_kind").is_none_or(|k| text(k, self.src(pfi)) != "var"))
+    }
+
+    fn assignments(&self, fi: usize, inside: Node<'t>) -> Assigned<'t> {
+        let key = (fi, inside.id());
+        if let Some(a) = self.assigned.borrow().get(&key) {
+            return a.clone();
+        }
+        let src = self.src(fi);
+        let mut out: HashMap<&str, Vec<usize>> = HashMap::new();
+        walk(inside, &mut |n| {
+            if n.kind() == "assignment"
+                && let Some(to) = n.named_child(0)
+            {
+                out.entry(text(to, src).trim()).or_default().push(n.end_byte());
+            }
+        });
+        let out = Rc::new(out);
+        self.assigned.borrow_mut().insert(key, out.clone());
+        out
     }
 
     /// What binds a name at a node, by id.
@@ -467,9 +779,9 @@ impl<'t> Calls<'t> {
             return c.clone();
         }
         let src = self.src(fi);
-        let mut out = Vec::new();
+        let mut out: HashMap<String, Vec<(usize, Node)>> = HashMap::new();
         for s in named_children(block) {
-            let mut add = |on: String, t| out.push((s.end_byte(), on, t));
+            let mut add = |on: String, t| out.entry(on).or_default().push((s.end_byte(), t));
             if s.kind() == "if_expression" {
                 let leaves = s.child_by_field_name("consequence").is_some_and(|c| exits(c, src));
                 if let Some(c) = s.child_by_field_name("condition").filter(|_| leaves && s.child_by_field_name("alternative").is_none()) {
@@ -492,13 +804,30 @@ impl<'t> Calls<'t> {
             return None;
         }
         let key = (fi, n.id());
-        if let Some(t) = self.types.borrow().get(&key) {
-            return t.clone();
+        match self.types.borrow().get(&key) {
+            Some(Slot::Done(t)) => return t.clone(),
+            // An expression that needs its own type to find it has none.
+            Some(Slot::Open(at)) => {
+                self.lowest.set(self.lowest.get().min(*at));
+                return None;
+            }
+            None => {}
         }
-        // An expression that needs its own type to find it has none.
-        self.types.borrow_mut().insert(key, None);
+        let at = self.open.replace(self.open.get() + 1);
+        let before = self.lowest.replace(usize::MAX);
+        self.types.borrow_mut().insert(key, Slot::Open(at));
         let t = self.find_type(fi, n, depth + 1);
-        self.types.borrow_mut().insert(key, t.clone());
+        self.open.set(at);
+        let lowest = self.lowest.get();
+        // The answer lacks what a type further out will add, so it is only good for that one.
+        if lowest < at && self.again.get() < MAX_AGAIN {
+            self.again.set(self.again.get() + 1);
+            self.types.borrow_mut().remove(&key);
+            self.lowest.set(before.min(lowest));
+        } else {
+            self.types.borrow_mut().insert(key, Slot::Done(t.clone()));
+            self.lowest.set(before);
+        }
         t
     }
 
@@ -510,21 +839,35 @@ impl<'t> Calls<'t> {
                 let end = named_children(n).into_iter().rfind(|c| !c.kind().contains("comment"))?;
                 self.ty(fi, end, depth)
             }
-            "elvis_expression" => named_children(n).into_iter().find_map(|c| self.ty(fi, c, depth)),
-            "if_expression" => ["consequence", "alternative"].iter().find_map(|b| self.ty(fi, n.child_by_field_name(b)?, depth)),
-            "when_expression" => named_children(n)
-                .into_iter()
-                .filter(|e| e.kind() == "when_entry")
-                .find_map(|e| self.ty(fi, child(e, "control_structure_body")?, depth)),
-            "try_expression" => self.ty(fi, child(n, "statements")?, depth),
+            "elvis_expression" => self.joined(fi, named_children(n), depth),
+            "if_expression" => {
+                let (yes, no) = (n.child_by_field_name("consequence")?, n.child_by_field_name("alternative")?);
+                self.joined(fi, [yes, no], depth)
+            }
+            "when_expression" => {
+                let entries = named_children(n).into_iter().filter(|e| e.kind() == "when_entry");
+                self.joined(fi, entries.filter_map(|e| child(e, "control_structure_body")), depth)
+            }
+            "try_expression" => {
+                let parts = named_children(n);
+                let tried = parts.iter().copied().filter(|p| p.kind() == "statements");
+                let caught = parts.iter().filter(|p| p.kind() == "catch_block").filter_map(|c| child(*c, "statements"));
+                self.joined(fi, tried.chain(caught), depth)
+            }
             "as_expression" => named_children(n).into_iter().rfind(is_type).and_then(|t| self.written(fi, t, 0)),
             "string_literal" | "multiline_string_literal" => Some(Type::holding("String", vec![])),
+            "integer_literal" => Some(Type::holding("Int", vec![])),
+            "long_literal" => Some(Type::holding("Long", vec![])),
+            "real_literal" => Some(Type::holding("Double", vec![])),
+            "boolean_literal" => Some(Type::holding("Boolean", vec![])),
+            "character_literal" => Some(Type::holding("Char", vec![])),
+            "object_literal" => self.this(fi, n).map(|t| Type { exact: true, ..t }),
             "indexing_expression" => self.ty(fi, n.named_child(0)?, depth).and_then(|t| self.element(&t)),
             "this_expression" => match n.named_child(0) {
-                None => self.receivers(fi, n, depth).into_iter().next()?,
+                None => self.receivers(fi, n, depth).into_iter().next()?.ty,
                 Some(label) => self.labelled(fi, n, text(label, src)),
             },
-            "call_expression" => self.call_type(fi, n, depth),
+            "call_expression" | "infix_expression" => self.call_type(fi, n, depth),
             "simple_identifier" => self.narrowed(fi, n, text(n, src)).or_else(|| self.name_type(fi, n, text(n, src), depth)),
             "navigation_expression" => {
                 if let Some(t) = self.named(fi, n).or_else(|| self.narrowed(fi, n, &plain(n, src))) {
@@ -559,7 +902,7 @@ impl<'t> Calls<'t> {
 
     /// The type an extension function extends.
     fn extended(&self, fi: usize, f: Node<'t>) -> Option<Type> {
-        child(f, "receiver_type").and_then(|r| named_children(r).into_iter().find(is_type)).and_then(|t| self.written(fi, t, 0))
+        child(f, "receiver_type").and_then(|r| self.stated(fi, r))
     }
 
     /// A class or object named by a path: `Orders`, `Order.Factory`.
@@ -575,24 +918,30 @@ impl<'t> Calls<'t> {
         self.class_type(fi, n, &path)
     }
 
-    /// What `this` can be at a node, nearest first; `None` for one whose type is not stated.
-    fn receivers(&self, fi: usize, at: Node<'t>, depth: usize) -> Vec<Option<Type>> {
+    /// What `this` can be at a node, nearest first.
+    fn receivers(&self, fi: usize, at: Node<'t>, depth: usize) -> Vec<This> {
         let src = self.src(fi);
         let mut out = Vec::new();
         // `when (this) { is Paid -> ship() }`: about the object of the function or class.
-        let mut checked = self.narrowed(fi, at, "this").map(Some);
+        let mut checked = self.narrowed(fi, at, "this").map(|t| This { ty: Some(t), fixed: false });
+        let mut fixed = false;
         let mut cur = at.parent();
         while let Some(p) = cur {
             match p.kind() {
-                "lambda_literal" => {
-                    if let Some(call) = called(p).and_then(|c| Call::of(c, src)).filter(|c| AS_THIS.contains(&c.name.as_str())) {
-                        let on = if call.name == "with" { call.args.first().map(|a| a.1) } else { call.receiver };
-                        // `run { }` without a receiver changes nothing.
-                        out.extend(on.map(|r| self.ty(fi, r, depth)));
-                    }
+                "lambda_literal" => out.extend(self.given_this(fi, p, depth).map(|ty| This { ty, fixed: false })),
+                "function_declaration" if child(p, "receiver_type").is_some() => {
+                    out.extend(checked.take());
+                    out.push(This { ty: self.extended(fi, p), fixed: false });
                 }
-                "function_declaration" if child(p, "receiver_type").is_some() => out.extend(checked.take().into_iter().chain([self.extended(fi, p)])),
-                k if CLASSES.contains(&k) => out.extend(checked.take().into_iter().chain([self.this(fi, p)])),
+                "companion_object" => fixed = true,
+                "object_literal" => out.push(This { ty: self.this(fi, p), fixed }),
+                k if CLASSES.contains(&k) => {
+                    out.extend(checked.take().filter(|_| !fixed));
+                    out.push(This { ty: self.this(fi, p), fixed });
+                    // A nested class has no object of the class around it.
+                    let inner = child(p, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == "inner"));
+                    fixed |= !inner && p.parent().is_none_or(|b| b.kind() != "statements");
+                }
                 _ => {}
             }
             cur = p.parent();
@@ -600,10 +949,77 @@ impl<'t> Calls<'t> {
         out
     }
 
+    /// The type that is `this` in a lambda; the outer `None` when the lambda has none of its own.
+    fn given_this(&self, fi: usize, lambda: Node<'t>, depth: usize) -> Option<Stated> {
+        let key = (fi, lambda.id());
+        if let Some(t) = self.this.borrow().get(&key) {
+            return t.clone();
+        }
+        let find = || {
+            let n = called(lambda)?;
+            let call = Call::of(n, self.src(fi))?;
+            if AS_THIS.contains(&call.name.as_str()) {
+                let on = if call.name == "with" { call.args.first().map(|a| a.1) } else { call.receiver };
+                // `run { }` without a receiver changes nothing.
+                return on.map(|r| self.ty(fi, r, depth));
+            }
+            if let Some((ffi, f, ty)) = self.lambda_type(fi, lambda, n, &call, depth) {
+                let on = child(ty, "receiver_type")?;
+                return Some(self.stated(ffi, on).and_then(|t| self.returned(fi, n, ffi, f, t)));
+            }
+            BUILDERS.contains(&call.name.as_str()).then(|| Some(Type::holding("Builder", vec![])))
+        };
+        let t = find();
+        if self.lowest.get() == usize::MAX {
+            self.this.borrow_mut().insert(key, t.clone());
+        }
+        t
+    }
+
+    /// What a function of the project says about the lambda it is given: the function, and the lambda's type.
+    fn lambda_type(&self, fi: usize, lambda: Node<'t>, n: Node<'t>, call: &Call<'t>, depth: usize) -> Option<(usize, Node<'t>, Node<'t>)> {
+        let (ffi, f) = self.resolve(call.receiver, &call.name, Site { fi, at: n, given: Some(call), depth }).declared.first().copied()?;
+        let params = signature(f, self.src(ffi));
+        let at = call.args.iter().position(|(_, a)| a.id() == lambda.id());
+        let p = match at.map(|at| (at, call.args[at].0.as_deref())) {
+            Some((_, Some(key))) => params.iter().find(|p| p.name == key)?,
+            Some((at, None)) => params.get(at)?,
+            None => params.last()?,
+        };
+        let mut ty = p.ty?;
+        while matches!(ty.kind(), "nullable_type" | "parenthesized_type") {
+            ty = named_children(ty).into_iter().find(is_type)?;
+        }
+        (ty.kind() == "function_type").then_some((ffi, f, ty))
+    }
+
+    /// The type of a constructor parameter where it can be read: in an
+    /// initializer or `init` block, not in a function.
+    fn constructor_parameter(&self, fi: usize, at: Node<'t>, name: &str) -> Option<Stated> {
+        let mut cur = at.parent();
+        while let Some(p) = cur {
+            if matches!(p.kind(), "function_declaration" | "secondary_constructor" | "getter" | "setter" | "companion_object" | "object_literal") {
+                return None;
+            }
+            if CLASSES.contains(&p.kind()) {
+                let param = signature(p, self.src(fi)).into_iter().find(|x| x.name == name)?;
+                return Some(param.ty.and_then(|t| self.written(fi, t, 0)));
+            }
+            cur = p.parent();
+        }
+        None
+    }
+
     fn name_type(&self, fi: usize, n: Node<'t>, name: &str, depth: usize) -> Option<Type> {
         let src = self.src(fi);
         let named = |v: &Node| child(*v, "simple_identifier").is_some_and(|s| text(s, src) == name);
-        let stated = |v: Node<'t>| named_children(v).into_iter().find(is_type).and_then(|t| self.written(fi, t, 0));
+        let stated = |v: Node<'t>| self.stated(fi, v);
+        // The place of a name among variables, and among the parts of the one that is taken apart.
+        let place = |all: &[Node<'t>]| {
+            all.iter()
+                .enumerate()
+                .find_map(|(i, v)| if named(v) { Some((i, None)) } else { Some((i, Some(named_children(*v).iter().position(named)?))) })
+        };
         match self.code.bound(fi, n, name) {
             Some((_, Local::Init(v, None))) => {
                 let ty = v.parent().and_then(|p| child(p, "variable_declaration")).and_then(stated);
@@ -611,13 +1027,7 @@ impl<'t> Calls<'t> {
             }
             Some((_, Local::Init(v, Some(i)))) => {
                 let whole = self.ty(fi, v, depth)?;
-                let Some(class) = whole.class.map(|c| &self.classes[c]) else {
-                    return whole.args.get(i).filter(|_| PAIRED.contains(&whole.name.as_str()))?.clone();
-                };
-                let params = child(class.node, "primary_constructor").map(named_children)?;
-                let ty = params.into_iter().filter(|p| p.kind() == "class_parameter").nth(i)?;
-                let ty = named_children(ty).into_iter().find(is_type).and_then(|t| self.written(class.fi, t, 0))?;
-                self.seen_from(&whole, ty)
+                self.part(&whole, i)
             }
             Some((_, Local::Param(f, i))) => stated(parameters(f).into_iter().filter(|p| p.kind() == "parameter").nth(i)?),
             Some((_, Local::Lambda(l))) => {
@@ -631,14 +1041,23 @@ impl<'t> Calls<'t> {
                 }
                 "for_statement" => {
                     let parts = named_children(b);
-                    let at = parts.iter().position(|v| v.kind() == "variable_declaration" && named(v))?;
-                    stated(parts[at]).or_else(|| self.element(&self.ty(fi, *parts.get(at + 1)?, depth)?))
+                    let (at, part) = place(&parts)?;
+                    let each = || self.each(&self.ty(fi, *parts.get(at + 1)?, depth)?);
+                    match part {
+                        Some(i) => stated(named_children(parts[at])[i]).or_else(|| self.part(&each()?, i)),
+                        None => stated(parts[at]).or_else(each),
+                    }
                 }
                 "lambda_literal" => {
                     let params = child(b, "lambda_parameters").map(named_children)?;
-                    let i = params.iter().position(named)?;
-                    stated(params[i]).or_else(|| self.lambda_parameter(fi, b, i, depth))
+                    let (at, part) = place(&params)?;
+                    let given = || self.lambda_parameter(fi, b, at, depth);
+                    match part {
+                        Some(i) => stated(named_children(params[at])[i]).or_else(|| self.part(&given()?, i)),
+                        None => stated(params[at]).or_else(given),
+                    }
                 }
+                "catch_block" => stated(b),
                 "parameter" => stated(b),
                 _ => None,
             },
@@ -648,12 +1067,15 @@ impl<'t> Calls<'t> {
                 {
                     return self.lambda_parameter(fi, l, 0, depth);
                 }
+                if let Some(t) = self.constructor_parameter(fi, n, name) {
+                    return t;
+                }
                 for r in self.receivers(fi, n, depth) {
-                    if let Some(t) = r.and_then(|r| self.property(&r, name, depth)) {
-                        return Some(t);
+                    if let Some((on, pfi, p)) = r.ty.and_then(|t| self.find_property(&t, name, r.fixed)) {
+                        return self.declared_type(pfi, p, depth).and_then(|t| self.seen_from(&on, t));
                     }
                 }
-                let top = self.code.lookup(fi, n, name, |q| self.properties.get(q)).and_then(|all| self.mine(fi, all, |p| p.0));
+                let top = self.code.lookup(fi, n, name, |q| self.properties.get(q)).and_then(|all| self.mine(fi, all, |p| p));
                 if let Some((pfi, p)) = top {
                     return self.declared_type(pfi, p, depth);
                 }
@@ -668,7 +1090,13 @@ impl<'t> Calls<'t> {
         while let Some(p) = cur.filter(|p| p.kind() != "function_declaration") {
             if p.kind() == "lambda_literal" && child(p, "lambda_parameters").is_none() {
                 let call = called(p).and_then(|c| Call::of(c, self.src(fi)));
-                if !call.is_some_and(|c| AS_THIS.contains(&c.name.as_str())) {
+                let none = call.is_some_and(|c| {
+                    let own = AS_THIS.contains(&c.name.as_str()) || NOTHING_GIVEN.contains(&c.name.as_str()) || BUILDERS.contains(&c.name.as_str());
+                    own || called(p)
+                        .and_then(|n| self.lambda_type(fi, p, n, &c, 0))
+                        .is_some_and(|(_, _, ty)| child(ty, "function_type_parameters").is_none_or(|p| !named_children(p).iter().any(is_type)))
+                });
+                if !none {
                     return Some(p);
                 }
             }
@@ -690,25 +1118,43 @@ impl<'t> Calls<'t> {
         }
     }
 
+    /// Where a property of an object is declared, and the type of the object that declares it.
+    fn find_property(&self, on: &Type, name: &str, fixed: bool) -> Option<(Type, usize, Node<'t>)> {
+        for t in self.up(on) {
+            let Some(c) = t.class.map(|c| &self.classes[c]) else { continue };
+            let src = self.src(c.fi);
+            // A constructor parameter is a property only as `val` or `var`.
+            let params = child(c.node, "primary_constructor").map(named_children).unwrap_or_default();
+            let params = params.into_iter().filter(|p| !fixed && p.kind() == "class_parameter" && child(*p, "binding_pattern_kind").is_some());
+            let own = members(c.node).into_iter().filter(|(p, f)| p.kind() == "property_declaration" && (!fixed || *f)).map(|(p, _)| p);
+            if let Some(p) = params.chain(own).find(|p| declared(*p, src).is_some_and(|d| d.0 == name)) {
+                return Some((t.clone(), c.fi, p));
+            }
+        }
+        None
+    }
+
     /// The type of a property of an object.
     fn property(&self, on: &Type, name: &str, depth: usize) -> Option<Type> {
+        if let Some((t, pfi, p)) = self.find_property(on, name, false) {
+            return self.declared_type(pfi, p, depth).and_then(|p| self.seen_from(&t, p));
+        }
         for t in self.up(on) {
             let Some(c) = t.class.map(|c| &self.classes[c]) else {
                 match (name, t.args.as_slice()) {
                     ("value", _) => return t.element(),
-                    ("first" | "key", [first, _]) => return first.clone(),
-                    ("second", [_, second]) => return second.clone(),
+                    ("first" | "key", [first, ..]) if t.is(&PARTS) => return first.clone(),
+                    ("second", [_, second, ..]) if t.is(&PARTS) => return second.clone(),
                     ("values", [_, v]) => return Some(Type::holding("Collection", vec![v.clone()])),
+                    ("keys", [k, _]) => return Some(Type::holding("Set", vec![k.clone()])),
+                    ("entries", [_, _]) => return Some(Type::holding("Set", vec![self.each(&t)])),
                     _ => continue,
                 }
             };
-            let src = self.src(c.fi);
-            let params = child(c.node, "primary_constructor").map(named_children).unwrap_or_default();
-            let mut all = params.into_iter().filter(|p| p.kind() == "class_parameter").chain(members(c.node));
-            let found =
-                all.find(|p| matches!(p.kind(), "class_parameter" | "property_declaration") && declared(*p, src).is_some_and(|d| d.0 == name));
-            if let Some(p) = found {
-                return self.declared_type(c.fi, p, depth).and_then(|p| self.seen_from(&t, p));
+            // `Kind.SHIPPED`
+            let entry = members(c.node).into_iter().any(|(e, _)| e.kind() == "enum_entry" && name_of(e, self.src(c.fi)) == name);
+            if entry {
+                return Some(t);
             }
         }
         None
@@ -724,33 +1170,19 @@ impl<'t> Calls<'t> {
             return self.ty(fi, call.receiver?, depth);
         }
         // A function of the project says what it gives its lambda.
-        if let Some((ffi, f)) = self.resolve(fi, n, name, call.receiver, Some(&call), depth).functions.first() {
-            let params: Vec<Node> = parameters(*f).into_iter().filter(|p| p.kind() == "parameter").collect();
-            let at = call.args.iter().position(|(_, a)| a.id() == lambda.id());
-            let p = match at.map(|at| (at, call.args[at].0.as_deref())) {
-                Some((_, Some(key))) => params.iter().find(|p| child(**p, "simple_identifier").is_some_and(|s| text(s, self.src(*ffi)) == key))?,
-                Some((at, None)) => params.get(at)?,
-                None => params.last()?,
-            };
-            let mut ty = named_children(*p).into_iter().find(is_type)?;
-            while matches!(ty.kind(), "nullable_type" | "parenthesized_type") {
-                ty = named_children(ty).into_iter().find(is_type)?;
-            }
+        if let Some((ffi, f, ty)) = self.lambda_type(fi, lambda, n, &call, depth) {
             let given = named_children(child(ty, "function_type_parameters")?).into_iter().filter(is_type).nth(i)?;
-            return self.returned(fi, n, *ffi, *f, self.written(*ffi, given, 0)?);
+            return self.returned(fi, n, ffi, f, self.written(ffi, given, 0)?);
         }
         let on = self.ty(fi, call.receiver?, depth).and_then(|t| self.container(&t))?;
-        if PAIRED.contains(&on.name.as_str()) {
-            return None;
-        }
         let either = on.name == "Either" && on.args.len() == 2;
         match name {
             "fold" if either => on.args.get(call.args.iter().position(|(_, a)| a.id() == lambda.id()).unwrap_or(1))?.clone(),
             "onLeft" | "mapLeft" | "getOrElse" | "recover" if either => on.args[0].clone(),
-            "getOrElse" | "onFailure" | "recover" | "catch" => None,
-            "fold" | "foldIndexed" | "reduce" | "runningFold" => on.element().filter(|_| i == 1),
-            n if n.ends_with("Indexed") => on.element().filter(|_| i == 1),
-            _ => on.element().filter(|_| i == 0),
+            "fold" | "foldIndexed" | "reduce" | "runningFold" => self.each(&on).filter(|_| i == 1),
+            n if n.ends_with("Indexed") => self.each(&on).filter(|_| i == 1),
+            n if EACH.contains(&n) || EACH_PREFIX.iter().any(|p| n.starts_with(p)) => self.each(&on).filter(|_| i == 0),
+            _ => None,
         }
     }
 
@@ -760,61 +1192,77 @@ impl<'t> Calls<'t> {
         filled(t, &type_parameters(f, self.src(ffi)), &given)
     }
 
-    fn call_type(&self, fi: usize, n: Node<'t>, depth: usize) -> Option<Type> {
-        let src = self.src(fi);
-        let call = Call::of(n, src)?;
-        let name = call.name.as_str();
-        if let Some((ffi, f)) = self.resolve(fi, n, name, call.receiver, Some(&call), depth).functions.first().copied() {
-            let t = match returns(f) {
-                Some(t) => self.written(ffi, t, 0)?,
-                None => self.ty(ffi, child(f, "function_body")?.named_child(0).filter(|b| b.kind() != "statements")?, depth)?,
-            };
-            let t = self.returned(fi, n, ffi, f, t)?;
-            // `T` of the class is what the receiver gives for it.
-            let class = class_of(f).and_then(|c| self.index.get(&(ffi, c.id())));
-            let on = call.receiver.and_then(|r| self.ty(fi, r, depth)).and_then(|r| self.up(&r).into_iter().find(|u| u.class == class.copied()));
-            return match on {
-                Some(on) => self.seen_from(&on, t),
-                None => Some(t),
-            };
+    /// The type a function gives, as far as it or its expression body says.
+    fn result(&self, ffi: usize, f: Node<'t>, depth: usize) -> Option<Type> {
+        match returns(f) {
+            Some(t) => self.written(ffi, t, 0),
+            None => self.ty(ffi, child(f, "function_body")?.named_child(0).filter(|b| b.kind() != "statements")?, depth),
         }
+    }
+
+    fn call_type(&self, fi: usize, n: Node<'t>, depth: usize) -> Option<Type> {
+        let call = call_of(n, self.src(fi))?;
+        let name = call.name.as_str();
+        let declared = self.resolve(call.receiver, name, Site { fi, at: n, given: Some(&call), depth }).declared;
+        if !declared.is_empty() {
+            let mut out: Option<Type> = None;
+            for (ffi, f) in declared {
+                let t = self.result(ffi, f, depth).and_then(|t| self.returned(fi, n, ffi, f, t))?;
+                // `T` of the class is what the receiver gives for it.
+                let class = class_of(f).and_then(|c| self.index.get(&(ffi, c.id())));
+                let on = call.receiver.and_then(|r| self.ty(fi, r, depth)).and_then(|r| self.up(&r).into_iter().find(|u| u.class == class.copied()));
+                let t = match on {
+                    Some(on) => self.seen_from(&on, t)?,
+                    None => t,
+                };
+                out = Some(match out {
+                    Some(o) => self.common(o, t)?,
+                    None => t,
+                });
+            }
+            return out;
+        }
+        let given = || child(n, "call_suffix").and_then(|s| child(s, "type_arguments")).map(|a| self.arguments(fi, a, 0));
         if name.starts_with(char::is_uppercase) {
             let class = match call.receiver {
                 None => self.class_type(fi, n, name),
                 Some(_) => self.named(fi, n.named_child(0)?),
             };
             if let Some(t) = class {
-                let args = child(n, "call_suffix").and_then(|s| child(s, "type_arguments")).map(|a| self.arguments(fi, a, 0));
-                return Some(Type { args: args.unwrap_or_default(), ..t });
+                return Some(Type { args: given().unwrap_or_default(), exact: true, ..t });
             }
         }
-        if name == "apply" || name == "copy" || AS_IT[1..].contains(&name) {
+        if name == "apply" || name == "copy" || matches!(name, "also" | "takeIf" | "takeUnless") {
             return self.ty(fi, call.receiver?, depth);
         }
         let block = || call.lambda.or(call.args.last().map(|a| a.1).filter(|a| a.kind() == "lambda_literal")).and_then(|l| self.ty(fi, l, depth));
-        let first = || call.args.first().and_then(|a| self.ty(fi, a.1, depth));
         if name == "let" || BLOCK.contains(&name) {
             return block();
         }
+        let nothing = || Some(Type::holding("Nothing", vec![]));
         match name {
-            "requireNotNull" | "checkNotNull" => return first(),
+            "requireNotNull" | "checkNotNull" => return self.ty(fi, call.args.first()?.1, depth),
             "runCatching" => return Some(Type::holding("Result", vec![block()])),
             "either" => return Some(Type::holding("Either", vec![None, block()])),
             "async" => return Some(Type::holding("Deferred", vec![block()])),
             "Pair" => return Some(Type::holding("Pair", call.args.iter().map(|a| self.ty(fi, a.1, depth)).collect())),
+            "to" if n.kind() == "infix_expression" => {
+                return Some(Type::holding("Pair", vec![self.ty(fi, call.receiver?, depth), self.ty(fi, call.args[0].1, depth)]));
+            }
             _ if LISTS.contains(&name) => {
-                let args = child(n, "call_suffix").and_then(|s| child(s, "type_arguments")).map(|a| self.arguments(fi, a, 0));
-                return Some(Type::holding(
-                    if name.starts_with("mutableState") { "MutableState" } else { "List" },
-                    args.unwrap_or_else(|| vec![first()]),
-                ));
+                let of = match given() {
+                    Some(args) => args,
+                    None if call.args.is_empty() => vec![nothing()],
+                    None => vec![self.joined(fi, call.args.iter().map(|a| a.1), depth)],
+                };
+                return Some(Type::holding(if name.starts_with("mutableState") { "MutableState" } else { "List" }, of));
             }
             _ => {}
         }
         let on = self.ty(fi, call.receiver?, depth)?;
         match name {
-            "right" => return Some(Type::holding("Either", vec![None, Some(on)])),
-            "left" => return Some(Type::holding("Either", vec![Some(on), None])),
+            "right" => return Some(Type::holding("Either", vec![nothing(), Some(on)])),
+            "left" => return Some(Type::holding("Either", vec![Some(on), nothing()])),
             _ => {}
         }
         if on.class.is_some()
@@ -823,12 +1271,15 @@ impl<'t> Calls<'t> {
             return Some(t);
         }
         let on = self.container(&on)?;
-        if SAME.contains(&name) {
-            return Some(on);
-        }
+        let map = on.is(&MAPS);
         match name {
-            _ if ELEMENT.contains(&name) => on.element(),
-            "map" | "mapNotNull" | "mapIndexed" | "mapLatest" if !PAIRED.contains(&on.name.as_str()) => {
+            "get" | "getValue" | "getOrDefault" | "getOrElse" | "getOrNull" | "getOrPut" | "remove" if map => on.element(),
+            "mapValues" if map => Some(Type::holding("Map", vec![on.args.first().cloned().flatten(), block()])),
+            "map" | "mapNotNull" if map => Some(Type::holding("List", vec![block()])),
+            "toList" if map => Some(Type::holding("List", vec![Some(Type::holding("Pair", on.args))])),
+            _ if SAME.contains(&name) => Some(on),
+            _ if ELEMENT.contains(&name) => self.each(&on),
+            "map" | "mapNotNull" | "mapIndexed" | "mapLatest" => {
                 let mut args = on.args.clone();
                 *args.last_mut()? = block();
                 Some(Type { args, ..on })
@@ -850,92 +1301,157 @@ impl<'t> Calls<'t> {
         }
     }
 
-    /// The functions with a body that a call of `name` on an object runs: the
-    /// class's own or the nearest it inherits, or, where that has no body, each
-    /// implementation. `None` when the type has no such function.
-    fn method(&self, on: &Type, name: &str, call: Given<'_, 't>) -> Option<Vec<(usize, Node<'t>)>> {
+    /// Can a function be called like this? By the number and names of the
+    /// arguments, and by their types where both are known.
+    fn fits(&self, ffi: usize, f: Node<'t>, site: Site<'_, 't>) -> bool {
+        let Some(call) = site.given else { return true };
+        let params = signature(f, self.src(ffi));
+        let needed = params.iter().filter(|p| !p.many && !p.default).count();
+        let given = call.args.len() + usize::from(call.lambda.is_some());
+        if given < needed || given > params.len() && !params.iter().any(|p| p.many) {
+            return false;
+        }
+        let mut at = 0;
+        for (key, value) in &call.args {
+            // `load(id = 1, true)`: what follows a named argument is for the next parameter.
+            at = key.as_deref().map_or(Some(at), |key| params.iter().position(|p| p.name == key)).unwrap_or(params.len());
+            let Some(p) = params.get(at) else { return false };
+            at += usize::from(key.is_some() || !p.many);
+            // `status = *all` gives a vararg as a whole.
+            if (key.is_none() || !p.many) && !p.ty.and_then(|t| self.written(ffi, t, 0)).is_none_or(|t| self.takes(&t, *value, site)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Can a parameter of a type be given this value? Yes when that is not known.
+    fn takes(&self, param: &Type, value: Node<'t>, site: Site<'_, 't>) -> bool {
+        let numbers = &BASIC[1..5];
+        match value.kind() {
+            "null_literal" => return true,
+            "lambda_literal" => return !param.is(&BASIC) && param.class.is_none_or(|c| self.classes[c].interface),
+            "integer_literal" if param.is(numbers) => return true,
+            _ => {}
+        }
+        self.ty(site.fi, value, site.depth).is_none_or(|given| self.suits(&given, param))
+    }
+
+    /// Can a value of one type be given for another?
+    fn suits(&self, given: &Type, param: &Type) -> bool {
+        match (given.class, param.class) {
+            (Some(_), Some(_)) => self.agree(Some(given), Some(param)),
+            (Some(_), None) => !param.is(&BASIC),
+            (None, Some(_)) => !given.is(&BASIC),
+            (None, None) if param.is(&ITERABLES) && given.is(&ITERABLES) => {
+                given.args.iter().zip(&param.args).all(|(a, b)| a.as_ref().zip(b.as_ref()).is_none_or(|(a, b)| self.suits(a, b)))
+            }
+            (None, None) if param.is(&BASIC) => param.name == given.name || !given.is(&BASIC) && !given.is(&ITERABLES),
+            (None, None) => !(param.is(&ITERABLES) && given.is(&BASIC)),
+        }
+    }
+
+    /// The functions a call of `name` on an object runs: the class's own or the
+    /// nearest it inherits, and those that override it. `None` when the type
+    /// has no such function.
+    fn method(&self, on: &Type, name: &str, fixed: bool, site: Site<'_, 't>) -> Option<Found<'t>> {
+        let runs = |f: &(usize, Node<'t>)| child(f.1, "function_body").is_some();
         for t in self.up(on) {
             let Some(i) = t.class else { continue };
-            let own = self.own(i, name, call);
-            if own.is_empty() {
+            let declared = self.own(i, name, fixed, site);
+            if declared.is_empty() {
                 continue;
             }
-            let mut found: Vec<(usize, Node)> = own.into_iter().filter(|(_, f)| child(*f, "function_body").is_some()).collect();
-            // An interface's own body runs only where a class does not replace it.
-            if found.is_empty() || self.classes[i].interface {
+            let base: Vec<_> = declared.iter().copied().filter(runs).collect();
+            let replaceable = self.classes[i].interface
+                || declared.iter().any(|(f, n)| ["open", "abstract", "override"].iter().any(|w| marked(*n, w, self.src(*f))));
+            let mut functions = base.clone();
+            let mut classes = usize::from(!base.is_empty());
+            if replaceable && !on.exact {
                 let from = on.class.unwrap_or(i);
                 let mut next = self.subs[from].clone();
                 let mut seen: HashSet<usize> = next.iter().copied().chain([from]).collect();
                 while let Some(s) = next.pop() {
-                    let own: Vec<_> = self.own(s, name, call).into_iter().filter(|(_, f)| child(*f, "function_body").is_some()).collect();
-                    if own.is_empty() {
-                        next.extend(self.subs[s].iter().copied().filter(|x| seen.insert(*x)));
-                    }
-                    found.extend(own);
+                    let mut own = self.own(s, name, false, site);
+                    own.retain(|f| runs(f) && marked(f.1, "override", self.src(f.0)));
+                    classes += usize::from(!own.is_empty());
+                    functions.extend(own);
+                    next.extend(self.subs[s].iter().copied().filter(|x| seen.insert(*x)));
                 }
             }
-            return Some(found);
+            let more = !base.is_empty() && classes > MAX_TARGETS;
+            return Some(Found { functions: if more { base } else { functions }, declared, unsure: false, more });
         }
         None
     }
 
-    fn own(&self, class: usize, name: &str, call: Given<'_, 't>) -> Vec<(usize, Node<'t>)> {
+    /// A class's own functions of a name that a call can mean.
+    fn own(&self, class: usize, name: &str, fixed: bool, site: Site<'_, 't>) -> Vec<(usize, Node<'t>)> {
         let c = &self.classes[class];
-        let all = c.functions.get(name).into_iter().flatten();
-        all.filter(|f| child(**f, "receiver_type").is_none() && fits(**f, call, self.src(c.fi))).map(|f| (c.fi, *f)).collect()
+        let inside = c.fi == site.fi && c.node.start_byte() <= site.at.start_byte() && site.at.end_byte() <= c.node.end_byte();
+        let all = c.functions.get(name).into_iter().flatten().filter(|f| {
+            let seen = inside || !private(**f, self.src(c.fi));
+            seen && (!fixed || c.fixed.contains(&f.id())) && child(**f, "receiver_type").is_none() && self.fits(c.fi, **f, site)
+        });
+        all.map(|f| (c.fi, *f)).collect()
     }
 
-    /// Top-level functions of a name in scope: imported, or of the package.
-    /// Also functions imported from an object. The flag says an import names it.
-    fn top(&self, fi: usize, name: &str) -> (Vec<(usize, Node<'t>)>, bool) {
+    /// Top-level functions of a name in scope, nearest first: those an import
+    /// names (also from an object), the package's, those of a star import.
+    /// The flag says an import names them.
+    fn top(&self, fi: usize, name: &str) -> Vec<(Vec<(usize, Node<'t>)>, bool)> {
         let scope = &self.code.scopes[fi];
+        let mut tiers = Vec::new();
+        let mut named = scope.imports.iter().filter(|(n, _)| n == name).peekable();
+        // An import of another library's function hides one of the package.
+        let imported = named.peek().is_some();
         let mut out: Vec<(usize, Node)> = Vec::new();
-        for (_, full) in scope.imports.iter().filter(|(n, _)| n == name) {
+        for (_, full) in named {
             out.extend(self.functions.get(full).into_iter().flatten());
             if let Some((object, f)) = full.rsplit_once('.')
-                && let Some(i) = self.by_name.get(object).and_then(|all| self.mine(fi, all, |i| self.classes[i].fi))
+                && let Some(all) = self.by_name.get(object.strip_suffix(".Companion").unwrap_or(object))
+                && let Some(i) = self.mine(fi, all, |i| (self.classes[i].fi, self.classes[i].node))
             {
                 out.extend(self.classes[i].functions.get(f).into_iter().flatten().map(|n| (self.classes[i].fi, *n)));
             }
         }
-        let imported = !out.is_empty();
-        if !imported {
-            for p in std::iter::once(&scope.package).chain(&scope.stars) {
-                out.extend(self.functions.get(&dotted(p, name)).into_iter().flatten());
-                if !out.is_empty() {
-                    break;
-                }
+        let known = !out.is_empty();
+        tiers.push((out, true));
+        if known || !imported {
+            tiers.push((self.functions.get(&dotted(&scope.package, name)).cloned().unwrap_or_default(), false));
+            tiers.push((scope.stars.iter().flat_map(|p| self.functions.get(&dotted(p, name)).into_iter().flatten()).copied().collect(), false));
+        }
+        let here = service(&self.code.files[fi].rel);
+        for (all, _) in &mut tiers {
+            // A private function is seen only in its own file.
+            all.retain(|(f, n)| *f == fi || !private(*n, self.src(*f)));
+            if all.iter().any(|(f, _)| service(&self.code.files[*f].rel) == here) {
+                all.retain(|(f, _)| service(&self.code.files[*f].rel) == here);
             }
         }
-        // A private function is seen only in its own file.
-        out.retain(|(f, n)| *f == fi || !private(*n, self.src(*f)));
-        let here = service(&self.code.files[fi].rel);
-        if out.iter().any(|(f, _)| service(&self.code.files[*f].rel) == here) {
-            out.retain(|(f, _)| service(&self.code.files[*f].rel) == here);
-        }
-        (out, imported)
+        tiers
     }
 
-    /// Extension functions of a name in scope at a node that extend a type;
-    /// for an unknown type, the one an import names.
-    fn extension(&self, fi: usize, at: Node<'t>, on: Option<&Type>, name: &str, call: Given<'_, 't>) -> Vec<(usize, Node<'t>)> {
-        let mut all = Vec::new();
-        // Declared in a class around the call.
-        for t in self.around(fi, at) {
-            for u in self.up(&t) {
-                let Some(c) = u.class.map(|c| &self.classes[c]) else { continue };
-                all.extend(c.functions.get(name).into_iter().flatten().map(|f| (c.fi, *f)));
-            }
-        }
-        let (top, imported) = self.top(fi, name);
-        if on.is_none() && !imported {
-            return Vec::new();
-        }
-        all.extend(top);
-        all.retain(|(f, n)| child(*n, "receiver_type").is_some() && child(*n, "function_body").is_some() && fits(*n, call, self.src(*f)));
+    /// Extension functions of a name in scope that extend a type; for an
+    /// unknown type, the one an import names.
+    fn extension(&self, on: Option<&Type>, name: &str, site: Site<'_, 't>) -> Vec<(usize, Node<'t>)> {
+        let fits =
+            |(f, n): &(usize, Node<'t>)| child(*n, "receiver_type").is_some() && child(*n, "function_body").is_some() && self.fits(*f, *n, site);
+        let top = self.top(site.fi, name);
         let Some(on) = on else {
+            let all: Vec<_> = top.into_iter().filter(|(_, imported)| *imported).flat_map(|(all, _)| all).filter(fits).collect();
             return if all.len() == 1 { all } else { Vec::new() };
         };
+        let mut tiers = vec![self.local(site, name).into_iter().map(|f| (site.fi, f)).collect::<Vec<_>>()];
+        // Declared in a class around the call.
+        for t in self.around(site.fi, site.at) {
+            let mut all = Vec::new();
+            for c in self.up(&t).into_iter().filter_map(|u| u.class).map(|c| &self.classes[c]) {
+                all.extend(c.functions.get(name).into_iter().flatten().map(|f| (c.fi, *f)));
+            }
+            tiers.push(all);
+        }
+        tiers.extend(top.into_iter().map(|(all, _)| all));
         let up = self.up(on);
         let extends = |(f, n): &(usize, Node<'t>), exact: bool| {
             let Some(t) = self.extended(*f, *n) else { return false };
@@ -944,19 +1460,29 @@ impl<'t> Calls<'t> {
             }
             let same = |u: &Type| match (u.class, t.class) {
                 (Some(a), Some(b)) => a == b,
-                (None, None) => u.name == t.name || ITERABLES.contains(&u.name.as_str()) && ITERABLES.contains(&t.name.as_str()),
+                (None, None) => u.name == t.name || u.is(&ITERABLES) && t.is(&ITERABLES),
                 _ => false,
             };
             // `List<Order>.pay()` is not for a `List<User>`.
             up.iter().any(|u| same(u) && u.args.iter().zip(&t.args).all(|(a, b)| self.agree(a.as_ref(), b.as_ref())))
         };
-        let near: Vec<_> = all.iter().filter(|f| extends(f, true)).copied().collect();
-        if near.is_empty() { all.into_iter().filter(|f| extends(f, false)).collect() } else { near }
+        for mut all in tiers {
+            all.retain(fits);
+            let near: Vec<_> = all.iter().filter(|f| extends(f, true)).copied().collect();
+            let found = if near.is_empty() { all.into_iter().filter(|f| extends(f, false)).collect() } else { near };
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        Vec::new()
     }
 
     /// Can two type arguments be the same? Unknown ones can.
     fn agree(&self, a: Option<&Type>, b: Option<&Type>) -> bool {
         let (Some(a), Some(b)) = (a, b) else { return true };
+        if a.is(&["Nothing"]) {
+            return true;
+        }
         match (a.class, b.class) {
             (Some(_), Some(_)) => self.up(a).iter().any(|u| u.class == b.class) || self.up(b).iter().any(|u| u.class == a.class),
             // `T`, or a type of another library.
@@ -975,88 +1501,162 @@ impl<'t> Calls<'t> {
         out
     }
 
-    /// A function declared in a block around the call.
-    fn local(&self, fi: usize, at: Node<'t>, name: &str) -> Option<Node<'t>> {
+    /// The functions of a name declared before the call in the nearest block that has one.
+    fn local(&self, site: Site<'_, 't>, name: &str) -> Vec<Node<'t>> {
         if !self.local.contains(name) {
-            return None;
+            return Vec::new();
         }
-        let src = self.src(fi);
-        let mut cur = at.parent();
+        let src = self.src(site.fi);
+        let mut cur = site.at.parent();
         while let Some(p) = cur {
             if p.kind() == "statements" {
-                let found = named_children(p).into_iter().find(|f| f.kind() == "function_declaration" && name_of(*f, src) == name);
-                if found.is_some() {
+                let mine = |f: &Node| f.kind() == "function_declaration" && f.start_byte() < site.at.start_byte() && name_of(*f, src) == name;
+                let found: Vec<Node> = named_children(p).into_iter().filter(mine).collect();
+                if !found.is_empty() {
                     return found;
                 }
             }
             cur = p.parent();
         }
-        None
+        Vec::new()
     }
 
     /// The functions a call or a reference runs.
-    fn resolve(&self, fi: usize, n: Node<'t>, name: &str, receiver: Option<Node<'t>>, call: Given<'_, 't>, depth: usize) -> Found<'t> {
-        let sure = |functions| Found { functions, unsure: false };
-        let Some(r) = receiver else { return self.unqualified(fi, n, name, call, depth) };
+    fn resolve(&self, receiver: Option<Node<'t>>, name: &str, site: Site<'_, 't>) -> Found<'t> {
+        let Site { fi, at, depth, .. } = site;
+        let Some(r) = receiver else { return self.unqualified(name, site) };
         if r.kind() == "super_expression" {
-            let supers =
-                class_of(n).and_then(|c| self.this(fi, c)).and_then(|t| t.class).map(|c| self.classes[c].supers.as_slice()).unwrap_or_default();
-            return sure(supers.iter().find_map(|s| self.method(s, name, call)).unwrap_or_default());
+            let class = self.receivers(fi, at, depth).into_iter().find_map(|t| t.ty?.class);
+            let supers = class.map(|c| self.classes[c].supers.as_slice()).unwrap_or_default();
+            // The function itself, not one that replaces it.
+            return supers.iter().find_map(|s| self.method(&Type { exact: true, ..s.clone() }, name, false, site)).unwrap_or_default();
         }
         let on = match r.kind() {
             // `svc::pay`, `Order::pay`
             "type_identifier" => self.name_type(fi, r, text(r, self.src(fi)), depth),
             _ => self.ty(fi, r, depth),
         };
-        let Some(on) = on else { return Found { functions: self.extension(fi, n, None, name, call), unsure: true } };
-        if let Some(found) = self.method(&on, name, call) {
-            return sure(found);
+        let Some(on) = on else { return Found { unsure: true, ..Found::sure(self.extension(None, name, site)) } };
+        // `T : Order` has what an order has.
+        let bound = self.generic(fi, at, &on.name).filter(|_| on.class.is_none()).and_then(|t| self.stated(fi, t));
+        let on = bound.unwrap_or(on);
+        if let Some(found) = self.called_on(&on, name, site) {
+            return found;
         }
-        let extensions = self.extension(fi, n, Some(&on), name, call);
-        if !extensions.is_empty() {
-            return sure(extensions);
-        }
-        // `service.validate(order)` where `validate` is a property that can be called.
-        let invoked = self.property(&on, name, depth).and_then(|t| self.method(&t, "invoke", call));
-        sure(invoked.unwrap_or_default())
+        // `if (order is Audited) order.ship()`: it is still an order.
+        let first = Some(r).filter(|r| r.kind() == "simple_identifier").and_then(|r| self.name_type(fi, r, text(r, self.src(fi)), depth));
+        first.filter(|t| t.class != on.class).and_then(|t| self.called_on(&t, name, site)).unwrap_or_default()
     }
 
-    fn unqualified(&self, fi: usize, n: Node<'t>, name: &str, call: Given<'_, 't>, depth: usize) -> Found<'t> {
-        if let Some(f) = self.local(fi, n, name) {
-            return Found { functions: vec![(fi, f)], unsure: false };
+    /// The functions of a name an object of a type has: its own, an extension,
+    /// or the `invoke` of a property.
+    fn called_on(&self, on: &Type, name: &str, site: Site<'_, 't>) -> Option<Found<'t>> {
+        if let Some(found) = self.method(on, name, false, site) {
+            return Some(found);
         }
-        if self.code.bound(fi, n, name).is_some() {
-            let found = self.name_type(fi, n, name, depth).and_then(|t| self.method(&t, "invoke", call));
-            return Found { functions: found.unwrap_or_default(), unsure: false };
+        let extensions = self.extension(Some(on), name, site);
+        if !extensions.is_empty() {
+            return Some(Found::sure(extensions));
         }
-        let receivers = self.receivers(fi, n, depth);
+        // `service.validate(order)` where `validate` is a property that can be called.
+        self.property(on, name, site.depth).and_then(|t| self.method(&t, "invoke", false, site))
+    }
+
+    /// What calling a variable or property runs; `None` when it cannot be
+    /// called, so that a function of its name is meant.
+    fn invoked(&self, value: Option<Type>, site: Site<'_, 't>) -> Option<Found<'t>> {
+        // A lambda, or a value that may be one.
+        let Some(t) = value.filter(|t| !t.is(&["->"])) else { return Some(Found::default()) };
+        self.method(&t, "invoke", false, site)
+    }
+
+    fn unqualified(&self, name: &str, site: Site<'_, 't>) -> Found<'t> {
+        let Site { fi, at, depth, .. } = site;
+        let plain =
+            |f: &(usize, Node<'t>)| child(f.1, "receiver_type").is_none() && child(f.1, "function_body").is_some() && self.fits(f.0, f.1, site);
+        let local: Vec<_> = self.local(site, name).into_iter().map(|f| (fi, f)).filter(plain).collect();
+        if !local.is_empty() {
+            return Found::sure(local);
+        }
+        if self.code.bound(fi, at, name).is_some()
+            && let Some(found) = self.invoked(self.name_type(fi, at, name, depth), site)
+        {
+            return found;
+        }
+        let receivers = self.receivers(fi, at, depth);
         // A `this` of an unknown or another library's type may have the function itself.
         let mut unsure = false;
-        for r in &receivers {
-            match r {
-                Some(t) => match self.method(t, name, call) {
-                    Some(functions) => return Found { functions, unsure },
-                    None => unsure |= self.up(t).iter().any(|u| u.class.is_none()) && t.class.is_none(),
-                },
-                None => unsure = true,
+        for This { ty, fixed } in &receivers {
+            let Some(t) = ty else {
+                unsure = true;
+                continue;
+            };
+            if t.is(&["Builder"]) {
+                if BUILDING.contains(&name) {
+                    return Found::default();
+                }
+                continue;
             }
+            if let Some(found) = self.method(t, name, *fixed, site) {
+                return Found { unsure, ..found };
+            }
+            if let Some((on, pfi, p)) = self.find_property(t, name, *fixed)
+                && let Some(found) = self.invoked(self.declared_type(pfi, p, depth).and_then(|t| self.seen_from(&on, t)), site)
+            {
+                return Found { unsure, ..found };
+            }
+            unsure |= t.class.is_none() || !fixed && self.up(t).iter().any(|u| u.class.is_some_and(|c| self.classes[c].library));
         }
-        for r in receivers.iter().flatten() {
-            let functions = self.extension(fi, n, Some(r), name, call);
+        for t in receivers.iter().filter(|r| !r.fixed).filter_map(|r| r.ty.as_ref()) {
+            let functions = self.extension(Some(t), name, site);
             if !functions.is_empty() {
-                return Found { functions, unsure };
+                return Found { unsure, ..Found::sure(functions) };
             }
         }
-        let (mut functions, imported) = self.top(fi, name);
-        functions.retain(|(f, n)| child(*n, "receiver_type").is_none() && child(*n, "function_body").is_some() && fits(*n, call, self.src(*f)));
-        if functions.is_empty() && !name.starts_with(char::is_uppercase) {
-            // `loadOrders()` where `loadOrders` is a property with an `invoke`.
-            let invoked = self.name_type(fi, n, name, depth).and_then(|t| self.method(&t, "invoke", call));
-            functions = invoked.unwrap_or_default();
+        // A local extension function, on a `this` whose type is not stated.
+        let local: Vec<_> = self.local(site, name).into_iter().filter(|f| self.fits(fi, *f, site)).map(|f| (fi, f)).collect();
+        if !local.is_empty() {
+            return Found { unsure: true, ..Found::sure(local) };
         }
-        // An import that names the function is there for a call like this one.
-        Found { functions, unsure: unsure && !imported }
+        for (mut functions, imported) in self.top(fi, name) {
+            functions.retain(plain);
+            if !functions.is_empty() {
+                // An import that names the function is there for a call like this one.
+                return Found { unsure: unsure && !imported, ..Found::sure(functions) };
+            }
+        }
+        if name.starts_with(char::is_uppercase) {
+            return Found::default();
+        }
+        // `loadOrders()` where `loadOrders` is a property with an `invoke`.
+        let found = self.name_type(fi, at, name, depth).and_then(|t| self.method(&t, "invoke", false, site));
+        Found { unsure, ..found.unwrap_or_default() }
     }
+}
+
+/// A call, also one written `order shipTo address`.
+fn call_of<'t>(n: Node<'t>, src: &str) -> Option<Call<'t>> {
+    if n.kind() != "infix_expression" {
+        return Call::of(n, src);
+    }
+    let [on, name, value] = named_children(n)[..] else { return None };
+    (name.kind() == "simple_identifier").then(|| Call {
+        name: text(name, src).to_string(),
+        receiver: Some(on),
+        args: vec![(None, value)],
+        lambda: None,
+    })
+}
+
+/// The value a branch ends with.
+fn settled(n: Node) -> Node {
+    let mut n = n;
+    while matches!(n.kind(), "control_structure_body" | "statements" | "parenthesized_expression")
+        && let Some(end) = named_children(n).into_iter().rfind(|c| !c.kind().contains("comment"))
+    {
+        n = end;
+    }
+    n
 }
 
 /// Source text without the spaces and brackets around it.
@@ -1090,36 +1690,40 @@ fn tests<'t>(cond: Node<'t>, truth: bool, src: &str, found: &mut dyn FnMut(Strin
     }
 }
 
-/// What a class body declares, and its companion's.
-fn members(class: Node) -> Vec<Node> {
-    fn body(n: Node) -> Option<Node> {
-        named_children(n).into_iter().find(|c| matches!(c.kind(), "class_body" | "enum_class_body"))
+/// What a class body declares, and its companion's; the flag says it needs no instance.
+fn members(class: Node) -> Vec<(Node, bool)> {
+    fn body(n: Node) -> Vec<Node> {
+        named_children(n).into_iter().find(|c| matches!(c.kind(), "class_body" | "enum_class_body")).map(named_children).unwrap_or_default()
     }
+    let object = class.kind() == "object_declaration";
     let mut out = Vec::new();
-    for m in body(class).map(|b| named_children(b)).unwrap_or_default() {
+    for m in body(class) {
         if m.kind() == "companion_object" {
-            out.extend(body(m).map(|b| named_children(b)).unwrap_or_default());
+            out.extend(body(m).into_iter().map(|m| (m, true)));
         } else {
-            out.push(m);
+            out.push((m, object));
         }
     }
     out
 }
 
-fn private(f: Node, src: &str) -> bool {
-    child(f, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == "private"))
+/// Has a declaration this modifier?
+fn marked(n: Node, word: &str, src: &str) -> bool {
+    child(n, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == word))
 }
 
-/// A function given by name: `::pay`, `Order::pay`, `this::pay`.
-fn reference<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>>)> {
-    match n.kind() {
-        "callable_reference" => Some((text(child(n, "simple_identifier")?, src), child(n, "type_identifier"))),
-        "navigation_expression" => {
-            let suffix = child(n, "navigation_suffix").filter(|s| text(*s, src).starts_with("::"))?;
-            Some((text(child(suffix, "simple_identifier")?, src), n.named_child(0)))
-        }
-        _ => None,
-    }
+fn private(n: Node, src: &str) -> bool {
+    marked(n, "private", src)
+}
+
+/// A call found in the source, before it goes into the graph.
+struct Link<'t> {
+    from: String,
+    to: String,
+    name: String,
+    target: (usize, Node<'t>),
+    at: Node<'t>,
+    why: (Confidence, &'static str),
 }
 
 pub(super) fn calls(files: &[SourceFile], flow: &mut Flow) {
@@ -1128,24 +1732,30 @@ pub(super) fn calls(files: &[SourceFile], flow: &mut Flow) {
         let src = file.text.as_str();
         // One call can resolve to several functions; they stay in the order of the source.
         let mut found: BTreeMap<(usize, usize), (Node, Found, bool)> = BTreeMap::new();
+        let mut links: Vec<Link> = Vec::new();
         walk(file.tree_root(), &mut |n| {
             let key = (n.start_byte(), n.end_byte());
-            if let Some(call) = Call::of(n, src) {
-                found.insert(key, (n, c.resolve(fi, n, &call.name, call.receiver, Some(&call), 0), false));
+            if let Some(call) = call_of(n, src) {
+                let site = Site { fi, at: n, given: Some(&call), depth: 0 };
+                found.insert(key, (n, c.resolve(call.receiver, &call.name, site), false));
                 if call.name.starts_with(char::is_uppercase)
-                    && let Some(class) = c.ty(fi, n, 0).and_then(|t| t.class).map(|i| &c.classes[i]).filter(|k| k.runs && k.name == call.name)
+                    && let Some(class) = c.ty(fi, n, 0).and_then(|t| t.class).map(|i| &c.classes[i]).filter(|k| k.name == call.name)
+                    && (class.starts || !c.fits(class.fi, class.node, site) && class.makers.iter().any(|m| c.fits(class.fi, *m, site)))
                     && let Some(from) = caller(file, n, flow)
                 {
                     let made = format!("new {}", class.name);
-                    let target = &files[class.fi];
-                    let to = fn_id(&target.rel, Some(class.name), &made);
-                    if from != to {
-                        flow.function(&to, &format!("{}.{made}", class.name), loc(target, class.node));
-                        flow.call(&from, &to, loc(file, n), Confidence::High, "creates an instance of this class");
-                    }
+                    let owner = class_path(class.node, c.src(class.fi));
+                    links.push(Link {
+                        from,
+                        to: fn_id(&files[class.fi].rel, Some(&owner), &made),
+                        name: format!("{owner}.{made}"),
+                        target: (class.fi, class.node),
+                        at: n,
+                        why: (Confidence::High, "creates an instance of this class"),
+                    });
                 }
             } else if let Some((name, on)) = reference(n, src) {
-                found.insert(key, (n, c.resolve(fi, n, name, on, None, 0), true));
+                found.insert(key, (n, c.resolve(on, name, Site { fi, at: n, given: None, depth: 0 }), true));
             }
         });
         for (n, f, given) in found.into_values() {
@@ -1161,9 +1771,9 @@ pub(super) fn calls(files: &[SourceFile], flow: &mut Flow) {
                 continue;
             }
             let Some(from) = caller(file, n, flow) else { continue };
-            let (confidence, reason) = if f.unsure {
+            let why = if f.unsure {
                 (Confidence::Medium, "the only function in scope that fits; the type it is called on is not stated")
-            } else if targets.len() > 1 {
+            } else if targets.len() > 1 || f.more {
                 (Confidence::Medium, "one of the functions the receiver's type gives")
             } else if given {
                 (Confidence::High, "given as a function reference")
@@ -1171,11 +1781,22 @@ pub(super) fn calls(files: &[SourceFile], flow: &mut Flow) {
                 (Confidence::High, "the receiver's type, or the scope of the call, gives this function")
             };
             for (to, (name, tfi, t)) in targets {
-                if to != from {
-                    flow.function(&to, &name, loc(&files[tfi], t));
-                    flow.call(&from, &to, loc(file, n), confidence, reason);
-                }
+                links.push(Link { from: from.clone(), to, name, target: (tfi, t), at: n, why });
             }
+        }
+        // One link stands for every call between two functions; the surest says how sure it is.
+        let mut best: HashMap<(&str, &str), (Confidence, &str)> = HashMap::new();
+        for l in &links {
+            let why = best.entry((&l.from, &l.to)).or_insert(l.why);
+            if l.why.0 == Confidence::High && why.0 != Confidence::High {
+                *why = l.why;
+            }
+        }
+        for l in links.iter().filter(|l| l.from != l.to) {
+            let (tfi, t) = l.target;
+            let (confidence, reason) = best[&(l.from.as_str(), l.to.as_str())];
+            flow.function(&l.to, &l.name, loc(&files[tfi], t));
+            flow.call(&l.from, &l.to, loc(file, l.at), confidence, reason);
         }
     }
 }

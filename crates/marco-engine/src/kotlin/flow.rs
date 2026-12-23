@@ -996,6 +996,8 @@ pub(super) fn route_name(n: Node, src: &str) -> Option<String> {
             match outer.name.as_str() {
                 "route" => segments.extend(outer.arg(0, "path").and_then(|a| literal(a, src))),
                 "routing" => break,
+                // `get("key") { }` in a handler asks a cache or a client.
+                _ if route_path(&outer, src).is_some() => return None,
                 _ => {}
             }
         }
@@ -1067,6 +1069,7 @@ impl<'t> Ktor<'t> {
                 match outer.name.as_str() {
                     "route" => segments.extend(outer.arg(0, "path").and_then(|a| literal(a, src))),
                     "routing" => return vec![Self::joined(String::new(), &segments)],
+                    _ if route_path(&outer, src).is_some() => return Vec::new(),
                     _ => {}
                 }
             }

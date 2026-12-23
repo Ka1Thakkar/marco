@@ -652,24 +652,25 @@ All 19 goldens and the 19 other evaluation graphs are identical before and after
 
 Calls between Kotlin functions are now followed, so an endpoint leads to the writes and requests behind it.
 
-* **By the receiver's type.** A call resolves where the code states what it is called on: a declared type, a constructor call, what a function returns, an element of a `List<Order>` or an `Either`, the `it` or `this` of a scope function, or a type check (`when (x) { is Paid -> ... }`, `if (x !is Paid) return`). A class gives its own function or the one it inherits; an interface gives the classes that implement it. Extension functions count when they are in scope and extend that type.
-* **Without a receiver.** Local functions first, then the objects that are `this` there, then the package and the imports.
-* **Also.** Function references (`::pay`, `order::ship`), `invoke`, and constructors and `init` blocks. Each Ktor route is a handler of its own instead of the function that declares them all.
-* **Confidence.** High when the type or the scope settles it. Medium when one of two or three functions may run, or when the receiver's type is not stated and an import leaves one function that fits. A call that more than three functions fit is left out, and nothing is matched by name alone.
+* **By the receiver's type.** A call resolves where the code states what it is called on: a declared type, a constructor call, what a function returns, an element of a `List<Order>` or an `Either`, the `it` or `this` of a scope function, or a type check (`when (x) { is Paid -> ... }`, `if (x !is Paid) return`). A class gives its own function or the one it inherits, and for an `open` one its overrides too; an interface gives the classes that implement it. Extension functions count when they are in scope and extend that type. A check stops counting when the variable is given a new value, and a value that comes from several branches has the type they share, or none if one of them is not known.
+* **Without a receiver.** Local functions first, then the objects that are `this` there (also in a lambda a function declares with a receiver, `Order.() -> Unit`), then the imports and the package. A companion or a nested class has no object of the class around it.
+* **Also.** Function references (`::pay`, `order::ship`), `invoke`, and constructors and `init` blocks. Overloads are told apart by the number, names and known types of the arguments. Each Ktor route is a handler of its own instead of the function that declares them all.
+* **Names.** A function is named with everything it is declared in: nested classes, the function around a local one, and the type an extension function extends (`Order.markPaid`). Functions of one name in a file no longer share a node, except overloads, and an extension named like a member of a class in the same file. Function names in Kotlin state machines follow; their states and transitions do not change.
+* **Confidence.** High when the type or the scope settles it. Medium when one of two or three functions may run, or when an object whose type is not stated, or that extends a class of another library, may have the function itself. A call that more than three functions fit is left out, or for an `open` function kept to the one the type names. Nothing is matched by name alone.
 
 | Repository | Endpoints | Lead to a write, before | after | Lead to a request, after | Calls, high / medium |
 | --- | --- | --- | --- | --- | --- |
-| hmpps-approved-premises-api | 215 | 7 | 154 | 151 | 1139 / 7 |
-| familie-ef-sak | 193 | 1 | 93 | 159 | 1021 / 3 |
-| keel | 59 | 0 | 30 | 17 | 416 / 33 |
-| tiltakspenger-saksbehandling-api | 5 | 0 | 4 | 0 | 915 / 139 |
-| Total | 472 | 8 | 281 | 327 | 3491 / 182 |
+| hmpps-approved-premises-api | 215 | 7 | 154 | 151 | 1149 / 4 |
+| familie-ef-sak | 193 | 1 | 93 | 159 | 1023 / 3 |
+| keel | 59 | 0 | 30 | 17 | 412 / 31 |
+| tiltakspenger-saksbehandling-api | 5 | 0 | 4 | 0 | 999 / 95 |
+| Total | 472 | 8 | 281 | 327 | 3583 / 133 |
 
 Only calls that lead to a write or a request are kept. In kotlinconf-app 44 calls are found but no endpoint reaches a write, and spring-petclinic-kotlin and nowinandroid have none. Requests are reached so often because most endpoints look up the user or check access through another service.
 
-A sample of 54 calls (40 high, 14 medium) was compared with the source line of each call and none was wrong. The endpoints that do not lead to a write were not reviewed one by one, so how many calls are missed is not known. As above, the rules were written while reading these repositories.
+A sample of 60 calls (40 high, 20 medium) was compared with the source line of each call and none was wrong. A review with small made-up cases did find wrong links in a first version, most of them marked high: variables that are reassigned, branches of different types, shadowed names, overloads and functions of one name. Those are fixed and most are covered by tests, and the endpoint counts came out the same. The endpoints that do not lead to a write were not reviewed one by one, so how many calls are missed is not known. As above, the rules were written while reading these repositories.
 
-Not read yet: a write to a property two or more steps away (`cart.order.status = PAID`), and an `object` whose whole body is on one line, which the grammar does not parse as one. Neither is used for a state in these repositories.
+Not read yet: what `this` is in a lambda given to another library's function, except the usual ones (`apply`, `with`, `buildList`); a write to a property two or more steps away (`cart.order.status = PAID`), and an `object` whose whole body is on one line, which the grammar does not parse as one. Neither of the last two is used for a state in these repositories.
 
 All 19 golden reports and the graphs of the 23 checkouts in other languages are identical before and after, and repeated runs give the same Kotlin graphs.
 

@@ -183,9 +183,17 @@ impl<'t> Code<'t> {
                         return named_children(s).last().map(|v| (s.id(), Local::Init(*v, None)));
                     }
                 }
-                "for_statement" if named_children(p).into_iter().any(|v| v.kind() == "variable_declaration" && named(v)) => {
-                    return Some((p.id(), Local::Other(p)));
+                "for_statement" => {
+                    let each = |v: Node| match v.kind() {
+                        "variable_declaration" => named(v),
+                        "multi_variable_declaration" => named_children(v).into_iter().any(named),
+                        _ => false,
+                    };
+                    if named_children(p).into_iter().any(each) {
+                        return Some((p.id(), Local::Other(p)));
+                    }
                 }
+                "catch_block" if named(p) => return Some((p.id(), Local::Other(p))),
                 "function_declaration" | "anonymous_function" | "secondary_constructor" => {
                     let params = child(p, "function_value_parameters").map(named_children).unwrap_or_default();
                     if let Some((i, v)) = params.into_iter().filter(|v| v.kind() == "parameter").enumerate().find(|(_, v)| named(*v)) {
@@ -201,16 +209,25 @@ impl<'t> Code<'t> {
     }
 }
 
-/// The function `::pay`, `Order::pay` or `this::pay` names, and whether it is this object's.
-pub(super) fn referred<'s>(n: Node, src: &'s str) -> Option<(&'s str, bool)> {
+/// A function given by name, and what it is taken from: `::pay`, `Order::pay`, `this::pay`.
+pub(super) fn reference<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>>)> {
     match n.kind() {
-        "callable_reference" => child(n, "simple_identifier").map(|f| (text(f, src), false)),
+        "callable_reference" => Some((text(child(n, "simple_identifier")?, src), child(n, "type_identifier"))),
         "navigation_expression" => {
             let suffix = child(n, "navigation_suffix").filter(|s| text(*s, src).starts_with("::"))?;
-            Some((text(child(suffix, "simple_identifier")?, src), n.named_child(0)?.kind() == "this_expression"))
+            Some((text(child(suffix, "simple_identifier")?, src), n.named_child(0)))
         }
         _ => None,
     }
+}
+
+/// The function a reference names, and whether it is this object's.
+pub(super) fn referred<'s>(n: Node, src: &'s str) -> Option<(&'s str, bool)> {
+    reference(n, src).map(|(f, on)| (f, on.is_some_and(|o| o.kind() == "this_expression")))
+}
+
+pub(super) fn is_type(n: &Node) -> bool {
+    matches!(n.kind(), "user_type" | "nullable_type" | "function_type" | "parenthesized_type")
 }
 
 pub(super) fn function_of(n: Node) -> Option<Node> {
@@ -254,7 +271,6 @@ pub(super) fn declared_value(n: Node) -> Option<Node> {
 
 /// The name, type and default of a property or constructor parameter.
 pub(super) fn declared<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>>, Option<Node<'t>>)> {
-    let is_type = |t: &Node| matches!(t.kind(), "user_type" | "nullable_type");
     if n.kind() == "class_parameter" {
         let parts = named_children(n);
         let at = parts.iter().position(is_type)?;
@@ -275,24 +291,59 @@ pub(super) fn class_of(n: Node) -> Option<Node> {
     None
 }
 
-/// The function a node is in, and the class that has it; for a Ktor route's
+/// Where a function or class is declared, as the names around it: the classes,
+/// the functions and properties that hold a local one or an `object : Handler { }`,
+/// and the type an extension function extends. Two functions of one name in a
+/// file are told apart by it.
+pub(super) fn owner_of(decl: Node, src: &str) -> Option<String> {
+    let extended = |f: Node| child(f, "receiver_type").map(|r| path(r, src).trim_end_matches('?').to_string());
+    let mut names: Vec<String> = extended(decl).into_iter().collect();
+    let mut cur = decl.parent();
+    while let Some(p) = cur {
+        match p.kind() {
+            "function_declaration" => {
+                names.push(name_of(p, src).to_string());
+                names.extend(extended(p));
+            }
+            "property_declaration" if p.parent().is_none_or(|b| b.kind() != "statements") => {
+                names.extend(declared(p, src).map(|(n, _, _)| n.to_string()));
+            }
+            "object_literal" => {
+                let of = child(p, "delegation_specifier").map(|d| child(d, "constructor_invocation").unwrap_or(d));
+                names.push(of.and_then(|d| child(d, "user_type")).map_or_else(|| "object".into(), |t| last(&bare(t, src)).to_string()));
+            }
+            k if CLASSES.contains(&k) => names.push(name_of(p, src).to_string()),
+            _ => {}
+        }
+        cur = p.parent();
+    }
+    names.reverse();
+    (!names.is_empty()).then(|| names.join("."))
+}
+
+/// A class with the names around it: `Order.Line`.
+pub(super) fn class_path(class: Node, src: &str) -> String {
+    dotted(&owner_of(class, src).unwrap_or_default(), name_of(class, src))
+}
+
+/// The function a node is in, and where that is declared; for a Ktor route's
 /// handler `POST /orders` and the function that declares the route.
 pub(super) fn trigger_of(n: Node, src: &str) -> (String, Option<String>) {
     let mut cur = n.parent();
     let mut property = None;
     while let Some(p) = cur {
-        let owner = || class_of(p).map(|c| name_of(c, src).to_string());
         match p.kind() {
             // Each Ktor route is a handler of its own, not the function that declares them all.
             "call_expression" if let Some(route) = route_name(p, src) => {
                 return (route, function_of(p).map(|f| name_of(f, src).to_string()));
             }
-            "function_declaration" => return (name_of(p, src).to_string(), owner()),
-            "secondary_constructor" | "anonymous_initializer" => return (format!("new {}", owner().unwrap_or_default()), owner()),
+            "function_declaration" => return (name_of(p, src).to_string(), owner_of(p, src)),
+            "secondary_constructor" | "anonymous_initializer" => {
+                return (format!("new {}", class_of(p).map(|c| name_of(c, src)).unwrap_or("")), owner_of(p, src));
+            }
             "property_declaration" => property = declared(p, src).map(|(n, _, _)| n.to_string()).or(property),
             k if CLASSES.contains(&k) => {
-                let name = name_of(p, src).to_string();
-                return (property.unwrap_or_else(|| format!("new {name}")), Some(name));
+                return (property.unwrap_or_else(|| format!("new {}", name_of(p, src))), Some(class_path(p, src)));
             }
             _ => {}
         }
