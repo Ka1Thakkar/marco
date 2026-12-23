@@ -644,9 +644,34 @@ There is no Kotlin golden yet, so there is no precision or recall figure. Seven 
 
 The 50 prior states were compared with the source and none was wrong. The rules were written while reading these repositories, so this is not an independent measurement.
 
-Not read yet: `String` fields that hold a state, repository `@Query` updates, column defaults from migrations, an enum declared in Java and used from Kotlin (or the reverse), a state returned by another function, and guards behind a function that returns an error value (`canPay(user).onLeft { return it.left() }`) or a project's own version of `require`. Calls between Kotlin functions are still not followed, so an endpoint does not lead to the writes behind it.
+Not read yet: `String` fields that hold a state, repository `@Query` updates, column defaults from migrations, an enum declared in Java and used from Kotlin (or the reverse), a state returned by another function, and guards behind a function that returns an error value (`canPay(user).onLeft { return it.left() }`) or a project's own version of `require`.
 
 All 19 goldens and the 19 other evaluation graphs are identical before and after.
+
+### Kotlin: calls between functions, 2026-12-23
+
+Calls between Kotlin functions are now followed, so an endpoint leads to the writes and requests behind it.
+
+* **By the receiver's type.** A call resolves where the code states what it is called on: a declared type, a constructor call, what a function returns, an element of a `List<Order>` or an `Either`, the `it` or `this` of a scope function, or a type check (`when (x) { is Paid -> ... }`, `if (x !is Paid) return`). A class gives its own function or the one it inherits; an interface gives the classes that implement it. Extension functions count when they are in scope and extend that type.
+* **Without a receiver.** Local functions first, then the objects that are `this` there, then the package and the imports.
+* **Also.** Function references (`::pay`, `order::ship`), `invoke`, and constructors and `init` blocks. Each Ktor route is a handler of its own instead of the function that declares them all.
+* **Confidence.** High when the type or the scope settles it. Medium when one of two or three functions may run, or when the receiver's type is not stated and an import leaves one function that fits. A call that more than three functions fit is left out, and nothing is matched by name alone.
+
+| Repository | Endpoints | Lead to a write, before | after | Lead to a request, after | Calls, high / medium |
+| --- | --- | --- | --- | --- | --- |
+| hmpps-approved-premises-api | 215 | 7 | 154 | 151 | 1139 / 7 |
+| familie-ef-sak | 193 | 1 | 93 | 159 | 1021 / 3 |
+| keel | 59 | 0 | 30 | 17 | 416 / 33 |
+| tiltakspenger-saksbehandling-api | 5 | 0 | 4 | 0 | 915 / 139 |
+| Total | 472 | 8 | 281 | 327 | 3491 / 182 |
+
+Only calls that lead to a write or a request are kept. In kotlinconf-app 44 calls are found but no endpoint reaches a write, and spring-petclinic-kotlin and nowinandroid have none. Requests are reached so often because most endpoints look up the user or check access through another service.
+
+A sample of 54 calls (40 high, 14 medium) was compared with the source line of each call and none was wrong. The endpoints that do not lead to a write were not reviewed one by one, so how many calls are missed is not known. As above, the rules were written while reading these repositories.
+
+Not read yet: a write to a property two or more steps away (`cart.order.status = PAID`), and an `object` whose whole body is on one line, which the grammar does not parse as one. Neither is used for a state in these repositories.
+
+All 19 golden reports and the graphs of the 23 checkouts in other languages are identical before and after, and repeated runs give the same Kotlin graphs.
 
 ## Baseline, 2026-12-08
 

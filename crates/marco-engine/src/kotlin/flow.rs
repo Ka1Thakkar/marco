@@ -9,13 +9,15 @@
 //! parameters, `@ConfigurationProperties` classes, `System.getenv`,
 //! `environment.getProperty` and `UriComponentsBuilder`. A client's base URL
 //! comes from where it is built, or from the `@Bean` function that builds
-//! an injected one. Calls between Kotlin functions are not followed yet.
+//! an injected one. Calls between functions are in `calls.rs`.
 
 use std::collections::{BTreeSet, HashMap};
 
 use marco_graph::Graph;
 use tree_sitter::Node;
 
+use super::calls;
+use super::scope::trigger_of;
 use crate::java::{MAPPINGS, REST_TEMPLATE, VERBS, format_spec, join, placeholders, service, spring_path};
 use crate::lang::Flow;
 use crate::source::SourceFile;
@@ -262,36 +264,6 @@ impl<'t> Cx<'t> {
             Some([one]) => Some(*one),
             _ => None,
         }
-    }
-
-    /// The function a node sits in, as a flow function.
-    fn caller(&self, fi: usize, n: Node<'t>, flow: &mut Flow) -> Option<String> {
-        let mut cur = n.parent();
-        while let Some(p) = cur {
-            if p.kind() == "function_declaration" {
-                let file = &self.files[fi];
-                let src = file.text.as_str();
-                let owner = self.owner(p).map(|c| name_of(c, src).to_string());
-                let name = name_of(p, src);
-                let id = crate::lang::fn_id(&file.rel, owner.as_deref(), name);
-                let shown = owner.map_or_else(|| name.to_string(), |o| format!("{o}.{name}"));
-                flow.function(&id, &shown, loc(file, p));
-                return Some(id);
-            }
-            cur = p.parent();
-        }
-        None
-    }
-
-    fn owner(&self, n: Node<'t>) -> Option<Node<'t>> {
-        let mut cur = n.parent();
-        while let Some(p) = cur {
-            if CLASSES.contains(&p.kind()) {
-                return Some(p);
-            }
-            cur = p.parent();
-        }
-        None
     }
 
     /// What `name` is bound to where `at` is: a local, a parameter, a
@@ -797,7 +769,7 @@ impl<'t> Cx<'t> {
                         paths.push(String::new());
                     }
                     let Some(name) = child(f, "simple_identifier") else { continue };
-                    let Some(handler) = self.caller(fi, name, flow) else { continue };
+                    let Some(handler) = caller(&self.files[fi], name, flow) else { continue };
                     for prefix in &prefixes {
                         for path in &paths {
                             for verb in &verbs {
@@ -818,13 +790,9 @@ impl<'t> Cx<'t> {
             }
             walk(file.tree_root(), &mut |n| {
                 let Some(call) = Call::of(n, src) else { return };
-                if call.receiver.is_some() || call.lambda.is_none() || !VERBS.contains(&call.name.as_str()) {
-                    return;
-                }
-                let Some(path) = call.arg(0, "path").and_then(|a| literal(a, src)).or_else(|| call.args.is_empty().then(String::new)) else { return };
-                // Its handler is the function the route is declared in.
+                let (Some(path), Some(lambda)) = (route_path(&call, src), call.lambda) else { return };
                 for prefix in ktor.prefixes(fi, n, 0) {
-                    found.push((call.name.to_ascii_uppercase(), spring_path(&prefix, &path), loc(file, n), Err(n), fi, "ktor"));
+                    found.push((call.name.to_ascii_uppercase(), spring_path(&prefix, &path), loc(file, n), Err(lambda), fi, "ktor"));
                 }
             });
         }
@@ -833,7 +801,7 @@ impl<'t> Cx<'t> {
         for (verb, path, at, handler, fi, framework) in found {
             let handler = match handler {
                 Ok(h) => h,
-                Err(n) => self.caller(fi, n, flow).unwrap_or_default(),
+                Err(n) => caller(&self.files[fi], n, flow).unwrap_or_default(),
             };
             flow.http_route(&verb, &path, at, &handler, framework, service(&self.files[fi].rel).filter(|_| qualify));
         }
@@ -952,7 +920,7 @@ impl<'t> Cx<'t> {
                 }
             });
             for (n, method, url, library) in found {
-                let Some(from) = self.caller(fi, n, flow) else { continue };
+                let Some(from) = caller(file, n, flow) else { continue };
                 flow.http_call(&from, &method, &url, loc(file, n), library, one_line(text(n, src), 100));
             }
         }
@@ -991,11 +959,61 @@ fn returned(f: Node) -> Option<Node> {
     found
 }
 
+/// The function a node sits in, as a flow function: a named one, a Ktor
+/// route's handler, or what runs when an object is made.
+pub(super) fn caller(file: &SourceFile, n: Node, flow: &mut Flow) -> Option<String> {
+    let src = file.text.as_str();
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        let runs = matches!(p.kind(), "function_declaration" | "secondary_constructor" | "anonymous_initializer");
+        if runs || route_name(p, src).is_some() {
+            let (name, owner) = trigger_of(n, src);
+            let id = crate::lang::fn_id(&file.rel, owner.as_deref(), &name);
+            flow.function(&id, &owner.map_or_else(|| name.clone(), |o| format!("{o}.{name}")), loc(file, p));
+            return Some(id);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// The path of a call that has the form of a Ktor route: `get("/x") { ... }`, `get { ... }`.
+fn route_path(call: &Call, src: &str) -> Option<String> {
+    if call.receiver.is_some() || call.lambda.is_none() || !VERBS.contains(&call.name.as_str()) {
+        return None;
+    }
+    call.arg(0, "path").and_then(|a| literal(a, src)).or_else(|| call.args.is_empty().then(String::new))
+}
+
+/// What a Ktor route's handler is called: `POST /orders/:id`, with the path as far as its own function shows it.
+pub(super) fn route_name(n: Node, src: &str) -> Option<String> {
+    let call = Call::of(n, src)?;
+    let path = route_path(&call, src)?;
+    let mut segments = Vec::new();
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        if let Some(outer) = Call::of(p, src).filter(|c| c.receiver.is_none() && c.lambda.is_some()) {
+            match outer.name.as_str() {
+                "route" => segments.extend(outer.arg(0, "path").and_then(|a| literal(a, src))),
+                "routing" => break,
+                _ => {}
+            }
+        }
+        if p.kind() == "function_declaration" && Ktor::extends_route(p, src) {
+            break;
+        }
+        cur = p.parent();
+    }
+    cur?;
+    Some(format!("{} {}", call.name.to_ascii_uppercase(), spring_path(&Ktor::joined(String::new(), &segments), &path)))
+}
+
 pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     let mut flow = Flow::default();
     let cx = Cx::new(files);
     cx.routes(&mut flow);
     cx.clients(&mut flow);
+    calls::calls(files, &mut flow);
     flow.prune(graph);
     flow
 }

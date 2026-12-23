@@ -15,14 +15,13 @@
 //! enum's states are all known, so a negative test leaves the others. A test
 //! may sit behind a property or function of the class (`if (!order.isOpen) return`),
 //! and a state passed to a function is read from the calls that pass it.
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
 use super::flow::{CLASSES, Call, annotations, child, name_of};
+use super::scope::{Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, last, member, path, referred, trigger_of};
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
 use crate::source::SourceFile;
@@ -87,70 +86,10 @@ const MAX_CALLERS: usize = 24;
 /// States of one domain, as indexes into its values.
 type States = BTreeSet<usize>;
 
-/// What names mean in a file.
-struct Scope {
-    package: String,
-    /// The name an import gives (its alias if it has one) and what it stands for.
-    imports: Vec<(String, String)>,
-    stars: Vec<String>,
-}
-
-impl Scope {
-    fn of(file: &SourceFile) -> Scope {
-        let src = file.text.as_str();
-        let mut scope = Scope { package: String::new(), imports: Vec::new(), stars: Vec::new() };
-        for n in named_children(file.tree_root()) {
-            match n.kind() {
-                "package_header" => scope.package = child(n, "identifier").map(|i| path(i, src)).unwrap_or_default(),
-                "import_list" => {
-                    for i in named_children(n) {
-                        let Some(full) = child(i, "identifier").map(|p| path(p, src)) else { continue };
-                        if child(i, "wildcard_import").is_some() {
-                            scope.stars.push(full);
-                        } else {
-                            let alias = child(i, "import_alias").and_then(|a| child(a, "type_identifier")).map(|a| text(a, src).to_string());
-                            let name = alias.unwrap_or_else(|| last(&full).to_string());
-                            scope.imports.push((name, full));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        scope
-    }
-}
-
-/// Source text without the spaces and line breaks a long chain may hold.
-fn path(n: Node, src: &str) -> String {
-    text(n, src).split_whitespace().collect()
-}
-
-fn last(path: &str) -> &str {
-    path.rsplit('.').next().unwrap_or(path)
-}
-
-fn dotted(prefix: &str, name: &str) -> String {
-    if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") }
-}
-
 /// `OrderStatus`, `UiState`: a sealed type is read as a state only when it is
 /// named as one. Most are results, commands and errors.
 fn state_name(name: &str) -> bool {
     ["Status", "State", "Stage", "Phase"].iter().any(|s| name.ends_with(s))
-}
-
-/// What a name is bound to inside a function.
-#[derive(Clone, Copy)]
-enum Local<'t> {
-    /// A `val` and its initializer; with an index, one part of `val (a, b) = ...`.
-    Init(Node<'t>, Option<usize>),
-    /// A parameter: its function and place in the list.
-    Param(Node<'t>, usize),
-    /// The only parameter of a lambda.
-    Lambda(Node<'t>),
-    /// A `var`, or a loop variable: not followed.
-    Other,
 }
 
 /// Something that may change the state an object is in.
@@ -235,12 +174,8 @@ struct Member<'t> {
     stored: bool,
 }
 
-/// The locals of a block: each declaration, and which part of `val (a, b)` the name is.
-type Block<'t> = HashMap<&'t str, Vec<(Node<'t>, Option<usize>)>>;
-
 struct Reader<'t> {
-    files: &'t [SourceFile],
-    scopes: Vec<Scope>,
+    code: Code<'t>,
     /// Classes, interfaces and objects by qualified name.
     classes: HashMap<String, (usize, Node<'t>)>,
     /// Enum classes and sealed types by qualified name.
@@ -262,8 +197,6 @@ struct Reader<'t> {
     owners: Vec<HashMap<(usize, usize), bool>>,
     /// The simple names of a type's direct supertypes, by its own.
     supers: HashMap<&'t str, Vec<String>>,
-    /// Blocks already read, by file and node.
-    blocks: RefCell<HashMap<(usize, usize), Rc<Block<'t>>>>,
     /// Per file, in order, what may change a state.
     events: Vec<Vec<Event<'t>>>,
     /// The enum class or sealed type of each domain.
@@ -273,8 +206,7 @@ struct Reader<'t> {
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
     let mut r = Reader {
-        files,
-        scopes: files.iter().map(Scope::of).collect(),
+        code: Code::new(files),
         classes: HashMap::new(),
         types: HashMap::new(),
         constants: HashMap::new(),
@@ -286,7 +218,6 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         names: Vec::new(),
         owners: Vec::new(),
         supers: HashMap::new(),
-        blocks: RefCell::default(),
         events: Vec::new(),
         declared: Vec::new(),
         domains: Vec::new(),
@@ -320,41 +251,12 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
 
 impl<'t> Reader<'t> {
     fn src(&self, fi: usize) -> &'t str {
-        self.files[fi].text.as_str()
-    }
-
-    /// `shop.Order` for the class `n` is, or is in. A companion's members are its class's.
-    fn qualified(&self, fi: usize, n: Node) -> String {
-        let mut names = Vec::new();
-        let mut cur = Some(n);
-        while let Some(p) = cur {
-            if CLASSES.contains(&p.kind()) {
-                names.push(name_of(p, self.src(fi)));
-            }
-            cur = p.parent();
-        }
-        names.push(&self.scopes[fi].package);
-        names.reverse();
-        names.into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(".")
+        self.code.src(fi)
     }
 
     /// What `name` (`Status`, `Order.Status`, `Status.PAID`) stands for at `at`.
     fn lookup<T: Copy>(&self, map: &HashMap<String, T>, fi: usize, at: Node, name: &str) -> Option<T> {
-        let mut cur = Some(at);
-        while let Some(p) = cur {
-            if CLASSES.contains(&p.kind())
-                && let Some(v) = map.get(&dotted(&self.qualified(fi, p), name))
-            {
-                return Some(*v);
-            }
-            cur = p.parent();
-        }
-        let scope = &self.scopes[fi];
-        let (first, rest) = name.split_once('.').map_or((name, None), |(a, b)| (a, Some(b)));
-        if let Some((_, full)) = scope.imports.iter().find(|(n, _)| n == first) {
-            return map.get(&rest.map_or_else(|| full.clone(), |r| dotted(full, r))).copied();
-        }
-        std::iter::once(&scope.package).chain(&scope.stars).find_map(|p| map.get(&dotted(p, name))).or_else(|| map.get(name)).copied()
+        self.code.lookup(fi, at, name, |q| map.get(q).copied())
     }
 
     /// Finds every type, and makes a domain of each enum class and sealed state.
@@ -362,9 +264,9 @@ impl<'t> Reader<'t> {
     fn declare(&mut self) -> Vec<String> {
         let mut ids = Vec::new();
         let mut sealed = Vec::new();
-        for fi in 0..self.files.len() {
+        for fi in 0..self.code.files.len() {
             let src = self.src(fi);
-            let file = &self.files[fi];
+            let file = &self.code.files[fi];
             let mut classes = Vec::new();
             let mut properties = Vec::new();
             walk(file.tree_root(), &mut |n| {
@@ -390,11 +292,11 @@ impl<'t> Reader<'t> {
             });
             for p in properties {
                 if let Some((name, _, Some(init))) = declared(p, src) {
-                    self.properties.insert(dotted(&self.qualified(fi, p), name), (fi, init));
+                    self.properties.insert(dotted(&self.code.qualified(fi, p), name), (fi, init));
                 }
             }
             for n in classes {
-                let id = self.qualified(fi, n);
+                let id = self.code.qualified(fi, n);
                 self.classes.insert(id.clone(), (fi, n));
                 let name = name_of(n, src);
                 let d = self.domains.len();
@@ -483,9 +385,9 @@ impl<'t> Reader<'t> {
 
     /// Properties, in class bodies and primary constructors, that hold a state.
     fn holders(&mut self) {
-        for fi in 0..self.files.len() {
+        for fi in 0..self.code.files.len() {
             let src = self.src(fi);
-            let file = &self.files[fi];
+            let file = &self.code.files[fi];
             let mut found = Vec::new();
             walk(file.tree_root(), &mut |n| {
                 let is_property = n.kind() == "property_declaration" && n.parent().is_some_and(|p| matches!(p.kind(), "class_body" | "ERROR"));
@@ -553,80 +455,7 @@ impl<'t> Reader<'t> {
 
     /// The local or parameter `name` is where `at` is, if it is not a property.
     fn local(&self, fi: usize, at: Node<'t>, name: &str) -> Option<Local<'t>> {
-        self.bound(fi, at, name).map(|(_, l)| l)
-    }
-
-    /// The locals a block declares, by name and in order.
-    fn block(&self, fi: usize, statements: Node<'t>) -> Rc<Block<'t>> {
-        let key = (fi, statements.id());
-        if let Some(b) = self.blocks.borrow().get(&key) {
-            return b.clone();
-        }
-        let src = self.src(fi);
-        let mut block = Block::new();
-        for s in named_children(statements).into_iter().filter(|s| s.kind() == "property_declaration") {
-            let mut add = |v: Node, part| {
-                if let Some(name) = child(v, "simple_identifier") {
-                    block.entry(text(name, src)).or_default().push((s, part));
-                }
-            };
-            if let Some(v) = child(s, "variable_declaration") {
-                add(v, None);
-            }
-            for (i, v) in child(s, "multi_variable_declaration").map(named_children).unwrap_or_default().into_iter().enumerate() {
-                add(v, Some(i));
-            }
-        }
-        let block = Rc::new(block);
-        self.blocks.borrow_mut().insert(key, block.clone());
-        block
-    }
-
-    /// The same, with the id of the node that binds it: two locals of one name differ.
-    fn bound(&self, fi: usize, at: Node<'t>, name: &str) -> Option<(usize, Local<'t>)> {
-        let src = self.src(fi);
-        let named = |n: Node| child(n, "simple_identifier").is_some_and(|s| text(s, src) == name);
-        let mut cur = at;
-        while let Some(p) = cur.parent() {
-            match p.kind() {
-                "statements" => {
-                    let block = self.block(fi, p);
-                    let before = block.get(name).and_then(|all| all.iter().rfind(|(s, _)| s.end_byte() <= cur.start_byte()));
-                    if let Some((s, part)) = before {
-                        let fixed = child(*s, "binding_pattern_kind").is_some_and(|k| text(k, src) == "val");
-                        let init = declared_value(*s).filter(|_| fixed);
-                        return Some((s.id(), init.map_or(Local::Other, |i| Local::Init(i, *part))));
-                    }
-                }
-                "lambda_literal" => {
-                    let params = child(p, "lambda_parameters").map(named_children).unwrap_or_default();
-                    if params.iter().any(|v| named(*v) || named_children(*v).into_iter().any(named)) {
-                        return Some((p.id(), if params.len() == 1 && named(params[0]) { Local::Lambda(p) } else { Local::Other }));
-                    }
-                }
-                "when_expression" => {
-                    if let Some(s) = child(p, "when_subject")
-                        && s.id() != cur.id()
-                        && child(s, "variable_declaration").is_some_and(named)
-                    {
-                        return named_children(s).last().map(|v| (s.id(), Local::Init(*v, None)));
-                    }
-                }
-                "for_statement" if named_children(p).into_iter().any(|v| v.kind() == "variable_declaration" && named(v)) => {
-                    return Some((p.id(), Local::Other));
-                }
-                "function_declaration" | "anonymous_function" | "secondary_constructor" => {
-                    let params = child(p, "function_value_parameters").map(named_children).unwrap_or_default();
-                    if let Some((i, v)) = params.into_iter().filter(|v| v.kind() == "parameter").enumerate().find(|(_, v)| named(*v)) {
-                        return Some((v.id(), if p.kind() == "function_declaration" { Local::Param(p, i) } else { Local::Other }));
-                    }
-                }
-                k if CLASSES.contains(&k) => return None,
-                _ => {}
-            }
-            cur = p;
-        }
-        None
+        self.code.bound(fi, at, name).map(|(_, l)| l)
     }
 
     /// The expression a scope function's lambda calls `this` (`order.apply { }`,
@@ -656,7 +485,7 @@ impl<'t> Reader<'t> {
     /// `order.let { o -> }`. The flag says it is an observable's value.
     fn passed(&self, fi: usize, at: Node<'t>, name: &str) -> Option<(Node<'t>, bool)> {
         let src = self.src(fi);
-        let lambda = match self.bound(fi, at, name) {
+        let lambda = match self.code.bound(fi, at, name) {
             Some((_, Local::Lambda(l))) => l,
             None if name == "it" => self.unnamed(fi, at)?,
             _ => return None,
@@ -701,7 +530,7 @@ impl<'t> Reader<'t> {
             },
             "simple_identifier" => match self.passed(fi, n, text(n, src)) {
                 Some((r, update)) => format!("{}{}", self.object(fi, r, depth + 1), if update { ".value" } else { "" }),
-                None => match self.bound(fi, n, text(n, src)) {
+                None => match self.code.bound(fi, n, text(n, src)) {
                     Some((_, Local::Init(v, None))) if self.lasting(fi, v) => self.object(fi, v, depth + 1),
                     Some((id, _)) => format!("{}#{id}", text(n, src)),
                     None if text(n, src) == "it" => format!("it#{}", self.unnamed(fi, n).map_or(0, |l| l.id())),
@@ -730,7 +559,7 @@ impl<'t> Reader<'t> {
         match n.kind() {
             "this_expression" => true,
             "simple_identifier" => match self.local(fi, n, text(n, src)) {
-                Some(l) => !matches!(l, Local::Other),
+                Some(l) => !matches!(l, Local::Other(_)),
                 None => class_of(n).is_none_or(|c| {
                     let body = child(c, "class_body").map(named_children).unwrap_or_default();
                     let params = child(c, "primary_constructor").map(named_children).unwrap_or_default();
@@ -1095,7 +924,7 @@ impl<'t> Reader<'t> {
     fn find_events(&mut self) {
         let mut writers: HashSet<&str> = HashSet::new();
         let mut all = Vec::new();
-        for (fi, file) in self.files.iter().enumerate() {
+        for (fi, file) in self.code.files.iter().enumerate() {
             let mut events = Vec::new();
             walk(file.tree_root(), &mut |n| events.extend(self.changes(fi, n)));
             for e in &events {
@@ -1285,7 +1114,7 @@ impl<'t> Reader<'t> {
             return;
         }
         let src = self.src(fi);
-        let file = &self.files[fi];
+        let file = &self.code.files[fi];
         let of = |fi, held: &Held| Of { fi, domain: d, object: held.object.clone(), itself: false };
         let here = of(fi, &t.held);
         let fresh = t.made.is_some_and(|from| !self.touched(&here, from, t.site.start_byte()));
@@ -1587,7 +1416,7 @@ impl<'t> Reader<'t> {
     /// the function without meeting one.
     fn known(&self, of: &Of, at: Node<'t>, caller: Option<String>, known: &mut Option<States>, guards: &mut Vec<Guard>) -> bool {
         let src = self.src(of.fi);
-        let file = &self.files[of.fi];
+        let file = &self.code.files[of.fi];
         let all = self.domains[of.domain].values.len();
         let mut learn = |states: Option<States>, by: Node| {
             let Some(states) = states else { return };
@@ -1788,32 +1617,9 @@ fn answer<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>
     Some((name, expression, false))
 }
 
-/// The function `::pay`, `Order::pay` or `this::pay` names, and whether it is this object's.
-fn referred<'s>(n: Node, src: &'s str) -> Option<(&'s str, bool)> {
-    match n.kind() {
-        "callable_reference" => child(n, "simple_identifier").map(|f| (text(f, src), false)),
-        "navigation_expression" => {
-            let suffix = child(n, "navigation_suffix").filter(|s| text(*s, src).starts_with("::"))?;
-            Some((text(child(suffix, "simple_identifier")?, src), n.named_child(0)?.kind() == "this_expression"))
-        }
-        _ => None,
-    }
-}
-
 /// The last thing in a block that is not a comment.
 fn final_of(n: Node) -> Option<Node> {
     named_children(n).into_iter().rfind(|c| !c.kind().contains("comment"))
-}
-
-fn function_of(n: Node) -> Option<Node> {
-    let mut cur = n.parent();
-    while let Some(p) = cur {
-        if p.kind() == "function_declaration" {
-            return Some(p);
-        }
-        cur = p.parent();
-    }
-    None
 }
 
 /// What two tests that both hold say together.
@@ -1824,59 +1630,8 @@ fn both(a: Option<States>, b: Option<States>) -> Option<States> {
     }
 }
 
-/// The name after the last dot of `order.status`, `order?.status`.
-fn member<'s>(n: Node, src: &'s str) -> Option<&'s str> {
-    child(n, "navigation_suffix").and_then(|s| child(s, "simple_identifier")).map(|s| text(s, src))
-}
-
-/// A type without nullability or type arguments: `Order.Status`.
-fn bare(ty: Node, src: &str) -> String {
-    let t = path(ty, src);
-    t.split('<').next().unwrap_or("").trim_matches(|c| matches!(c, '?' | '(' | ')')).to_string()
-}
-
-/// The call a lambda is given to.
-fn called(lambda: Node) -> Option<Node> {
-    let mut cur = lambda.parent();
-    while let Some(p) = cur.filter(|p| matches!(p.kind(), "annotated_lambda" | "call_suffix" | "value_arguments" | "value_argument")) {
-        cur = p.parent();
-    }
-    cur.filter(|p| p.kind() == "call_expression")
-}
-
-/// A property's value: its initializer, or the call it is delegated to.
-fn declared_value(n: Node) -> Option<Node> {
-    let parts = named_children(n);
-    let at = parts.iter().position(|c| matches!(c.kind(), "variable_declaration" | "multi_variable_declaration"))?;
-    let v = parts.get(at + 1).filter(|v| !matches!(v.kind(), "getter" | "setter"))?;
-    if v.kind() == "property_delegate" { v.named_child(0) } else { Some(*v) }
-}
-
-/// The name, type and default of a property or constructor parameter.
-fn declared<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Option<Node<'t>>, Option<Node<'t>>)> {
-    let is_type = |t: &Node| matches!(t.kind(), "user_type" | "nullable_type");
-    if n.kind() == "class_parameter" {
-        let parts = named_children(n);
-        let at = parts.iter().position(is_type)?;
-        return Some((text(child(n, "simple_identifier")?, src), Some(parts[at]), parts.get(at + 1).copied()));
-    }
-    let v = child(n, "variable_declaration")?;
-    Some((text(child(v, "simple_identifier")?, src), named_children(v).into_iter().find(is_type), declared_value(n)))
-}
-
-fn class_of(n: Node) -> Option<Node> {
-    let mut cur = n.parent();
-    while let Some(p) = cur {
-        if CLASSES.contains(&p.kind()) {
-            return Some(p);
-        }
-        cur = p.parent();
-    }
-    None
-}
-
 /// Does running this always leave the block: `throw`, `return`, `error(...)`?
-fn exits(n: Node, src: &str) -> bool {
+pub(super) fn exits(n: Node, src: &str) -> bool {
     match n.kind() {
         "jump_expression" => true,
         "call_expression" => n.named_child(0).is_some_and(|c| matches!(text(c, src), "error" | "TODO")),
@@ -1896,27 +1651,6 @@ fn constructor_of<'t>(n: Node<'t>, src: &str) -> Option<Node<'t>> {
         }
     }
     None
-}
-
-/// The function a write is in, and the class that has it.
-fn trigger_of(n: Node, src: &str) -> (String, Option<String>) {
-    let mut cur = n.parent();
-    let mut property = None;
-    while let Some(p) = cur {
-        let owner = || class_of(p).map(|c| name_of(c, src).to_string());
-        match p.kind() {
-            "function_declaration" => return (name_of(p, src).to_string(), owner()),
-            "secondary_constructor" | "anonymous_initializer" => return (format!("new {}", owner().unwrap_or_default()), owner()),
-            "property_declaration" => property = declared(p, src).map(|(n, _, _)| n.to_string()).or(property),
-            k if CLASSES.contains(&k) => {
-                let name = name_of(p, src).to_string();
-                return (property.unwrap_or_else(|| format!("new {name}")), Some(name));
-            }
-            _ => {}
-        }
-        cur = p.parent();
-    }
-    (property.unwrap_or_else(|| "?".into()), None)
 }
 
 fn statement_of(n: Node) -> Node {
