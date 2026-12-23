@@ -5834,3 +5834,343 @@ def batch(x):
     assert_eq!(shared("real-orders"), ["publish > real-orders (Medium)", "real-orders < run"]);
     assert_eq!(shared("other"), ["other < run", "publish > {TOPIC} (Low)"]);
 }
+
+/// `from -> to @ function` for each update (`+ to @ function` when created) of a Kotlin machine.
+fn kotlin_moves(g: &Graph, name: &str) -> Vec<String> {
+    let id = format!("domain:kotlin:{name}");
+    let m = g.state_machines.iter().find(|m| m.domain == id).unwrap_or_else(|| panic!("no machine {id}"));
+    m.transitions
+        .iter()
+        .map(|t| {
+            let at = t.function.rsplit(':').next().unwrap_or("");
+            let from = if t.initial { "+".into() } else { format!("{} ->", t.from.join("|")) };
+            format!("{from} {} @ {at}", t.to.join("|"))
+        })
+        .collect()
+}
+
+const KOTLIN_STATUS: &str = r#"
+    package shop.model
+    enum class Status(val label: String) {
+        NEW("new"), PAID("paid"), SHIPPED("shipped"), CANCELLED("cancelled");
+        fun isFinal() = this == SHIPPED || this == CANCELLED
+    }
+"#;
+
+#[test]
+fn kotlin_properties_and_guarded_assignments() {
+    let order = r#"
+        package shop.orders
+        import shop.model.Status
+        import shop.model.Status.PAID
+        import shop.model.Status.SHIPPED as SENT
+        import jakarta.persistence.*
+
+        class Order(val id: Long, @Column(name = "status") var status: Status = Status.NEW) {
+            val open: Boolean get() = status == Status.NEW || status == PAID
+            fun pay() {
+                require(status == Status.NEW) { "already paid" }
+                this.status = PAID
+            }
+            fun ship() {
+                if (status != PAID) throw IllegalStateException()
+                status = SENT
+            }
+            fun cancel() {
+                if (!open) return
+                status = Status.CANCELLED
+            }
+            fun reopen() {
+                when (status) {
+                    Status.CANCELLED, PAID -> status = Status.NEW
+                    else -> error("no")
+                }
+            }
+            fun flip(ok: Boolean) { status = if (ok) PAID else Status.CANCELLED }
+            // A parameter named like the property is not the property.
+            fun local(status: Status) { if (status == PAID) this.status = Status.NEW }
+        }
+    "#;
+    let service = r#"
+        package shop.orders
+        import shop.model.*
+        class Orders(private val repo: Repo) {
+            fun cancel(id: Long, other: Order) {
+                val order = repo.find(id)
+                check(order.status in listOf(Status.NEW, Status.PAID))
+                order.status = Status.CANCELLED
+            }
+            fun wrong(order: Order, other: Order) {
+                if (other.status != Status.NEW) return
+                order.status = Status.PAID
+            }
+            fun finish(order: Order) {
+                if (order.status.isFinal()) return
+                order.apply { status = Status.SHIPPED }
+            }
+            fun open(): Order {
+                val order = Order(1)
+                order.status = Status.PAID
+                return order
+            }
+            fun quick(order: Order) = if (order.id > 1) log() else order.status = Status.NEW
+        }
+    "#;
+    // Another enum of the same name, unused: it takes neither the writes nor the plain id.
+    let copy = "package client\nenum class Status { NEW, PAID }";
+    let test = "package shop\nclass T { fun t(o: shop.orders.Order) { o.status = shop.model.Status.NEW } }";
+    let g = index_sources(
+        &[
+            ("src/main/kotlin/Status.kt", KOTLIN_STATUS),
+            ("src/main/kotlin/Order.kt", order),
+            ("src/main/kotlin/Orders.kt", service),
+            ("client/Status.kt", copy),
+            ("src/test/kotlin/T.kt", test),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        kotlin_moves(&g, "Status"),
+        [
+            "NEW -> PAID @ Order.pay",
+            "PAID -> SHIPPED @ Order.ship",
+            "NEW|PAID -> CANCELLED @ Order.cancel",
+            "PAID|CANCELLED -> NEW @ Order.reopen",
+            "* -> PAID|CANCELLED @ Order.flip",
+            "* -> NEW @ Order.local",
+            "NEW|PAID -> CANCELLED @ Orders.cancel",
+            "* -> PAID @ Orders.wrong",
+            "NEW|PAID -> SHIPPED @ Orders.finish",
+            "+ PAID @ Orders.open",
+            "* -> NEW @ Orders.quick",
+        ]
+    );
+    let m = g.state_machines.iter().find(|m| m.domain == "domain:kotlin:Status").unwrap();
+    assert!(m.lifecycle);
+}
+
+#[test]
+fn kotlin_copies_branches_and_callers() {
+    let order = r#"
+        package shop.orders
+        import shop.model.Status
+        import shop.model.Status.*
+
+        sealed interface Doc { val status: Status }
+        data class Order(val id: Long, override val status: Status, val by: String?) : Doc
+
+        fun create(id: Long) = Order(id, NEW, by = null)
+
+        fun Order.advance(): Order {
+            val (who, next) = when (status) {
+                NEW -> null to PAID
+                PAID -> by to SHIPPED
+                SHIPPED, CANCELLED -> return this
+            }
+            return this.copy(by = who, status = next)
+        }
+
+        fun Order.undo() = copy(
+            status = when (status) {
+                PAID -> NEW
+                else -> status
+            },
+        )
+
+        private fun Order.move(to: Status) = this.copy(status = to)
+        fun Order.pay(): Order {
+            check(status == NEW)
+            return move(PAID)
+        }
+        fun Order.drop(): Order = move(to = CANCELLED)
+        fun Order.known(x: Status) = copy(status = x)
+    "#;
+    // Same name as the private function above: its calls are not that function's.
+    let other = r#"
+        package shop.other
+        import shop.model.Status
+        class Mover { fun move(to: Status) = println(to) }
+        fun use(m: Mover) = m.move(Status.SHIPPED)
+    "#;
+    let g = index_sources(&[("src/Status.kt", KOTLIN_STATUS), ("src/Order.kt", order), ("src/Other.kt", other)], &[]).unwrap();
+    assert_eq!(
+        kotlin_moves(&g, "Status"),
+        ["+ NEW @ create", "NEW -> PAID @ advance", "PAID -> SHIPPED @ advance", "PAID -> NEW @ undo", "NEW -> PAID @ move", "* -> CANCELLED @ move"]
+    );
+    let m = g.state_machines.iter().find(|m| m.domain == "domain:kotlin:Status").unwrap();
+    let paid = m.transitions.iter().find(|t| t.function.ends_with(":move") && t.to == ["PAID"]).unwrap();
+    assert_eq!(paid.guards[0].caller.as_deref(), Some("pay"), "the guard is in the function that passes the state");
+}
+
+#[test]
+fn kotlin_observable_and_sealed_states() {
+    let model = r#"
+        package app
+        sealed class UiState {
+            object Idle : UiState()
+            data object Loading : UiState()
+            data class Failed(val why: String) : UiState()
+        }
+        sealed class Outcome { object Ok : Outcome(); object Bad : Outcome() }
+        class Player {
+            enum class Phase { STOPPED, PLAYING }
+        }
+        data class Screen(val phase: Player.Phase = Player.Phase.STOPPED, val outcome: Outcome = Outcome.Ok)
+
+        class Model {
+            private val _state = MutableStateFlow<UiState>(UiState.Idle)
+            val state: StateFlow<UiState> = _state
+            private val _screen = MutableStateFlow(Screen())
+            var phase by mutableStateOf(Player.Phase.STOPPED)
+
+            fun load() {
+                if (_state.value is UiState.Loading) return
+                _state.value = UiState.Loading
+                try { fetch() } catch (e: Exception) { _state.value = UiState.Failed("x") }
+            }
+            fun reset() { _state.update { if (it is UiState.Failed) UiState.Idle else it } }
+            fun play() {
+                _screen.update { it.copy(phase = Player.Phase.PLAYING) }
+                phase = Player.Phase.PLAYING
+            }
+        }
+    "#;
+    let g = index_sources(&[("src/Model.kt", model)], &[]).unwrap();
+    assert_eq!(
+        kotlin_moves(&g, "UiState"),
+        ["Idle|Failed -> Loading @ Model.load", "Loading -> Failed @ Model.load", "Failed -> Idle @ Model.reset"],
+        "the state a function wrote last is the one it moves on from"
+    );
+    assert_eq!(kotlin_moves(&g, "Phase"), ["* -> PLAYING @ Model.play", "* -> PLAYING @ Model.play"]);
+    assert!(!g.state_machines.iter().any(|m| m.domain.ends_with(":Outcome")), "a sealed result is not a state");
+}
+
+/// What Kotlin functions over an `Order` with a `var status` move it from and to.
+fn kotlin_order_moves(functions: &str) -> Vec<String> {
+    let order = r#"
+        package shop
+        enum class St { NEW, PAID, SHIPPED, CANCELLED }
+        class Order(var status: St = St.NEW, var other: Int = 0) {
+            fun pay() { status = St.PAID }
+            fun print() = println(status)
+        }
+    "#;
+    let functions = format!("package shop\n{functions}");
+    let g = index_sources(&[("src/Order.kt", order), ("src/F.kt", &functions)], &[]).unwrap();
+    let moves = kotlin_moves(&g, "St");
+    moves.into_iter().filter(|m| !m.ends_with(" @ Order.pay")).collect()
+}
+
+#[test]
+fn kotlin_prior_states_end_at_the_last_change() {
+    let after_new = |body: &str| kotlin_order_moves(&format!("fun f(o: Order, x: Boolean) {{ require(o.status == St.NEW)\n{body}\n}}"));
+    let last = |body: &str| after_new(body).pop().unwrap();
+    assert_eq!(last("o.print(); o.status = St.SHIPPED"), "NEW -> SHIPPED @ f");
+    assert_eq!(last("o.status = St.PAID; o.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+    assert_eq!(last("o.status = next(); o.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("o.pay(); o.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("if (x) { o.status = St.PAID }\no.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("if (x) { o.status = St.PAID } else { o.status = St.CANCELLED }\no.status = St.SHIPPED"), "PAID|CANCELLED -> SHIPPED @ f");
+    assert_eq!(last("o.apply { status = St.PAID }\no.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+    assert_eq!(last("o?.let { it.status = St.PAID }\no.status = St.SHIPPED"), "* -> SHIPPED @ f");
+    assert_eq!(last("while (x) { o.status = St.SHIPPED }"), "* -> SHIPPED @ f");
+    assert_eq!(last("try { go(); o.status = St.PAID; go() } catch (e: Exception) { o.status = St.CANCELLED }"), "* -> CANCELLED @ f");
+    // A click comes later, and a state that was saved is not the state now.
+    assert_eq!(last("button.onClick { o.status = St.SHIPPED }"), "* -> SHIPPED @ f");
+    assert_eq!(last("val before = o.status\no.status = St.PAID\nif (before == St.NEW) o.status = St.SHIPPED"), "PAID -> SHIPPED @ f");
+
+    for later in ["scope.launch", "while (x)", "xs.forEach"] {
+        let body = format!("val s = o.status\n{later} {{ if (s == St.NEW) o.status = St.PAID }}");
+        assert_eq!(kotlin_order_moves(&format!("fun f(o: Order, x: Boolean) {{ {body} }}")), ["* -> PAID @ f"], "{later}");
+    }
+    let given = "fun pay(o: Order) { o.status = St.PAID }\nfun f(o: Order) { if (o.status != St.NEW) return\no.let(::pay)\no.status = St.SHIPPED }";
+    assert_eq!(kotlin_order_moves(given), ["* -> PAID @ pay", "* -> SHIPPED @ f"]);
+    let alias = "class H(var current: Order) { fun a(n: Order) { val previous = current\ncurrent = n\nif (previous.status != St.NEW) return\ncurrent.status = St.SHIPPED } }";
+    assert_eq!(kotlin_order_moves(alias), ["* -> SHIPPED @ H.a"]);
+    let same = "fun f(o: Order) { val p = o\nif (p.status != St.NEW) return\no.status = St.SHIPPED }";
+    assert_eq!(kotlin_order_moves(same), ["NEW -> SHIPPED @ f"]);
+
+    let when = "when (o.status) { St.NEW -> o.status = St.PAID; else -> return }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order) {{ {when} }}")), ["NEW -> PAID @ f", "PAID -> SHIPPED @ f"]);
+    // A branch that leaves for a reason not read leaves the others' states open.
+    let odd = "when { o.status == St.NEW -> log(); x > 3 -> return; else -> log() }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order, x: Int) {{ {odd} }}")), ["* -> SHIPPED @ f"]);
+    let left = "when (o.status) { St.NEW, St.PAID -> log(); else -> { return // done\n } }\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f(o: Order) {{ {left} }}")), ["NEW|PAID -> SHIPPED @ f"]);
+    // Only the first write to a new object is part of making it.
+    let made = "val o = Order()\no.status = St.PAID\no.status = St.SHIPPED";
+    assert_eq!(kotlin_order_moves(&format!("fun f() {{ {made} }}")), ["+ PAID @ f", "PAID -> SHIPPED @ f"]);
+}
+
+#[test]
+fn kotlin_objects_and_members_of_one_name_are_told_apart() {
+    let shadowed = r#"
+        fun a(order: Order, others: List<Order>) {
+            if (order.status != St.NEW) return
+            others.forEach { order -> order.status = St.PAID }
+            for (order in others) { order.status = St.CANCELLED }
+        }
+        fun b(xs: List<Order>, ys: List<Order>) {
+            xs.forEach { if (it.status == St.NEW) ys.forEach { it.status = St.SHIPPED } }
+        }
+        fun c(xs: List<Order>) { xs.forEach { if (it.status == St.NEW) it.status = St.SHIPPED } }
+    "#;
+    assert_eq!(kotlin_order_moves(shadowed), ["* -> PAID @ a", "* -> CANCELLED @ a", "* -> SHIPPED @ b", "NEW -> SHIPPED @ c"]);
+
+    // `Order` answers in a way that is not read, so `Cart` must not answer for it.
+    let answers = r#"
+        class Ticket { var status = St.NEW
+            val startedNew = status == St.NEW
+            fun isOpen(): Boolean { log(); return status == St.PAID }
+            fun go() { if (startedNew) status = St.SHIPPED } }
+        class Cart { var status = St.NEW
+            fun isOpen() = status == St.NEW }
+        fun f(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
+    "#;
+    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f"]);
+
+    // A set's `add` is not the order's.
+    let named = r#"
+        class Bag { var status = St.NEW
+            fun add(s: St) { status = s } }
+        fun f(bag: Bag, seen: MutableSet<St>) { bag.add(St.PAID); seen.add(St.CANCELLED) }
+    "#;
+    assert_eq!(kotlin_order_moves(named), ["* -> PAID @ Bag.add"]);
+    let private = r#"
+        class R(val o: Order) {
+            private fun add(s: St) { o.status = s }
+            fun go() { val set = mutableSetOf<St>(); set.add(St.CANCELLED); add(St.PAID) }
+        }
+    "#;
+    assert_eq!(kotlin_order_moves(private), ["* -> PAID @ R.add"]);
+}
+
+#[test]
+fn kotlin_copies_put_back_are_the_new_state() {
+    let ui = r#"
+        package app
+        enum class St { NEW, PAID, SHIPPED, CANCELLED }
+        data class Ui(val status: St = St.NEW, val n: Int = 0)
+        class Vm {
+            private val _ui = MutableStateFlow(Ui())
+            fun load() {
+                if (_ui.value.status != St.NEW) return
+                _ui.update { it.copy(status = St.PAID) }
+                _ui.update { it.copy(n = 1) }
+                _ui.update { it.copy(status = St.SHIPPED) }
+            }
+            fun local(first: Ui) {
+                var u = first
+                require(u.status == St.NEW)
+                u = u.copy(status = St.PAID)
+                u = u.copy(status = St.CANCELLED)
+            }
+        }
+    "#;
+    let g = index_sources(&[("src/Vm.kt", ui)], &[]).unwrap();
+    assert_eq!(
+        kotlin_moves(&g, "St"),
+        ["NEW -> PAID @ Vm.load", "PAID -> SHIPPED @ Vm.load", "NEW -> PAID @ Vm.local", "PAID -> CANCELLED @ Vm.local"]
+    );
+}

@@ -118,7 +118,7 @@ cargo run -p marco-app -- examples/shop
 | --- | --- | --- | --- |
 | TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch` calls |
 | Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/Retrofit/OkHttp/`HttpRequest` client calls, Spring Data REST repositories, Spring Cloud Gateway and Zuul routes |
-| Kotlin | not yet: endpoints and HTTP links only | not yet | Spring routes, Ktor routes (including `fun Route.x()` helpers, with the prefixes of the blocks that call them), `RestTemplate`/`WebClient`/Feign/Retrofit/OkHttp/`HttpRequest`/Ktor client calls |
+| Kotlin | enum classes, sealed types named as a state (`UiState`) | assignments, `copy(status = …)`, constructor calls, `MutableStateFlow`/`LiveData`/Compose state; `when`, `if`, `require`/`check`, early exits | Spring routes, Ktor routes (including `fun Route.x()` helpers, with the prefixes of the blocks that call them), `RestTemplate`/`WebClient`/Feign/Retrofit/OkHttp/`HttpRequest`/Ktor client calls |
 | Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set, LangGraph `StateGraph` | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls, Kafka topics, Redis streams and pub/sub, SQS queues |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
 | Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
@@ -304,7 +304,7 @@ Please run the checks above before opening a pull request.
 ## Research basis and references
 
 - **State-machine inference background:** [Mining Specifications](https://www.cs.purdue.edu/homes/xyzhang/spring07/Papers/p4-ammons.pdf) (Ammons, Bodik and Larus, POPL 2002) learns API protocol state machines from execution traces. Specification mining and the related idea of typestate inform marco's approach to recovering state-dependent behaviour. The current engine instead uses static analysis of state values, writes and guards; it does not implement the paper's trace-learning algorithm.
-- **Planned system-map evaluation:** [Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications](https://arxiv.org/abs/2412.08352) (Schneider et al., 2024) compares recovered architecture against ground truth. Its method and dataset are proposed benchmarks for marco's service and connection recovery; marco has not yet been evaluated on that dataset.
+- **System-map evaluation:** [Comparison of Static Analysis Architecture Recovery Tools for Microservice Applications](https://arxiv.org/abs/2412.08352) (Schneider et al., 2024) compares recovered architecture against ground truth. marco's service, connection and endpoint recovery is scored on its dataset; see [the results](docs/evaluation.md#architecture-recovery-dataset-2026-12-22).
 
 ## Project windows
 
