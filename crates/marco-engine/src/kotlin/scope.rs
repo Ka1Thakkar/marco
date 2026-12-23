@@ -10,7 +10,7 @@ use tree_sitter::Node;
 
 use super::flow::{CLASSES, child, name_of, route_name};
 use crate::source::SourceFile;
-use crate::syntax::{named_children, text};
+use crate::syntax::{named_children, text, walk};
 
 /// What names mean in a file.
 pub(super) struct Scope {
@@ -291,6 +291,34 @@ pub(super) fn class_of(n: Node) -> Option<Node> {
     None
 }
 
+/// What an `object : Handler { }` is called: the type it is one of.
+fn literal_name(literal: Node, src: &str) -> String {
+    let of = child(literal, "delegation_specifier").map(|d| child(d, "constructor_invocation").unwrap_or(d));
+    of.and_then(|d| child(d, "user_type")).map_or_else(|| "object".into(), |t| last(&bare(t, src)).to_string())
+}
+
+/// How many objects of the same name come before one in the function or property it is in.
+fn earlier(literal: Node, name: &str, src: &str) -> usize {
+    fn around(n: Node) -> Option<Node> {
+        let mut cur = n.parent();
+        while let Some(p) = cur {
+            let local = p.kind() == "property_declaration" && p.parent().is_some_and(|b| b.kind() == "statements");
+            if !local && matches!(p.kind(), "function_declaration" | "property_declaration" | "object_literal") || CLASSES.contains(&p.kind()) {
+                return Some(p);
+            }
+            cur = p.parent();
+        }
+        None
+    }
+    let Some(place) = around(literal) else { return 0 };
+    let mut count = 0;
+    walk(place, &mut |n| {
+        let before = n.kind() == "object_literal" && n.start_byte() < literal.start_byte();
+        count += usize::from(before && around(n).is_some_and(|p| p.id() == place.id()) && literal_name(n, src) == name);
+    });
+    count
+}
+
 /// Where a function or class is declared, as the names around it: the classes,
 /// the functions and properties that hold a local one or an `object : Handler { }`,
 /// and the type an extension function extends. Two functions of one name in a
@@ -309,8 +337,9 @@ pub(super) fn owner_of(decl: Node, src: &str) -> Option<String> {
                 names.extend(declared(p, src).map(|(n, _, _)| n.to_string()));
             }
             "object_literal" => {
-                let of = child(p, "delegation_specifier").map(|d| child(d, "constructor_invocation").unwrap_or(d));
-                names.push(of.and_then(|d| child(d, "user_type")).map_or_else(|| "object".into(), |t| last(&bare(t, src)).to_string()));
+                let name = literal_name(p, src);
+                let at = earlier(p, &name, src);
+                names.push(if at == 0 { name } else { format!("{name}#{}", at + 1) });
             }
             k if CLASSES.contains(&k) => names.push(name_of(p, src).to_string()),
             _ => {}

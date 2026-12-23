@@ -6399,6 +6399,68 @@ fn kotlin_ktor_routes_each_have_their_own_handler() {
 }
 
 #[test]
+fn kotlin_overloads_and_overrides_follow_the_types_that_are_known() {
+    let app = |body: &str| {
+        let src = format!(
+            "package shop\nimport lib.map\nimport shop.model.*\nval reg = Order(St.NEW, 1)\nopen class Ev\nclass Refund : Ev()\n\
+             open class Hd {{\n open fun handle() {{ reg.ship() }}\n}}\nclass Aud : Hd() {{\n override fun handle() {{ reg.ship() }}\n}}\n{body}"
+        );
+        let found = kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &src)]);
+        found.into_iter().filter(|c| !c.contains("-> Order.ship")).collect::<Vec<_>>()
+    };
+    let pay = "open class P {\n fun pay(e: Ev) { reg.ship() }\n fun scale(x: Float) { reg.ship() }\n fun load(id: BigDecimal) { reg.ship() }\n}\n\
+               class Q : P() {\n fun pay(e: Refund) { reg.ship() }\n fun load(id: UUID) { reg.ship() }\n}\n";
+    let repo = "interface Repo {\n fun save(x: Int, flush: Boolean = true)\n}\nclass Db : Repo {\n override fun save(x: Int, flush: Boolean) { reg.ship() }\n}\n";
+    let bases =
+        "open class Other {\n open fun put() { reg.ship() }\n}\nclass Thing : Other()\nopen class Base1 {\n open fun put() { reg.ship() }\n}\n";
+    let sides = "interface I {\n fun go() { reg.ship() }\n}\ninterface J {\n fun go() { reg.ship() }\n}\n";
+    for (body, expected) in [
+        // A parameter does not take a wider type than its own, unless nothing else fits.
+        (format!("{pay}fun f(q: Q, e: Ev) {{ q.pay(e) }}"), vec!["f -> P.pay"]),
+        (format!("{pay}fun f(q: Q, e: Refund) {{ q.pay(e) }}"), vec!["f -> Q.pay"]),
+        ("class R {\n fun pay(e: Refund) { reg.ship() }\n}\nfun f(r: R, e: Ev) { r.pay(e) }".into(), vec!["f -> R.pay ?"]),
+        ("class R {\n fun pay(e: Refund) { reg.ship() }\n}\nfun f(r: R, e: Ev) {\n (e as Refund).apply { println() }\n r.pay(e)\n}".into(), vec!["f -> R.pay"]),
+        // Of two types of a library, the one of that name; with neither known it stays open.
+        (format!("{pay}fun f(q: Q, id: BigDecimal) {{ q.load(id) }}"), vec!["f -> P.load"]),
+        (format!("{pay}fun f(q: Q, c: Cli) {{ q.load(c.id()) }}"), vec!["f -> Q.load ?"]),
+        (format!("{pay}fun f(p: P) {{ p.scale(1.5f) }}"), vec!["f -> P.scale"]),
+        // An override does not repeat the default.
+        (format!("{repo}fun f(r: Repo) {{ r.save(1) }}"), vec!["f -> Db.save"]),
+        (format!("{repo}fun f(d: Db) {{ d.save(1) }}"), vec!["f -> Db.save"]),
+        // `super` is about the class around it, not the object of a lambda.
+        (
+            format!("{bases}class Child : Base1() {{\n override fun put() {{\n Thing().apply {{ super.put() }}\n }}\n}}\nfun f(c: Child) {{ c.put() }}"),
+            vec!["Child.put -> Base1.put", "f -> Child.put"],
+        ),
+        (format!("{sides}class K : I, J {{\n override fun go() {{ super<J>.go() }}\n}}"), vec!["K.go -> J.go"]),
+        // What a variable starts with is not all it can hold.
+        ("fun f() {\n val h = Hd()\n h.handle()\n}".into(), vec!["f -> Hd.handle"]),
+        ("fun f() {\n var h = Hd()\n h.handle()\n}".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        ("fun f() { mutableListOf(Hd()).forEach { it.handle() } }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        // Branches give the classes they name, not every one of the interface.
+        (
+            "interface Z {\n fun go()\n}\nclass A : Z {\n override fun go() { reg.ship() }\n}\nclass B : Z {\n override fun go() { reg.ship() }\n}\nclass C : Z {\n override fun go() { reg.ship() }\n}\nfun f(x: Boolean) {\n val z = if (x) A() else B()\n z.go()\n}".into(),
+            vec!["f -> A.go ?", "f -> B.go ?"],
+        ),
+        // The extension of the nearest type, also where a library's function of the name is imported.
+        ("fun Hd.tag() { reg.ship() }\nfun Aud.tag() { reg.ship() }\nfun f(a: Aud) { a.tag() }".into(), vec!["f -> Aud.tag"]),
+        ("fun Hd.map() { reg.ship() }\nfun f(h: Hd) { h.map() }".into(), vec!["f -> Hd.map"]),
+        // A failure is not a value.
+        ("fun f(m: Mono<Aud>) { m.doOnError { it.handle() }\n m.mapError { it.handle() } }".into(), vec![]),
+        ("fun f(m: Mono<Aud>) { m.doOnNext { it.handle() } }".into(), vec!["f -> Aud.handle"]),
+        // The only constructor takes nothing.
+        ("class Job {\n constructor() { reg.ship() }\n}\nfun f() { Job() }".into(), vec!["f -> Job.new Job"]),
+        // Two objects of one interface in a function.
+        (
+            "interface Z {\n fun go()\n}\nfun f() {\n val a = object : Z {\n override fun go() { reg.ship() }\n }\n val b = object : Z {\n override fun go() { println() }\n }\n b.go()\n}".into(),
+            vec![],
+        ),
+    ] {
+        assert_eq!(app(&body), expected, "{body}");
+    }
+}
+
+#[test]
 fn kotlin_functions_of_one_name_are_told_apart() {
     let app = |body: &str| kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &format!("package shop\nimport shop.model.*\n{body}"))]);
     // Only one of the functions called `go` writes, and it is not the one called.
