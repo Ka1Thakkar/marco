@@ -4,8 +4,10 @@
 //! make (`flow.rs`), so calls between services link whichever language each
 //! side is written in.
 
+mod calls;
 mod domains;
 mod flow;
+mod scope;
 
 use ast_grep_language::SupportLang;
 use marco_graph::Graph;

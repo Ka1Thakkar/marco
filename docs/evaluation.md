@@ -644,9 +644,35 @@ There is no Kotlin golden yet, so there is no precision or recall figure. Seven 
 
 The 50 prior states were compared with the source and none was wrong. The rules were written while reading these repositories, so this is not an independent measurement.
 
-Not read yet: `String` fields that hold a state, repository `@Query` updates, column defaults from migrations, an enum declared in Java and used from Kotlin (or the reverse), a state returned by another function, and guards behind a function that returns an error value (`canPay(user).onLeft { return it.left() }`) or a project's own version of `require`. Calls between Kotlin functions are still not followed, so an endpoint does not lead to the writes behind it.
+Not read yet: `String` fields that hold a state, repository `@Query` updates, column defaults from migrations, an enum declared in Java and used from Kotlin (or the reverse), a state returned by another function, and guards behind a function that returns an error value (`canPay(user).onLeft { return it.left() }`) or a project's own version of `require`.
 
 All 19 goldens and the 19 other evaluation graphs are identical before and after.
+
+### Kotlin: calls between functions, 2026-12-23
+
+Calls between Kotlin functions are now followed, so an endpoint leads to the writes and requests behind it.
+
+* **By the receiver's type.** A call resolves where the code states what it is called on: a declared type, a constructor call, what a function returns, an element of a `List<Order>` or an `Either`, the `it` or `this` of a scope function, or a type check (`when (x) { is Paid -> ... }`, `if (x !is Paid) return`). A class gives its own function or the one it inherits, and for an `open` one its overrides too; an interface gives the classes that implement it. Extension functions count when they are in scope and extend that type, and the one for the nearest type wins. A check, or a cast before the call (`(x as Paid).close()`), stops counting when the variable is given a new value, and a value that comes from several branches is one of the classes they give, or of no known type if one of them is not known. A `var` can hold more than the object it starts with.
+* **Without a receiver.** Local functions first, then the objects that are `this` there (also in a lambda a function declares with a receiver, `Order.() -> Unit`), then the imports and the package. A companion or a nested class has no object of the class around it.
+* **Also.** Function references (`::pay`, `order::ship`), `invoke`, and constructors and `init` blocks. Overloads are told apart by the number, names and known types of the arguments: a parameter does not take a wider type than its own, and the overload with the narrower one is meant, also when the class it extends has it. When the types leave several possible, all of them are kept as medium. An override counts also where the call leaves out an argument whose default only the overridden function states. Each Ktor route is a handler of its own instead of the function that declares them all.
+* **Names.** A function is named with everything it is declared in: nested classes, the function around a local one, and the type an extension function extends (`Order.markPaid`). Two `object : Handler { }` in one function are numbered. Functions of one name in a file no longer share a node, except overloads, and an extension named like a member of a class in the same file. Function names in Kotlin state machines follow; their states and transitions do not change.
+* **Confidence.** High when the type or the scope settles it. Medium when one of two or three functions may run, or when an object whose type is not stated, or that extends a class of another library, may have the function itself, or when the only function that fits takes a narrower type than the argument is known to have. A call that more than three functions fit is left out, or for an `open` function kept to the one the type names. Nothing is matched by name alone.
+
+| Repository | Endpoints | Lead to a write, before | after | Lead to a request, after | Calls, high / medium |
+| --- | --- | --- | --- | --- | --- |
+| hmpps-approved-premises-api | 215 | 7 | 154 | 151 | 1147 / 6 |
+| familie-ef-sak | 193 | 1 | 93 | 159 | 1023 / 3 |
+| keel | 59 | 0 | 30 | 17 | 416 / 37 |
+| tiltakspenger-saksbehandling-api | 5 | 0 | 4 | 0 | 1028 / 92 |
+| Total | 472 | 8 | 281 | 327 | 3614 / 138 |
+
+Only calls that lead to a write or a request are kept. In kotlinconf-app 44 calls are found but no endpoint reaches a write, and spring-petclinic-kotlin and nowinandroid have none. Requests are reached so often because most endpoints look up the user or check access through another service.
+
+A sample of 35 calls (25 high, 10 medium), and the 39 that the second round of fixes added, were compared with the source line of each call and none was wrong. Three reviews with small made-up cases did find wrong links in earlier versions, most of them marked high: variables that are reassigned, branches of different types, shadowed names, overloads, `super` in a lambda and functions of one name. Those are fixed and most are covered by tests, and the endpoint counts came out the same. In the repositories, the second round corrected 3 links and found the 39, most of them overrides of a function with a default argument; the third changed no link there. The endpoints that do not lead to a write were not reviewed one by one, so how many calls are missed is not known. As above, the rules were written while reading these repositories.
+
+Not read yet: a call of a function whose name a local value of unknown type also has; what `this` is in a lambda given to another library's function, except the usual ones (`apply`, `with`, `buildList`); a write to a property two or more steps away (`cart.order.status = PAID`), and an `object` whose whole body is on one line, which the grammar does not parse as one. Neither of the last two is used for a state in these repositories.
+
+All 19 golden reports and the graphs of the 23 checkouts in other languages are identical before and after, and repeated runs give the same Kotlin graphs.
 
 ## Baseline, 2026-12-08
 

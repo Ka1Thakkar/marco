@@ -5996,11 +5996,18 @@ fn kotlin_copies_branches_and_callers() {
     let g = index_sources(&[("src/Status.kt", KOTLIN_STATUS), ("src/Order.kt", order), ("src/Other.kt", other)], &[]).unwrap();
     assert_eq!(
         kotlin_moves(&g, "Status"),
-        ["+ NEW @ create", "NEW -> PAID @ advance", "PAID -> SHIPPED @ advance", "PAID -> NEW @ undo", "NEW -> PAID @ move", "* -> CANCELLED @ move"]
+        [
+            "+ NEW @ create",
+            "NEW -> PAID @ Order.advance",
+            "PAID -> SHIPPED @ Order.advance",
+            "PAID -> NEW @ Order.undo",
+            "NEW -> PAID @ Order.move",
+            "* -> CANCELLED @ Order.move"
+        ]
     );
     let m = g.state_machines.iter().find(|m| m.domain == "domain:kotlin:Status").unwrap();
-    let paid = m.transitions.iter().find(|t| t.function.ends_with(":move") && t.to == ["PAID"]).unwrap();
-    assert_eq!(paid.guards[0].caller.as_deref(), Some("pay"), "the guard is in the function that passes the state");
+    let paid = m.transitions.iter().find(|t| t.function.ends_with(":Order.move") && t.to == ["PAID"]).unwrap();
+    assert_eq!(paid.guards[0].caller.as_deref(), Some("Order.pay"), "the guard is in the function that passes the state");
 }
 
 #[test]
@@ -6173,4 +6180,355 @@ fn kotlin_copies_put_back_are_the_new_state() {
         kotlin_moves(&g, "St"),
         ["NEW -> PAID @ Vm.load", "PAID -> SHIPPED @ Vm.load", "NEW -> PAID @ Vm.local", "PAID -> CANCELLED @ Vm.local"]
     );
+}
+
+/// The calls between Kotlin functions in a graph, as `Owner.caller -> Owner.callee`; `?` marks one that is not certain.
+fn kotlin_calls(files: &[(&str, &str)]) -> Vec<String> {
+    let g = index_sources(files, &[]).unwrap();
+    let short = |id: &str| id.splitn(3, ':').nth(2).unwrap().to_string();
+    let mut out: Vec<String> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == marco_graph::EdgeKind::Calls)
+        .map(|e| {
+            let sure = if e.provenance.confidence == marco_graph::Confidence::High { "" } else { " ?" };
+            format!("{} -> {}{sure}", short(&e.from), short(&e.to))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+const KOTLIN_ORDER: &str = "package shop.model\nenum class St { NEW, PAID, SHIPPED }\nopen class Order(var status: St, val id: Long) { fun ship() { status = St.SHIPPED }\n fun shipTo(to: String) { status = St.SHIPPED } }\nclass User { fun ship() { println() } }\n";
+
+#[test]
+fn kotlin_endpoints_lead_to_the_writes_behind_them() {
+    let web = r#"
+        package shop.web
+        import shop.orders.OrderService
+        @RestController
+        @RequestMapping("/orders")
+        class OrderController(private val service: OrderService) {
+            @PostMapping("/{id}/pay")
+            fun pay(@PathVariable id: Long) = service.pay(id)
+            @GetMapping("/{id}")
+            fun get(@PathVariable id: Long) = service.get(id)
+        }
+    "#;
+    let service = r#"
+        package shop.orders
+        import shop.model.Order
+        import shop.model.St
+        interface OrderService { fun pay(id: Long); fun get(id: Long): Order }
+        class DefaultOrderService(private val repo: OrderRepository) : OrderService {
+            override fun pay(id: Long) {
+                val order = repo.findByIdOrNull(id) ?: throw NotFound()
+                order.markPaid()
+                order.ship()
+            }
+            override fun get(id: Long) = repo.findById(id).orElseThrow()
+        }
+        interface OrderRepository : JpaRepository<Order, Long>
+        fun Order.markPaid() { status = St.PAID }
+        // Not what the controller calls.
+        class Till { fun pay(id: Long) { Order(St.NEW, id).ship() } }
+    "#;
+    let files = [("src/Order.kt", KOTLIN_ORDER), ("src/web/Web.kt", web), ("src/orders/Orders.kt", service)];
+    assert_eq!(
+        kotlin_calls(&files),
+        [
+            "DefaultOrderService.pay -> Order.markPaid",
+            "DefaultOrderService.pay -> Order.ship",
+            "OrderController.pay -> DefaultOrderService.pay",
+            "Till.pay -> Order.ship",
+        ]
+    );
+}
+
+#[test]
+fn kotlin_calls_resolve_by_the_type_of_the_receiver() {
+    let app = |body: &str| {
+        let src = format!(
+            "package shop\nimport shop.model.*\nimport arrow.core.Either\n\
+             class Err\nclass Paid : Order(St.NEW, 1) {{ fun close() {{ status = St.SHIPPED }} }}\nclass Orders(val all: List<Order>) : List<Order> by all\n\
+             data class Line(val user: User, val order: Order)\nclass Box<T>(val held: T) {{ fun open(): T = held }}\n\
+             fun load(id: Long): Either<Err, Order> = TODO()\nfun <T> read(f: (T) -> Unit) {{}}\nfun each(f: (Order, User) -> Unit) {{}}\n{body}"
+        );
+        kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &src)])
+    };
+    // Each of these calls `ship` on an order.
+    for order in [
+        "fun f(xs: List<Order>) { xs.first().ship() }",
+        "fun f(xs: List<Order>) { xs.filter { it.id > 1 }.forEach { it.ship() } }",
+        "fun f(xs: List<Order>) { for (x in xs) x.ship() }",
+        "fun f(xs: Orders) { xs.forEach { o -> o.ship() } }",
+        "fun f(xs: Map<String, Order>) { xs[\"a\"]?.ship() }",
+        "fun f() { load(1).getOrElse { return }.ship() }",
+        "fun f() { load(1).map { it.ship() } }",
+        "fun f() { load(1).fold({ println(it) }, { it.ship() }) }",
+        "fun f(line: Line) { val (_, o) = line; o.ship() }",
+        "fun f(b: Box<Order>) { b.open().ship(); }",
+        "fun f() { read<Order> { it.ship() } }",
+        "fun f() { each { o, u -> o.ship(); u.ship() } }",
+        "fun f(o: Order?) { o?.apply { ship() } }",
+        "fun f(o: Order) { with(o) { ship() } }",
+        "fun f(x: Any) { (x as Order).ship() }",
+        "fun f(x: Any) { if (x is Order && x.id > 1) x.ship() }",
+        "fun f(x: Any) { if (x !is Order) return\n x.ship() }",
+        "fun f(x: Any) { when (x) { is Order -> x.ship() } }",
+        "fun f(o: Order) { val g = o::ship }",
+        "fun f(x: Order) { if (x is Runnable) x.ship() }",
+        "fun f(xs: List<Order>) { xs.forEach { runBlocking { it.ship() } } }",
+        "fun f(all: Map<User, Order>) { for ((u, o) in all) { u.ship(); o.ship() } }",
+        "fun f(all: Map<User, Order>) { all.forEach { (u, o) -> u.ship(); o.ship() } }",
+        "fun f(all: Map<User, Order>) { all.forEach { it.value.ship() } }",
+        "fun f(o: User) { try { g() } catch (o: Order) { o.ship() } }",
+        "fun edit(block: Order.() -> Unit) {}\nfun f() { edit { ship() } }",
+        "interface Store { fun find(id: Int): Order }\nfun f(s: Store) { s.find(1).ship() }",
+        "fun pick(id: Int): User = User()\nfun pick(name: String): Order = TODO()\nfun f(name: String) { pick(name).ship() }",
+        "fun <T : Order> f(x: T) { x.ship() }",
+    ] {
+        assert_eq!(app(order), ["f -> Order.ship"], "{order}");
+    }
+    // These do not, or do not say.
+    for other in [
+        "fun f(xs: List<User>) { xs.first().ship() }",
+        "fun f(x: Any) { x.ship() }",
+        "fun f(x: Any) { if (x !is Order) x.ship() }",
+        "fun f(x: Any) { if (x is Order) println()\n x.ship() }",
+        "fun f(x: Any) { when (x) { !is Order -> x.ship() } }",
+        "fun f(xs: List<Any>, ys: List<User>) { xs.forEach { if (it !is Order) return\n ys.forEach { it.ship() } } }",
+        "fun f(o: Order) { o.ship(1, 2) }",
+        "fun f(xs: Map<Order, User>) { xs.forEach { it.ship() } }",
+        "fun f(order: Order) { val order = User()\n order.ship() }",
+        "fun f(c: Boolean) { val x = if (c) Order(St.NEW, 1) else User()\n x.ship() }",
+        "fun f(lib: Lib) { val x = lib.find() ?: Order(St.NEW, 1)\n x.ship() }",
+        "fun f(a: Any, b: Any) { var x = a\n if (x !is Order) return\n x = b\n x.ship() }",
+        "fun f(a: Any, bs: List<Any>) { var x = a\n if (x is Order) { for (b in bs) { x.ship()\n x = b } } }",
+        "class C(order: Order) { private val order: User = User()\n fun f() { order.ship() } }",
+        "fun User.ship(n: Int) {}\nfun f(u: User) { u.ship(1) }",
+    ] {
+        assert_eq!(app(other), Vec::<String>::new(), "{other}");
+    }
+}
+
+#[test]
+fn kotlin_calls_without_a_receiver_follow_scope() {
+    let a = r#"
+        package shop.a
+        import shop.model.*
+        import shop.b.shipAll
+        import shop.b.Desk.stamp
+        open class Base { fun inherited(o: Order) { o.ship() }
+            open fun over(o: Order) { o.ship() } }
+        class Service(private val payOrder: PayOrder) : Base() {
+            init { start(Order(St.NEW, 1)) }
+            private fun start(o: Order) { o.ship() }
+            override fun over(o: Order) { super.over(o) }
+            fun a(o: Order) { inherited(o) }
+            fun b(o: Order) { shipAll(o) }
+            fun c(o: Order) { payOrder(o) }
+            fun d(o: Order) { helper(o) }
+            fun e(o: Order) { fun helper(x: Order) { x.shipTo("") }; helper(o) }
+            fun f(o: Order, helper: (Order) -> Unit) { helper(o) }
+            fun g(o: Order) { make(o); stamp(o) }
+            fun h(os: List<Order>) { os.forEach(::helper) }
+            fun i(o: Order) { hidden(o) }
+            companion object { fun make(o: Order) { o.ship() } }
+        }
+        class PayOrder { operator fun invoke(o: Order) { o.ship() } }
+        fun helper(o: Order) { o.ship() }
+        fun build() = Service(PayOrder())
+    "#;
+    let b = r#"
+        package shop.b
+        import shop.model.Order
+        fun shipAll(o: Order, times: Int = 1) { o.ship() }
+        object Desk {
+            fun stamp(o: Order) { o.ship() }
+        }
+    "#;
+    let c = "package shop.a\nimport shop.model.Order\nprivate fun hidden(o: Order) { o.ship() }\n";
+    let found = kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/A.kt", a), ("src/B.kt", b), ("src/C.kt", c)]);
+    let found: Vec<&str> = found.iter().map(String::as_str).filter(|c| !c.ends_with("-> Order.ship")).collect();
+    assert_eq!(
+        found,
+        [
+            "Service.a -> Base.inherited",
+            "Service.b -> shipAll",
+            "Service.c -> PayOrder.invoke",
+            "Service.d -> helper",
+            "Service.e -> Service.e.helper",
+            "Service.e.helper -> Order.shipTo",
+            "Service.g -> Desk.stamp",
+            "Service.g -> Service.make",
+            "Service.h -> helper",
+            "Service.new Service -> Service.start",
+            "Service.over -> Base.over",
+            "build -> Service.new Service",
+        ]
+    );
+}
+
+#[test]
+fn kotlin_ktor_routes_each_have_their_own_handler() {
+    let app = r#"
+        package shop
+        import shop.model.*
+        fun Application.module(orders: Orders) { routing { route("/api") { orderRoutes(orders) } } }
+        fun Route.orderRoutes(orders: Orders) {
+            route("/orders") {
+                get { call.respond(orders.list()) }
+                post("/{id}/ship") { orders.ship(call.id()) }
+                put("/{id}") { with(cache) { get("key") { orders.ship(1) } } }
+                delete("/{id}") { val order = orders.current; order.status = St.NEW }
+            }
+        }
+        class Orders(val current: Order) { fun ship(id: Long) { current.ship() }
+            fun list() = listOf(current) }
+    "#;
+    let g = index_sources(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", app)], &[]).unwrap();
+    let leads = |from: &str, kind| -> Vec<&str> { g.edges.iter().filter(|e| e.kind == kind && e.from == from).map(|e| e.to.as_str()).collect() };
+    let served = |route: &str| leads(&format!("endpoint:http:{route}"), marco_graph::EdgeKind::Serves);
+    assert_eq!(served("POST /api/orders/:id/ship"), ["fn:src/App.kt:orderRoutes.POST /orders/:id/ship"]);
+    assert_eq!(leads("fn:src/App.kt:orderRoutes.POST /orders/:id/ship", marco_graph::EdgeKind::Calls), ["fn:src/App.kt:Orders.ship"]);
+    assert_eq!(leads(served("PUT /api/orders/:id")[0], marco_graph::EdgeKind::Calls), ["fn:src/App.kt:Orders.ship"]);
+    assert_eq!(served("GET /api/orders/key"), Vec::<&str>::new());
+    assert_eq!(leads(served("GET /api/orders")[0], marco_graph::EdgeKind::Calls), Vec::<&str>::new());
+    assert_eq!(leads(served("DELETE /api/orders/:id")[0], marco_graph::EdgeKind::Writes).len(), 1);
+}
+
+#[test]
+fn kotlin_overloads_and_overrides_follow_the_types_that_are_known() {
+    let app = |body: &str| {
+        let src = format!(
+            "package shop\nimport lib.map\nimport shop.model.*\nval reg = Order(St.NEW, 1)\nopen class Ev\nclass Refund : Ev()\n\
+             open class Hd {{\n open fun handle() {{ reg.ship() }}\n}}\nclass Aud : Hd() {{\n override fun handle() {{ reg.ship() }}\n}}\n{body}"
+        );
+        let found = kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &src)]);
+        found.into_iter().filter(|c| !c.contains("-> Order.ship")).collect::<Vec<_>>()
+    };
+    let pay = "open class P {\n fun pay(e: Ev) { reg.ship() }\n fun scale(x: Float) { reg.ship() }\n fun load(id: BigDecimal) { reg.ship() }\n}\n\
+               class Q : P() {\n fun pay(e: Refund) { reg.ship() }\n fun load(id: UUID) { reg.ship() }\n}\n";
+    let repo = "interface Repo {\n fun save(x: Int, flush: Boolean = true)\n}\nclass Db : Repo {\n override fun save(x: Int, flush: Boolean) { reg.ship() }\n}\n";
+    let bases =
+        "open class Other {\n open fun put() { reg.ship() }\n}\nclass Thing : Other()\nopen class Base1 {\n open fun put() { reg.ship() }\n}\n";
+    let sides = "interface I {\n fun go() { reg.ship() }\n}\ninterface J {\n fun go() { reg.ship() }\n}\n";
+    for (body, expected) in [
+        // A parameter does not take a wider type than its own, unless nothing else fits.
+        (format!("{pay}fun f(q: Q, e: Ev) {{ q.pay(e) }}"), vec!["f -> P.pay"]),
+        (format!("{pay}fun f(q: Q, e: Refund) {{ q.pay(e) }}"), vec!["f -> Q.pay"]),
+        ("class R {\n fun pay(e: Refund) { reg.ship() }\n}\nfun f(r: R, e: Ev) { r.pay(e) }".into(), vec!["f -> R.pay ?"]),
+        ("class R {\n fun pay(e: Refund) { reg.ship() }\n}\nfun f(r: R, e: Ev) {\n (e as Refund).apply { println() }\n r.pay(e)\n}".into(), vec!["f -> R.pay"]),
+        // Of two types of a library, the one of that name; with neither known it stays open.
+        (format!("{pay}fun f(q: Q, id: BigDecimal) {{ q.load(id) }}"), vec!["f -> P.load"]),
+        (format!("{pay}fun f(q: Q, c: Cli) {{ q.load(c.id()) }}"), vec!["f -> P.load ?", "f -> Q.load ?"]),
+        (format!("{pay}fun f(p: P) {{ p.scale(1.5f) }}"), vec!["f -> P.scale"]),
+        // An override does not repeat the default.
+        (format!("{repo}fun f(r: Repo) {{ r.save(1) }}"), vec!["f -> Db.save"]),
+        (format!("{repo}fun f(d: Db) {{ d.save(1) }}"), vec!["f -> Db.save"]),
+        // The narrower of two overloads, also where the class it extends has it.
+        (
+            "open class P {\n fun pay(e: Refund) { reg.ship() }\n}\nclass Q : P() {\n fun pay(e: Ev) { reg.ship() }\n}\nfun f(q: Q) { q.pay(Refund()) }".into(),
+            vec!["f -> P.pay"],
+        ),
+        // A class nested in the one it extends has its short name in both.
+        (
+            "abstract class Job {\n class Command\n abstract fun run(c: Command)\n}\nclass Pay : Job() {\n override fun run(c: Command) { reg.ship() }\n}\nfun f(j: Job, c: Job.Command) { j.run(c) }".into(),
+            vec!["f -> Pay.run"],
+        ),
+        // A companion's `super` is what the companion extends.
+        (
+            format!("{bases}class S : Other() {{\n companion object : Base1() {{\n override fun put() {{ super.put() }}\n }}\n}}"),
+            vec!["S.put -> Base1.put"],
+        ),
+        // What is added counts too.
+        ("fun f() { listOf(Hd()).plus(Aud()).forEach { it.handle() } }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        ("fun f(i: Int) { listOf(Hd()).getOrElse(i) { Aud() }.handle() }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        // Too many branches: the function of the class they share.
+        (
+            "open class Z {\n open fun go() { reg.ship() }\n}\nclass A : Z() {\n override fun go() { reg.ship() }\n}\nclass B : Z() {\n override fun go() { reg.ship() }\n}\n\
+             class C : Z() {\n override fun go() { reg.ship() }\n}\nclass D : Z() {\n override fun go() { reg.ship() }\n}\n\
+             fun f(x: Int) {\n val z = when (x) {\n 1 -> A()\n 2 -> B()\n 3 -> C()\n else -> D()\n }\n z.go()\n}".into(),
+            vec!["f -> Z.go ?"],
+        ),
+        // `super` is about the class around it, not the object of a lambda.
+        (
+            format!("{bases}class Child : Base1() {{\n override fun put() {{\n Thing().apply {{ super.put() }}\n }}\n}}\nfun f(c: Child) {{ c.put() }}"),
+            vec!["Child.put -> Base1.put", "f -> Child.put"],
+        ),
+        (format!("{sides}class K : I, J {{\n override fun go() {{ super<J>.go() }}\n}}"), vec!["K.go -> J.go"]),
+        // What a variable starts with is not all it can hold.
+        ("fun f() {\n val h = Hd()\n h.handle()\n}".into(), vec!["f -> Hd.handle"]),
+        ("fun f() {\n var h = Hd()\n h.handle()\n}".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        ("fun f() { mutableListOf(Hd()).forEach { it.handle() } }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        // Branches give the classes they name, not every one of the interface.
+        (
+            "interface Z {\n fun go()\n}\nclass A : Z {\n override fun go() { reg.ship() }\n}\nclass B : Z {\n override fun go() { reg.ship() }\n}\nclass C : Z {\n override fun go() { reg.ship() }\n}\nfun f(x: Boolean) {\n val z = if (x) A() else B()\n z.go()\n}".into(),
+            vec!["f -> A.go ?", "f -> B.go ?"],
+        ),
+        // The extension of the nearest type, also where a library's function of the name is imported.
+        ("fun Hd.tag() { reg.ship() }\nfun Aud.tag() { reg.ship() }\nfun f(a: Aud) { a.tag() }".into(), vec!["f -> Aud.tag"]),
+        ("fun Hd.map() { reg.ship() }\nfun f(h: Hd) { h.map() }".into(), vec!["f -> Hd.map"]),
+        // A failure is not a value.
+        ("fun f(m: Mono<Aud>) { m.doOnError { it.handle() }\n m.mapError { it.handle() } }".into(), vec![]),
+        ("fun f(m: Mono<Aud>) { m.doOnNext { it.handle() } }".into(), vec!["f -> Aud.handle"]),
+        // The only constructor takes nothing.
+        ("class Job {\n constructor() { reg.ship() }\n}\nfun f() { Job() }".into(), vec!["f -> Job.new Job"]),
+        // Two objects of one interface in a function.
+        (
+            "interface Z {\n fun go()\n}\nfun f() {\n val a = object : Z {\n override fun go() { reg.ship() }\n }\n val b = object : Z {\n override fun go() { println() }\n }\n b.go()\n}".into(),
+            vec![],
+        ),
+    ] {
+        assert_eq!(app(&body), expected, "{body}");
+    }
+}
+
+#[test]
+fn kotlin_functions_of_one_name_are_told_apart() {
+    let app = |body: &str| kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &format!("package shop\nimport shop.model.*\n{body}"))]);
+    // Only one of the functions called `go` writes, and it is not the one called.
+    let other = [
+        "class A {\n class H { fun go() { println() } }\n}\nclass B(val o: Order) {\n inner class H { fun go() { o.status = St.PAID } }\n}\nfun f(h: A.H) { h.go() }",
+        "fun User.go() { println() }\nfun Order.go() { status = St.PAID }\nfun f(u: User) { u.go() }",
+        "class C(val o: Order) { fun go() { println() }\n fun make() = object : Runnable {\n override fun go() { o.status = St.PAID }\n } }\nfun f(c: C) { c.go() }",
+        "class C(val o: Order) { fun go() { println() }\n fun make() { fun go() { o.status = St.PAID } } }\nfun f(c: C) { c.go() }",
+    ];
+    for body in other {
+        assert_eq!(app(body), Vec::<String>::new(), "{body}");
+    }
+    let go = "fun go() { Order(St.NEW, 1).status = St.PAID }\n";
+    let reg = "val reg = Order(St.NEW, 1)\nfun go() { reg.ship() }\n";
+    for (body, expected) in [
+        // No instance of the class around a companion or nested class.
+        ("class C { fun go() { reg.ship() }\n companion object {\n fun f() { go() }\n }\n}", vec!["C.f -> go"]),
+        ("class C { fun go() { reg.ship() }\n class N {\n fun f() { go() }\n }\n}", vec!["C.N.f -> go"]),
+        ("class C { fun go() { reg.ship() }\n inner class N {\n fun f() { go() }\n }\n}", vec!["C.N.f -> C.go"]),
+        // A property that is called hides the function.
+        ("class C(private val go: () -> Unit) { fun f() { go() } }", vec![]),
+        // The library's collection is `this` here.
+        ("class C { fun add(o: Order) { o.ship() }\n fun f(o: Order) = buildList { add(o) } }", vec![]),
+        // A function of an open class may be replaced; `super` names the one it replaces.
+        (
+            "open class P { open fun put(o: Order) { println() } }\nclass Q : P() { override fun put(o: Order) { super.put(o)\n o.ship() } }\nfun f(p: P, o: Order) { p.put(o) }\nfun g(o: Order) { P().put(o) }",
+            vec!["f -> Q.put ?"],
+        ),
+        // The class comes before the interface.
+        (
+            "interface I { fun put(o: Order) { println() } }\nopen class P : I { override fun put(o: Order) { o.ship() } }\nclass X : I, P()\nfun f(x: X, o: Order) { x.put(o) }",
+            vec!["f -> P.put"],
+        ),
+        // Another library's class may have the function itself.
+        ("class C : Base() { fun f() { go() } }", vec!["C.f -> go ?"]),
+        // The surest of several calls counts.
+        ("class C(val lib: Lib) { fun f() { with(lib.x()) { go() }\n go() } }", vec!["C.f -> go"]),
+    ] {
+        let found = app(&format!("{reg}{body}"));
+        let found: Vec<&str> = found.iter().map(String::as_str).filter(|c| !c.contains("-> Order.ship")).collect();
+        assert_eq!(found, expected, "{body}");
+    }
+    // An import of a library hides the function of the package.
+    let import = format!("package shop\nimport lib.go\nimport shop.model.*\n{go}fun f() {{ go() }}");
+    assert_eq!(kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &import)]), Vec::<String>::new());
 }
