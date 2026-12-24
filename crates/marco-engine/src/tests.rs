@@ -4786,6 +4786,44 @@ pub fn main() void { router.post("/finish", finish, .{}); }
     assert!(edge("src/entry.zig:finish", "src/jobs.zig:Job.close"), "`*jobs.Job` resolves through the import, among three `close` methods");
 }
 
+/// `http://localhost:8081` + an unknown path: the port still says which service
+/// is called, and the path is unknown, not `/`.
+#[test]
+fn an_unknown_path_right_after_the_port_keeps_the_service() {
+    let client = r#"
+@Service
+public class CartService {
+    private RestTemplate restTemplate;
+    @Value("${product.url}")
+    private String url;
+    public Product find(String path) { return restTemplate.getForObject(url + path, Product.class); }
+}
+"#;
+    let requests = |routes: &str| {
+        let controller = format!("@RestController\npublic class ProductController {{\n{routes}\n}}\n");
+        let g = index_sources(
+            &[
+                ("cart/pom.xml", ""),
+                ("cart/src/main/resources/application.yml", "server:\n  port: 8082\nproduct:\n  url: http://localhost:8081\n"),
+                ("cart/src/main/java/CartService.java", client),
+                ("product/pom.xml", ""),
+                ("product/src/main/resources/application.yml", "server:\n  port: 8081\n"),
+                ("product/src/main/java/ProductController.java", &controller),
+            ],
+            &[],
+        )
+        .unwrap();
+        let e = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).cloned().unwrap();
+        (e.to, e.attrs["service"].clone(), e.provenance.confidence)
+    };
+    let home = "@GetMapping(\"/\") public String home() { return \"\"; }";
+    let one = "@GetMapping(\"/{name}\") public Product one(@PathVariable String name) { return null; }";
+    let (to, service, confidence) = requests(&format!("{home}\n{one}"));
+    assert_eq!((to.as_str(), service, confidence), ("endpoint:http:GET /:name", json!("service:product"), Confidence::Medium));
+    let (to, service, _) = requests(home);
+    assert_eq!((to.as_str(), service), ("endpoint:http:GET {env:product.url}{path}", json!("service:product")));
+}
+
 #[test]
 fn spring_clients_reach_services_through_spring_configuration() {
     let compose = r#"

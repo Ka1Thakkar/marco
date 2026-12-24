@@ -623,6 +623,25 @@ Of the 11 edges counted as wrong, 7 are applications with the RabbitMQ bus libra
 
 All 19 goldens give identical reports. In the evaluation checkouts no node or existing edge changes; `uses` edges are added in four: ftgo (Kafka, Zookeeper, Zipkin), multi-framework-microservices (RabbitMQ), terrakube (Jaeger) and trigger.dev (Grafana to Prometheus).
 
+### Reverse proxies and ports on the system map, 2026-12-24
+
+nginx (`proxy_pass`) and Apache (`ProxyPass`, `ProxyPassMatch`) configuration in `*.conf` and `*.conf.template` files is now read, with `upstream` and `balancer://` groups, `set` and `Define` variables, and `${NAME}` filled from the proxy's environment. Each proxy gets a `requests` edge to every service it forwards to, listing the paths.
+
+* **Which service runs the file.** The compose service that mounts it into an nginx or Apache folder, else the service in whose folder it is if its Dockerfile builds on that server, else the only compose service running that server's image. If none does and the file forwards to a service in the workspace, the proxy becomes a service of its own, called `nginx` or `apache`, with medium-confidence links.
+* **Not linked.** `localhost` in a proxy that runs in a container, which is the container itself; an address with a variable set per request; and files under `docs`, `example*` or `sample*` folders that nothing runs.
+* **Ports.** A client URL whose unknown path follows the port with no slash (`http://localhost:11081{path}`) now keeps its port, so it reaches the service on that port. Before, the path was also taken to be `/`.
+
+On the dataset above, precision / recall / F1:
+
+| | before | after |
+| --- | --- | --- |
+| Connections | 0.96 / 0.62 / 0.75 | 0.96 / 0.63 / 0.76 |
+| between application services and databases only | 0.98 / 0.46 / 0.63 | 0.98 / 0.52 / 0.68 |
+
+Five of the 39 missing links between services are found, four by proxy rules and one by its port, and none is wrong. Three of them need a seventh name pair set by hand: marco calls the server `apache`, the ground truth `apache_server`. Without it they count as wrong. The rules were again chosen by reading this dataset's misses, so this is not an independent measurement.
+
+All 19 goldens and 23 other graphs are identical, so nothing outside the dataset confirms the new links yet. The only other proxy rule in those checkouts, trigger.dev's, forwards to a port that is published in a compose file whose name (`services-compose.yml`) marco does not read, and stays unlinked. Not read: `fastcgi_pass`, `uwsgi_pass` and `grpc_pass`, Apache `RewriteRule ... [P]`, Traefik, Caddy, HAProxy and Kubernetes ingresses.
+
 ### Kotlin: states, writes and guards, 2026-12-22
 
 Kotlin files gave endpoints and HTTP links only. Their enum classes, and sealed types named as a state (`...State`, `...Status`, `...Stage`, `...Phase`), are now state domains.

@@ -422,7 +422,11 @@ fn client_path(url: &str) -> Option<Vec<String>> {
     // `{?}` marks an unknown value; its `?` is not where a query starts.
     let url = url.replace("{?}", "{_}");
     let mut rest = url.as_str();
-    if let Some((_, after)) = rest.split_once("://") {
+    let split;
+    if let Some(i) = crate::services::unknown_after_port(rest) {
+        split = format!("/{}", &rest[i..]);
+        rest = &split;
+    } else if let Some((_, after)) = rest.split_once("://") {
         rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
     } else if let Some(after) = rest.strip_prefix("//") {
         rest = after.find('/').map(|i| &after[i..]).unwrap_or("/");
@@ -1258,7 +1262,8 @@ fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &s
     if best.iter().any(|b| b.2.endpoint != first.2.endpoint) {
         return None;
     }
-    let certain = best.iter().all(|b| b.1);
+    // An unknown value right after the port may hold more than one segment.
+    let certain = best.iter().all(|b| b.1) && crate::services::unknown_after_port(url).is_none();
     Some((first.2, certain && method != "{?}" && (host_known || !names_host(url))))
 }
 

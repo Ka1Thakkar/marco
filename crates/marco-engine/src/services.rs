@@ -13,6 +13,8 @@
 //! the value says which service is called. Nothing is run and nothing is
 //! guessed beyond what the files say.
 
+mod proxy;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
@@ -33,7 +35,8 @@ pub(crate) struct Service {
     /// The folder the service's code is in (`""` is the workspace root);
     /// `None` for a service that only runs an image.
     pub root: Option<String>,
-    /// What declared it: `compose`, `dockerfile`, `helm` or `package`.
+    /// What declared it: `compose`, `dockerfile`, `helm`, `package`, or `proxy`
+    /// for a server only its configuration file shows.
     pub source: &'static str,
     pub image: Option<String>,
     pub hosts: BTreeSet<String>,
@@ -47,6 +50,8 @@ pub(crate) struct Service {
     pub from: Option<String>,
     /// Compose services it `depends_on`, and where.
     pub depends: Vec<(String, Location)>,
+    /// Workspace files and folders compose mounts, and where in the container.
+    pub mounts: Vec<(String, String)>,
     pub at: Location,
 }
 
@@ -86,6 +91,8 @@ pub(crate) struct Services {
     /// Service → the infrastructure its build file has a client library for:
     /// the product, the library and where it is declared.
     clients: BTreeMap<usize, Vec<(&'static str, String, Location)>>,
+    /// What reverse proxies forward to other services.
+    forwards: Vec<proxy::Forward>,
 }
 
 /// Infrastructure other services run on: `config`, `registry`, `broker` or
@@ -374,6 +381,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                             props: BTreeMap::new(),
                             from: None,
                             depends: Vec::new(),
+                            mounts: Vec::new(),
                             at,
                         });
                         list.len() - 1
@@ -414,6 +422,23 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 for link in svc.get("links").map(Yaml::items).unwrap_or_default() {
                     if let Some(name) = link.str().and_then(|l| l.split(':').next()) {
                         s.depends.push((name.to_ascii_lowercase(), yaml_at(&file.rel, link)));
+                    }
+                }
+                for v in svc.get("volumes").map(Yaml::items).unwrap_or_default() {
+                    let (from, to) = match v.str() {
+                        Some(short) => {
+                            let short = config::interpolate(short, &lookup);
+                            let mut parts = short.split(':');
+                            (parts.next().map(String::from), parts.next().map(String::from))
+                        }
+                        None => {
+                            let path = |k: &str| v.get(k).and_then(Yaml::str).map(|p| config::interpolate(p, &lookup));
+                            (path("source"), path("target"))
+                        }
+                    };
+                    // A bare name (`data:/var/lib`) is a volume, not a path.
+                    if let (Some(from), Some(to)) = (from.filter(|f| f.starts_with('.')), to) {
+                        s.mounts.extend(join(base, &from).map(|from| (from, to)));
                     }
                 }
                 for p in svc.get("ports").map(Yaml::items).unwrap_or_default() {
@@ -464,6 +489,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             props: BTreeMap::new(),
             from: None,
             depends: Vec::new(),
+            mounts: Vec::new(),
             at: location(&file.rel, 1, 1),
         });
     }
@@ -517,6 +543,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                     props: BTreeMap::new(),
                     from: None,
                     depends: Vec::new(),
+                    mounts: Vec::new(),
                     at: location(&chart.rel, doc.line, doc.column),
                 });
                 list.len() - 1
@@ -565,6 +592,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 props: BTreeMap::new(),
                 from: None,
                 depends: Vec::new(),
+                mounts: Vec::new(),
                 at: location(&manifest.unwrap_or_default(), 1, 1),
             });
         }
@@ -659,6 +687,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             services.infra.entry(i).or_insert(infra);
         }
     }
+    services.proxies(files);
     services
 }
 
@@ -679,8 +708,20 @@ fn markers(url: &str) -> Vec<(usize, usize, &str, Option<&str>)> {
     out
 }
 
+/// Where an unknown value follows a URL's port with no slash between
+/// (`http://localhost:8080{path}`): the path starts there.
+pub(crate) fn unknown_after_port(url: &str) -> Option<usize> {
+    let from = url.find("://")? + 3;
+    let authority = &url[from..from + url[from..].find('/').unwrap_or(url.len() - from)];
+    let open = authority.find('{')?;
+    let (host, port) = authority[..open].rsplit_once(':')?;
+    // Fewer digits may be only the start of a port: `localhost:80{n}`.
+    (!host.is_empty() && port.len() >= 4 && port.chars().all(|c| c.is_ascii_digit())).then_some(from + open)
+}
+
 /// The host and port of a URL, lowercased.
 fn host_port(url: &str) -> Option<(String, Option<u16>)> {
+    let url = unknown_after_port(url).map_or(url, |i| &url[..i]);
     let rest = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?;
@@ -947,6 +988,7 @@ impl Services {
         }
         edges.extend(self.persists());
         edges.extend(self.uses());
+        edges.extend(self.forwarded());
         graph.edges.extend(edges);
         graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1696,6 +1738,17 @@ services:
         assert_eq!((t.service.name.as_str(), t.by_name), ("product_app", false));
         assert!(s.target("https://api.example.com/x").is_none());
         assert!(s.target("http://localhost:9999/x").is_none());
+    }
+
+    #[test]
+    fn an_unknown_value_after_a_port_starts_the_path() {
+        let host = |url| host_port(url).map(|(h, p)| format!("{h} {p:?}"));
+        assert_eq!(host("http://localhost:8081{path}").as_deref(), Some("localhost Some(8081)"));
+        assert_eq!(host("http://orders:8081{path}/x").as_deref(), Some("orders Some(8081)"));
+        // The rest of a port, or of a host.
+        assert_eq!(host("http://localhost:80{n}"), None);
+        assert_eq!(host("http://orders{path}"), None);
+        assert_eq!(host("http://{host}:8081/x"), None);
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub(crate) enum Kind {
     /// A file in a folder of `src/main/resources`, which a Spring Cloud Config
     /// server may hand to the service it is named after (`shared/orders.yml`).
     Shared,
+    /// A `*.conf`, which may be a proxy's (nginx, Apache): its text says.
+    Proxy,
 }
 
 const MANIFESTS: [&str; 11] = [
@@ -76,6 +78,9 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     }
     if lower == "dockerfile" || lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile") {
         return Some(Kind::Dockerfile);
+    }
+    if [".conf", ".conf.template", ".conf.tmpl"].iter().any(|e| lower.ends_with(e)) {
+        return Some(Kind::Proxy);
     }
     if MANIFESTS.contains(&name) {
         return Some(Kind::Manifest);
