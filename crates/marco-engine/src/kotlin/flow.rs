@@ -42,6 +42,21 @@ fn is_interface(n: Node) -> bool {
     n.kind() == "class_declaration" && children(n).iter().any(|c| c.kind() == "interface")
 }
 
+/// The values in `(a, name = b)`, each with its name if it has one.
+pub(super) fn arguments<'t>(list: Node<'t>, src: &str) -> Vec<(Option<String>, Node<'t>)> {
+    let mut args = Vec::new();
+    for a in named_children(list).into_iter().filter(|a| a.kind() == "value_argument") {
+        let parts = named_children(a);
+        let named = children(a).iter().any(|c| c.kind() == "=");
+        match (named, parts.as_slice()) {
+            (true, [key, .., value]) => args.push((Some(text(*key, src).to_string()), *value)),
+            (_, [.., value]) => args.push((None, *value)),
+            _ => {}
+        }
+    }
+    args
+}
+
 /// A call's callee name, receiver, arguments (name, value) and trailing lambda.
 pub(super) struct Call<'t> {
     pub(super) name: String,
@@ -66,18 +81,7 @@ impl<'t> Call<'t> {
             _ => return None,
         };
         let suffix = child(n, "call_suffix")?;
-        let mut args = Vec::new();
-        if let Some(list) = child(suffix, "value_arguments") {
-            for a in named_children(list).into_iter().filter(|a| a.kind() == "value_argument") {
-                let parts = named_children(a);
-                let named = children(a).iter().any(|c| c.kind() == "=");
-                match (named, parts.as_slice()) {
-                    (true, [key, .., value]) => args.push((Some(text(*key, src).to_string()), *value)),
-                    (_, [.., value]) => args.push((None, *value)),
-                    _ => {}
-                }
-            }
-        }
+        let args = child(suffix, "value_arguments").map(|list| arguments(list, src)).unwrap_or_default();
         let lambda = child(suffix, "annotated_lambda").and_then(|l| child(l, "lambda_literal"));
         Some(Call { name, receiver, args, lambda })
     }

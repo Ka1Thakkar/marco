@@ -6111,6 +6111,101 @@ fn kotlin_prior_states_end_at_the_last_change() {
 }
 
 #[test]
+fn kotlin_guards_in_other_functions_give_the_prior_state() {
+    let moves = |guard: &str, body: &str| {
+        let of = format!("{guard}\nfun f(o: Order, x: Boolean): Any {{ {body}\no.status = St.SHIPPED\nreturn o }}");
+        kotlin_order_moves(&of).into_iter().filter(|m| m.ends_with(" @ f")).collect::<Vec<_>>().join(", ")
+    };
+    let paid = "PAID -> SHIPPED @ f";
+    let any = "* -> SHIPPED @ f";
+
+    // A guard that throws, reading its argument, its receiver or the state itself.
+    let throws = "fun guard(o: Order, why: String) { if (o.status != St.PAID) throw Bad(why) }";
+    assert_eq!(moves(throws, "guard(o, \"x\")"), paid);
+    assert_eq!(moves(throws, "guard(why = \"x\", o = o)"), paid);
+    assert_eq!(moves(throws, "guard(other(), \"x\")"), any, "another object");
+    assert_eq!(moves(throws, "if (x) guard(o, \"x\")"), any, "only sometimes run");
+    assert_eq!(moves("fun Order.guard() { require(status == St.PAID) }", "o.guard()"), paid);
+    assert_eq!(moves("fun guard(s: St) { require(s == St.PAID) }", "guard(o.status)"), paid);
+    assert_eq!(moves("fun St.guard() { check(this == St.PAID) }", "o.status.guard()"), paid);
+    assert_eq!(moves("fun a(o: Order) { b(o) }\nfun b(o: Order) = require(o.status == St.PAID)", "a(o)"), paid);
+    assert_eq!(moves("fun a(o: Order) { b(o) }\nfun b(o: Order) { require(o.status == St.PAID) }", "a(o)"), paid);
+
+    // A project's own `require`, and one behind another.
+    let own = "inline fun failIf(bad: Boolean, code: Int = 1, why: () -> String) { if (bad) { throw Bad(why()) } }
+        inline fun failUnless(ok: Boolean, why: () -> String) { failIf(!ok) { why() } }";
+    assert_eq!(moves(own, "failIf(o.status != St.PAID) { \"x\" }"), paid);
+    assert_eq!(moves(own, "failUnless(o.status == St.PAID) { \"x\" }"), paid);
+    assert_eq!(moves(own, "failUnless(x) { \"x\" }"), any);
+    assert_eq!(moves("fun note(b: Boolean) { if (b) log() }", "note(o.status == St.PAID)"), any);
+
+    // A guard that returns an error value.
+    let either = r#"
+        fun Order.can(who: Int): Either<E, Unit> {
+            if (who == 3) return E.Who.left()
+            return when (status) {
+                St.PAID -> if (who == 1) E.Mine.left() else Unit.right()
+                St.NEW, St.SHIPPED, St.CANCELLED -> E.Wrong(status).left()
+            }
+        }
+        fun Order.may(who: Int): Either<E, Unit> {
+            when (status) { St.PAID -> Unit; else -> return E.Wrong(status).left() }
+            if (who == 1) { return E.Mine.left() }
+            return Unit.right()
+        }
+        fun Order.both(who: Int) = can(who).mapLeft { E.Other(it) }
+    "#;
+    for guard in ["can", "may", "both"] {
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ return it.left() }}")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("val u = o.{guard}(1).getOrElse {{ throw Bad(it) }}")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("if (o.{guard}(1).isLeft()) return 1")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("o.{guard}(1)")), any, "{guard}: the error is dropped");
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ log(it) }}")), any, "{guard}: the error is only logged");
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ return@onLeft }}")), any, "{guard}: only the lambda is left");
+    }
+    // One way through that says nothing of the state leaves it open.
+    let open = "fun Order.can(who: Int): Either<E, Unit> { if (who == 1) return Unit.right()\nreturn if (status == St.PAID) Unit.right() else E.Wrong.left() }";
+    assert_eq!(moves(open, "o.can(1).onLeft { return it.left() }"), any);
+    let unread = "fun Order.can(): Either<E, Unit> = if (status == St.PAID) Unit.right() else other()";
+    assert_eq!(moves(unread, "o.can().onLeft { return it.left() }"), any, "`other()` may be a success");
+
+    // Yes or no, with arguments.
+    let asks = "fun can(o: Order, who: Int): Boolean { if (who == 1) return false\nreturn o.status == St.PAID && who > 2 }";
+    assert_eq!(moves(asks, "if (!can(o, 1)) return 1"), paid);
+    assert_eq!(moves(asks, "if (can(o, 1)) return 1"), any, "`false` has other reasons");
+    let when = "fun Order.can(who: Int) = when (status) { St.PAID -> true; St.NEW, St.SHIPPED, St.CANCELLED -> false }";
+    assert_eq!(moves(when, "require(o.can(1))"), paid);
+    assert_eq!(moves(when, "check(!o.can(1))"), "NEW|SHIPPED|CANCELLED -> SHIPPED @ f");
+
+    // Two functions a call may mean must both say so.
+    let two = "fun guard(o: Order) { require(o.status == St.PAID) }\nfun guard(o: Order, n: Int = 1) { log() }";
+    assert_eq!(moves(two, "guard(o)"), any);
+    // A guard that changes the state says nothing of the state before.
+    let changes = "fun guard(o: Order) { require(o.status == St.PAID)\no.status = St.NEW }";
+    assert_eq!(moves(changes, "guard(o)"), any);
+    // A name bound here is not the function.
+    let local = "fun guard(o: Order) { require(o.status == St.PAID) }";
+    assert_eq!(moves(local, "val guard = { p: Order -> log(p) }\nguard(o)"), any);
+    // A guard that calls itself ends.
+    assert_eq!(moves("fun guard(o: Order) { guard(o) }", "guard(o)"), any);
+
+    // The answer an enum's entries are made with.
+    let flags = r#"
+        package shop
+        enum class Flag(private val open: Boolean, val code: Int = 1) { A(true), B(open = true, code = 2), C(false);
+            fun open() = open
+        }
+        class Door(var flag: Flag) {
+            fun open() = flag.open()
+            fun shut() { if (!open()) return
+                flag = Flag.C }
+        }
+    "#;
+    let g = index_sources(&[("src/Door.kt", flags)], &[]).unwrap();
+    assert_eq!(kotlin_moves(&g, "Flag"), ["A|B -> C @ Door.shut"]);
+}
+
+#[test]
 fn kotlin_objects_and_members_of_one_name_are_told_apart() {
     let shadowed = r#"
         fun a(order: Order, others: List<Order>) {
@@ -6130,12 +6225,15 @@ fn kotlin_objects_and_members_of_one_name_are_told_apart() {
         class Ticket { var status = St.NEW
             val startedNew = status == St.NEW
             fun isOpen(): Boolean { log(); return status == St.PAID }
+            fun isOdd(): Boolean { log(); return status == St.PAID || odd() }
             fun go() { if (startedNew) status = St.SHIPPED } }
         class Cart { var status = St.NEW
-            fun isOpen() = status == St.NEW }
-        fun f(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
+            fun isOpen() = status == St.NEW
+            fun isOdd() = status == St.NEW }
+        fun f(t: Ticket) { if (t.isOdd()) t.status = St.SHIPPED }
+        fun g(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
     "#;
-    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f"]);
+    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f", "PAID -> SHIPPED @ g"]);
 
     // A set's `add` is not the order's.
     let named = r#"
