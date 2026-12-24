@@ -279,7 +279,10 @@ export function mapDiff(base: SystemMap, head: SystemMap): SystemMap {
   const baseLinks = new Map(base.links.map((l) => [l.key, l]));
   const headLinks = new Set(head.links.map((l) => l.key));
   const callKeys = (l: MapLink) =>
-    l.calls.map((c) => `${c.endpoint.id}@${c.client.location?.file}:${c.client.location?.line}:${c.confidence}`).sort().join("|");
+    l.calls
+      // A setting is what it says, so a new value on the same line is a change.
+      .map((c) => `${c.endpoint.id}@${c.client.location?.file}:${c.client.location?.line}:${c.confidence}${c.setting ? `:${c.endpoint.name}=${c.client.name}` : ""}`)
+      .sort().join("|");
   const links: MapLink[] = [
     ...head.links.map((l) => {
       const was = baseLinks.get(l.key);

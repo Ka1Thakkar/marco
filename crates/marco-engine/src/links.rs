@@ -1243,6 +1243,10 @@ fn names_host(url: &str) -> bool {
 /// ties are left alone), and whether the fit is certain. `host_known` says the
 /// URL's host was resolved to the service the routes belong to.
 fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &str, host_known: bool) -> Option<(&'r Route, bool)> {
+    // `https://api.example.com:8443{path}`: another host, and nothing known of the path.
+    if !host_known && names_host(url) && crate::services::unknown_after_port(url).is_some() {
+        return None;
+    }
     let path = client_path(url)?;
     let mut best: Vec<(usize, bool, &Route)> = Vec::new();
     let accepts = |r: &Route| {

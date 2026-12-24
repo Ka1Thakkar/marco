@@ -27,13 +27,31 @@ impl Product {
         }
     }
 
-    /// Does an image or a path inside one belong to this server?
-    fn runs(self, text: &str) -> bool {
-        let words: &[&str] = match self {
+    /// The words a server is called by.
+    fn words(self) -> &'static [&'static str] {
+        match self {
             Product::Nginx => &["nginx", "openresty"],
             Product::Apache => &["httpd", "apache", "apache2"],
-        };
-        text.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| words.contains(&w))
+        }
+    }
+
+    /// Is this path in a container one of the server's folders (`/etc/nginx/conf.d`)?
+    fn keeps(self, path: &str) -> bool {
+        path.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| self.words().contains(&w))
+    }
+
+    /// Does an image run this server? Every other word of its name has to say
+    /// nothing: `nginx-unprivileged` is nginx, `nginx-prometheus-exporter` is not.
+    fn image(self, image: &str) -> bool {
+        const PLAIN: [&str; 14] =
+            ["unprivileged", "alpine", "slim", "stable", "mainline", "server", "proxy", "reverse", "ssl", "brotli", "php", "fpm", "php7", "php8"];
+        let image = basename(image.split('@').next().unwrap_or(image)).to_ascii_lowercase();
+        let (name, tag) = image.split_once(':').unwrap_or((&image, ""));
+        let words = |text: &str| text.split(['-', '_', '.']).map(String::from).collect::<Vec<_>>();
+        let is = |w: &String| self.words().contains(&w.as_str());
+        let named = words(name);
+        // `php:8.3-apache` runs Apache.
+        (named.iter().any(is) && named.iter().all(|w| is(w) || PLAIN.contains(&w.as_str()))) || (self == Product::Apache && words(tag).iter().any(is))
     }
 }
 
@@ -51,8 +69,25 @@ struct Rule {
 struct Rules {
     rules: Vec<Rule>,
     /// `upstream` or `balancer://` name → the addresses behind it.
-    groups: BTreeMap<String, BTreeSet<String>>,
+    groups: Groups,
 }
+
+type Groups = BTreeMap<String, BTreeSet<String>>;
+
+/// Who runs a configuration file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Runners {
+    /// These services, and whether that is certain.
+    Known(Vec<usize>, bool),
+    /// Nothing in the workspace: a server set up elsewhere.
+    Outside,
+    /// Several services could.
+    Unclear,
+}
+
+/// More than any real file has; a longer one is not worth its time.
+const MAX_RULES: usize = 1000;
+const MAX_MEMBERS: usize = 64;
 
 /// A link from the service that runs a proxy to one it forwards to.
 #[derive(Clone, Debug)]
@@ -79,6 +114,8 @@ fn nginx_directives(text: &str) -> Vec<Directive> {
     let mut out = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
+    // `""` is a word too.
+    let mut quoted = false;
     let (mut line, mut start) = (1, 1);
     let mut quote = None;
     let mut chars = text.chars().peekable();
@@ -98,7 +135,10 @@ fn nginx_directives(text: &str) -> Vec<Directive> {
             start = line;
         }
         match c {
-            '"' | '\'' if word.is_empty() => quote = Some(c),
+            '"' | '\'' if word.is_empty() => {
+                quote = Some(c);
+                quoted = true;
+            }
             '#' if word.is_empty() => while chars.next_if(|c| *c != '\n').is_some() {},
             // `${NAME}` is a variable, not a block.
             '$' if chars.peek() == Some(&'{') => {
@@ -111,8 +151,9 @@ fn nginx_directives(text: &str) -> Vec<Directive> {
                 }
             }
             c if c.is_whitespace() || matches!(c, ';' | '{' | '}') => {
-                if !word.is_empty() {
+                if !word.is_empty() || quoted {
                     words.push(std::mem::take(&mut word));
+                    quoted = false;
                 }
                 if matches!(c, ';' | '{') && !words.is_empty() {
                     out.push(Directive { words: std::mem::take(&mut words), opens: c == '{', line: start });
@@ -167,102 +208,145 @@ fn apache_directives(text: &str) -> Vec<Directive> {
     out
 }
 
-/// `text` with its variables filled in: from `set` where the file gives a
-/// variable one value, else as an `{env:NAME}` marker for `${NAME}`. A `$name`
-/// nginx fills per request stays, so an address holding one names no service.
-fn fill(text: &str, set: &BTreeMap<String, BTreeSet<String>>, depth: usize) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find('$') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 1..];
-        let braced = after.strip_prefix('{').and_then(|a| a.split_once('}'));
-        let (name, next) = match braced {
-            Some((name, next)) => (name, next),
-            None => after.split_at(after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len())),
-        };
-        match set.get(name).map(|v| v.iter().collect::<Vec<_>>()).as_deref() {
-            Some([one]) if depth < 4 => out.push_str(&fill(one, set, depth + 1)),
-            // The path the client asked for.
-            None if matches!(name, "request_uri" | "uri" | "document_uri") => out.push('/'),
-            None if braced.is_some() && config::env_name(name) => out.push_str(&format!("{{env:{name}}}")),
-            _ => out.push_str(&format!("${name}")),
-        }
-        rest = next;
+/// Variables a file sets, by the block they are set in, and their values there.
+#[derive(Default)]
+struct Variables(BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>);
+
+impl Variables {
+    fn set(&mut self, name: &str, block: usize, value: &str) {
+        self.0.entry(name.to_string()).or_default().entry(block).or_default().insert(value.to_string());
     }
-    out.push_str(rest);
-    out
+
+    /// `text` with its variables filled in, as code in `blocks` (the outermost
+    /// first) sees them: from the innermost block that sets one, when it gives
+    /// one value. `${NAME}` and `$NAME` that the file does not set become
+    /// `{env:NAME}` markers. A `$name` nginx fills per request stays, so an
+    /// address holding one names no service.
+    fn fill(&self, text: &str, blocks: &[usize]) -> String {
+        // Values may name each other, in circles or many times over.
+        self.expand(text, blocks, &mut 64, 0)
+    }
+
+    fn expand(&self, text: &str, blocks: &[usize], left: &mut usize, depth: usize) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find('$') {
+            if *left == 0 {
+                break;
+            }
+            *left -= 1;
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            let braced = after.strip_prefix('{').and_then(|a| a.split_once('}'));
+            let (name, next) = match braced {
+                Some((name, next)) => (name, next),
+                None => after.split_at(after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len())),
+            };
+            let set = self.0.get(name).and_then(|by| blocks.iter().rev().find_map(|b| by.get(b)));
+            let shell = !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            match set.map(|v| v.iter().collect::<Vec<_>>()).as_deref() {
+                Some([one]) if depth < 4 && one.len() <= 2048 => out.push_str(&self.expand(one, blocks, left, depth + 1)),
+                // The path the client asked for.
+                None if matches!(name, "request_uri" | "uri" | "document_uri") => out.push('/'),
+                None if (shell || braced.is_some()) && config::env_name(name) => out.push_str(&format!("{{env:{name}}}")),
+                _ => out.push_str(&format!("${name}")),
+            }
+            rest = next;
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// A block a directive is in: its number and its words.
+type Block<'d> = (usize, &'d [String]);
+
+/// Every directive that opens no block, with the blocks around it, the
+/// outermost first. Block 0 is the file.
+fn within<'d>(directives: &'d [Directive], mut each: impl FnMut(&'d Directive, &[usize], &[Block<'d>])) {
+    let mut ids = vec![0];
+    let mut blocks: Vec<Block> = Vec::new();
+    for (i, d) in directives.iter().enumerate() {
+        if d.words[0] == "}" {
+            if blocks.pop().is_some() {
+                ids.pop();
+            }
+        } else if d.opens {
+            blocks.push((i + 1, &d.words));
+            ids.push(i + 1);
+        } else {
+            each(d, &ids, &blocks);
+        }
+    }
 }
 
 fn nginx(text: &str) -> Rules {
     let directives = nginx_directives(text);
-    let mut set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for d in &directives {
-        if let [word, name, value] = d.words.as_slice()
+    let mut set = Variables::default();
+    within(&directives, |d, ids, _| {
+        if let ([word, name, value], Some(block)) = (d.words.as_slice(), ids.last())
             && word == "set"
         {
-            set.entry(name.trim_start_matches('$').to_string()).or_default().insert(value.clone());
+            set.set(name.trim_start_matches('$'), *block, value);
         }
-    }
+    });
     let mut out = Rules::default();
-    let mut blocks: Vec<&[String]> = Vec::new();
-    for d in &directives {
+    within(&directives, |d, ids, blocks| {
         let word = d.words[0].as_str();
-        if word == "}" {
-            blocks.pop();
-        } else if d.opens {
-            blocks.push(&d.words);
-        } else if let (Some(argument), Some(block)) = (d.words.get(1), blocks.last()) {
-            if word == "server" && block[0] == "upstream" {
-                out.groups.entry(block.get(1).cloned().unwrap_or_default().to_ascii_lowercase()).or_default().insert(fill(argument, &set, 0));
-            } else if word == "proxy_pass" {
-                // The last word: `location ~* \.php$`, `location = /health`.
-                let path = blocks.iter().rev().find(|b| b[0] == "location").and_then(|b| b.last());
-                let path = path.cloned().unwrap_or_else(|| "/".into());
-                out.rules.push(Rule { path, url: fill(argument, &set, 0), line: d.line });
+        let (Some(argument), Some((_, block))) = (d.words.get(1), blocks.last()) else { return };
+        if word == "server" && block[0] == "upstream" {
+            let members = out.groups.entry(block.get(1).cloned().unwrap_or_default().to_ascii_lowercase()).or_default();
+            // `down` takes a server out of use.
+            if !d.words.iter().any(|w| w == "down") {
+                members.insert(set.fill(argument, ids));
             }
+        } else if word == "proxy_pass" {
+            // The last word: `location ~* \.php$`, `location = /health`.
+            let path = blocks.iter().rev().find(|(_, b)| b[0] == "location").and_then(|(_, b)| b.last());
+            let path = path.cloned().unwrap_or_else(|| "/".into());
+            out.rules.push(Rule { path, url: set.fill(argument, ids), line: d.line });
         }
-    }
+    });
     out
 }
 
 fn apache(text: &str) -> Rules {
     let directives = apache_directives(text);
-    let mut set: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for d in &directives {
+    let mut set = Variables::default();
+    // `Define` holds for the whole file, wherever it is.
+    within(&directives, |d, _, _| {
         if let [word, name, value] = d.words.as_slice()
             && word.eq_ignore_ascii_case("Define")
         {
-            set.entry(name.clone()).or_default().insert(value.clone());
+            set.set(name, 0, value);
         }
-    }
+    });
     let mut out = Rules::default();
-    let mut blocks: Vec<&[String]> = Vec::new();
-    for d in &directives {
+    within(&directives, |d, ids, blocks| {
         let word = d.words[0].to_ascii_lowercase();
-        if word == "}" {
-            blocks.pop();
-        } else if d.opens {
-            blocks.push(&d.words);
-        } else if word == "balancermember" {
-            let group = blocks.iter().rev().find(|b| b[0].eq_ignore_ascii_case("Proxy")).and_then(|b| b.get(1)).and_then(|n| balancer(n));
+        if word == "balancermember" {
+            let group = blocks.iter().rev().find(|(_, b)| b[0].eq_ignore_ascii_case("Proxy")).and_then(|(_, b)| b.get(1)).and_then(|n| balancer(n));
             if let (Some(group), Some(member)) = (group, d.words.get(1)) {
-                out.groups.entry(group).or_default().insert(fill(member, &set, 0));
+                let members = out.groups.entry(group).or_default();
+                // `status=+D` takes a member out of use.
+                if !d.words.iter().any(|w| w.to_ascii_lowercase().strip_prefix("status=").is_some_and(|s| s.contains('d') && !s.contains("-d"))) {
+                    members.insert(set.fill(member, ids));
+                }
             }
         } else if word == "proxypass" || word == "proxypassmatch" {
             // Inside `<Location /x>` the path is the block's.
-            let within = blocks.iter().rev().find(|b| b[0].to_ascii_lowercase().starts_with("location")).and_then(|b| b.last());
+            let within = blocks.iter().rev().find(|(_, b)| b[0].to_ascii_lowercase().starts_with("location")).and_then(|(_, b)| b.last());
             let (path, url) = match (within, &d.words[1..]) {
                 (Some(path), [url, ..]) => (path, url),
                 (None, [path, url, ..]) => (path, url),
-                _ => continue,
+                _ => return,
             };
             // `ProxyPass /static !` keeps a path from being forwarded.
             if url != "!" {
-                out.rules.push(Rule { path: fill(path, &set, 0), url: fill(url, &set, 0), line: d.line });
+                out.rules.push(Rule { path: set.fill(path, ids), url: set.fill(url, ids), line: d.line });
             }
         }
-    }
+    });
     out
 }
 
@@ -273,24 +357,29 @@ fn balancer(url: &str) -> Option<String> {
 
 /// The rules of a configuration file and the server it is for, if it forwards anything.
 fn read(text: &str) -> Option<(Product, Rules)> {
-    let (product, rules) = if text.contains("proxy_pass") || text.contains("upstream") {
-        (Product::Nginx, nginx(text))
-    } else if text.to_ascii_lowercase().contains("proxypass") {
-        (Product::Apache, apache(text))
-    } else {
-        return None;
-    };
-    (!rules.rules.is_empty() || !rules.groups.is_empty()).then_some((product, rules))
+    let some = |r: &Rules| !r.rules.is_empty() || !r.groups.is_empty();
+    // An Apache file may well say "upstream" in a comment.
+    if text.contains("proxy_pass") || text.contains("upstream") {
+        let rules = nginx(text);
+        if some(&rules) {
+            return Some((Product::Nginx, rules));
+        }
+    }
+    text.to_ascii_lowercase().contains("proxypass").then(|| (Product::Apache, apache(text))).filter(|(_, r)| some(r))
+}
+
+/// The name an upstream or balancer would have to have for `url` to mean it.
+fn group(url: &str) -> Option<String> {
+    url.split_once("://").and_then(|(_, rest)| rest.split('/').next()).map(str::to_ascii_lowercase)
 }
 
 /// The addresses `url` stands for: those behind its upstream or balancer, else itself.
-fn addresses(url: &str, groups: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| !s.starts_with("unix:")) else { return Vec::new() };
-    let host = rest.split('/').next().unwrap_or(rest).to_ascii_lowercase();
+fn addresses(url: &str, groups: &Groups) -> Vec<String> {
+    let Some(name) = group(url).filter(|_| !url.starts_with("unix:")) else { return Vec::new() };
     let http = |member: &String| if member.contains("://") { member.clone() } else { format!("http://{member}") };
-    match groups.get(&host) {
-        Some(members) => members.iter().filter(|m| !m.starts_with("unix:")).map(http).collect(),
-        None if scheme == "balancer" => Vec::new(),
+    match groups.get(&name) {
+        Some(members) => members.iter().filter(|m| !m.starts_with("unix:")).take(MAX_MEMBERS).map(http).collect(),
+        None if url.starts_with("balancer://") => Vec::new(),
         None => vec![url.to_string()],
     }
 }
@@ -301,112 +390,144 @@ fn local(url: &str) -> bool {
 }
 
 impl Services {
-    /// Read the workspace's proxy configuration. Each file belongs to the
-    /// services that run it: the compose services mounting it into an nginx or
-    /// Apache folder, else the service whose Dockerfile, in whose folder it is,
-    /// builds on that server, else the one service running that server's image.
-    /// Files nothing in the workspace runs are for a server set up elsewhere,
-    /// which gets a service of its own when it forwards to one of the others.
+    /// Read the workspace's proxy configuration. Files nothing in the workspace
+    /// runs are for a server set up elsewhere, which gets a service of its own
+    /// when it forwards to one of the others.
     pub(super) fn proxies(&mut self, files: &[ConfigFile]) {
-        // (file, product, rules, the services that run it)
-        let mut found: Vec<(&ConfigFile, Product, Rules, Vec<usize>)> = Vec::new();
+        let bases: BTreeMap<&str, Vec<&str>> =
+            files.iter().filter(|f| config::kind(&f.rel) == Some(Kind::Dockerfile)).map(|f| (f.rel.as_str(), bases(&f.text).collect())).collect();
+        let mut found: Vec<(&ConfigFile, Product, Rules, Runners)> = Vec::new();
         for f in files.iter().filter(|f| config::kind(&f.rel) == Some(Kind::Proxy)) {
-            if let Some((product, rules)) = read(&f.text) {
-                found.push((f, product, rules, self.running(product, &f.rel, files)));
+            let Some((product, rules)) = read(&f.text) else { continue };
+            let by = self.running(product, f, &bases);
+            let sample = f.rel.to_ascii_lowercase().split('/').any(|p| p.starts_with("example") || p.starts_with("sample") || p == "docs");
+            if by != Runners::Unclear && !(by == Runners::Outside && sample) {
+                found.push((f, product, rules, by));
+            }
+        }
+        // An upstream may be in another file of the same server. Which files a
+        // server set up elsewhere reads is unknown: those of one folder.
+        let server = |f: &ConfigFile, product: Product, by: &Runners| {
+            let folder = if *by == Runners::Outside { config::dir(&f.rel).to_string() } else { String::new() };
+            (product, by.clone(), folder)
+        };
+        let mut shared: BTreeMap<_, Groups> = BTreeMap::new();
+        for (f, product, rules, by) in &found {
+            let groups = shared.entry(server(f, *product, by)).or_default();
+            for (name, members) in &rules.groups {
+                groups.entry(name.clone()).or_default().extend(members.iter().cloned());
             }
         }
         let mut forwards = Vec::new();
         let mut outside: BTreeMap<Product, Vec<Forward>> = BTreeMap::new();
         for (f, product, rules, by) in &found {
-            // An upstream may be in another file of the same server.
-            let mut groups = rules.groups.clone();
-            for (_, p, other, others) in &found {
-                if p == product && others == by {
-                    for (name, members) in &other.groups {
-                        if !rules.groups.contains_key(name) {
-                            groups.entry(name.clone()).or_default().extend(members.iter().cloned());
-                        }
-                    }
-                }
-            }
-            let sample = f.rel.to_ascii_lowercase().split('/').any(|p| p.starts_with("example") || p.starts_with("sample") || p == "docs");
-            let runners: Vec<Option<usize>> = match by.as_slice() {
-                [] if sample => continue,
-                [] => vec![None],
-                some => some.iter().copied().map(Some).collect(),
+            let others = &shared[&server(f, *product, by)];
+            let (runners, certain) = match by {
+                Runners::Known(some, certain) => (some.iter().copied().map(Some).collect(), *certain),
+                _ => (vec![None], false),
             };
-            for rule in &rules.rules {
+            for rule in rules.rules.iter().take(MAX_RULES) {
+                // The file's own upstream before one of the same name elsewhere.
+                let own = group(&rule.url).is_some_and(|g| rules.groups.contains_key(&g));
+                let behind = addresses(&rule.url, if own { &rules.groups } else { others });
                 for from in &runners {
                     let env: Vec<&Service> = from.iter().map(|&i| &self.list[i]).collect();
-                    for address in addresses(&rule.url, &groups) {
-                        for x in self.expand_in(&env, &address) {
-                            // Inside a container `localhost` is the container.
-                            if from.is_some() && local(&x.url) {
-                                continue;
-                            }
-                            let Some(target) = self.target(&x.url) else { continue };
-                            let Some(to) = self.list.iter().position(|s| std::ptr::eq(s, target.service)) else { continue };
-                            let forward = Forward {
-                                from: from.unwrap_or(self.list.len()),
-                                to,
-                                path: rule.path.clone(),
-                                url: redact(&x.url),
-                                at: location(&f.rel, rule.line, 1),
-                                sure: from.is_some() && target.by_name,
-                            };
-                            match from {
-                                Some(from) if *from == to => {}
-                                Some(_) => forwards.push(forward),
-                                None => outside.entry(*product).or_default().push(forward),
-                            }
+                    for x in behind.iter().flat_map(|a| self.expand_in(&env, a)) {
+                        // Inside a container `localhost` is the container.
+                        if from.is_some_and(|i| !self.list[i].host_network) && local(&x.url) {
+                            continue;
+                        }
+                        let Some((to, named)) = self.reached(*from, &x.url).filter(|(to, _)| Some(*to) != *from) else { continue };
+                        // The place of a server set up elsewhere is set once it has one.
+                        let forward = Forward {
+                            from: from.unwrap_or_default(),
+                            to,
+                            path: rule.path.clone(),
+                            url: redact(&x.url),
+                            at: location(&f.rel, rule.line, 1),
+                            sure: certain && named,
+                        };
+                        match from {
+                            Some(_) => forwards.push(forward),
+                            None => outside.entry(*product).or_default().push(forward),
                         }
                     }
                 }
             }
         }
-        for (product, mut found) in outside {
+        for (product, found) in outside {
             // A service of that name that does not run the file: which server reads it is unknown.
             if self.list.iter().any(|s| s.name.eq_ignore_ascii_case(product.name())) {
                 continue;
             }
             let from = self.list.len();
-            found.iter_mut().for_each(|f| f.from = from);
-            self.list.push(Service {
-                name: product.name().into(),
-                root: None,
-                source: "proxy",
-                image: None,
-                hosts: BTreeSet::new(),
-                ports: BTreeSet::new(),
-                env: BTreeMap::new(),
-                props: BTreeMap::new(),
-                from: None,
-                depends: Vec::new(),
-                mounts: Vec::new(),
-                at: location(&found[0].at.file, 1, 1),
-            });
-            forwards.extend(found);
+            self.list.push(Service::new(product.name().into(), "proxy", location(&found[0].at.file, 1, 1)));
+            forwards.extend(found.into_iter().map(|f| Forward { from, ..f }));
         }
         self.forwards = forwards;
     }
 
-    /// The services that run a server of this product with the file `rel`.
-    fn running(&self, product: Product, rel: &str, files: &[ConfigFile]) -> Vec<usize> {
-        let holds = |folder: &str| rel == folder || rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'));
-        let some = |f: &dyn Fn(&Service) -> bool| -> Vec<usize> { (0..self.list.len()).filter(|&i| f(&self.list[i])).collect() };
-        let mounted = some(&|s| s.mounts.iter().any(|(from, to)| !from.is_empty() && holds(from) && product.runs(to)));
-        if !mounted.is_empty() {
-            return mounted;
-        }
-        if let Some(i) = self.owner(rel) {
-            let mut dockerfiles = files.iter().filter(|f| config::kind(&f.rel) == Some(Kind::Dockerfile) && self.owner(&f.rel) == Some(i));
-            // Any stage: a frontend is built with Node, then served by nginx.
-            if dockerfiles.any(|f| bases(&f.text).any(|image| product.runs(basename(image)))) {
-                return vec![i];
+    /// The service an address reaches from the one at `from`, and whether its
+    /// name says so there. A name in compose is first one of the same project's.
+    fn reached(&self, from: Option<usize>, url: &str) -> Option<(usize, bool)> {
+        let project = from.map(|i| &self.list[i]).filter(|s| s.source == "compose").map(|s| config::dir(&s.at.file));
+        if let (Some(project), Some((host, _))) = (project, super::host_port(url)) {
+            let of = |s: &Service| s.source == "compose" && config::dir(&s.at.file) == project;
+            let mut near = (0..self.list.len()).filter(|&i| of(&self.list[i]) && self.list[i].hosts.contains(&host));
+            match (near.next(), near.next()) {
+                (Some(one), None) => return Some((one, true)),
+                (Some(_), Some(_)) => return None,
+                _ => {}
             }
         }
-        let images = some(&|s| s.image.as_deref().is_some_and(|i| product.runs(basename(i))));
-        if images.len() == 1 { images } else { Vec::new() }
+        let target = self.target(url)?;
+        let to = self.list.iter().position(|s| std::ptr::eq(s, target.service))?;
+        // Another project's service is only reached over a network they share.
+        let apart = project.is_some_and(|p| self.list[to].source == "compose" && config::dir(&self.list[to].at.file) != p);
+        Some((to, target.by_name && !apart))
+    }
+
+    /// Who runs a server of this product with the file `f`: the compose services
+    /// that mount it into the server's folder, else the service around it whose
+    /// Dockerfile builds on the server, else the one compose service of the
+    /// project that runs the server's image and does not say which file it reads.
+    fn running(&self, product: Product, f: &ConfigFile, bases: &BTreeMap<&str, Vec<&str>>) -> Runners {
+        let holds = |folder: &str| folder.is_empty() || f.rel == folder || f.rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'));
+        let some = |f: &dyn Fn(&Service) -> bool| -> Vec<usize> { (0..self.list.len()).filter(|&i| f(&self.list[i])).collect() };
+        // Any stage: a frontend is built with Node, then served by nginx.
+        let built = |s: &Service| s.dockerfiles.iter().filter_map(|d| bases.get(d.as_str())).flatten().any(|image| product.image(image));
+        let is = |s: &Service| s.image.as_deref().is_some_and(|i| product.image(i)) || built(s);
+
+        let mounted = some(&|s| s.mounts.iter().any(|(from, to)| !from.is_empty() && holds(from) && product.keeps(to)));
+        // A helper (`certbot`) may mount the server's folder beside the server itself.
+        let servers: Vec<usize> = mounted.iter().copied().filter(|&i| is(&self.list[i])).collect();
+        match (servers.is_empty(), mounted.len()) {
+            (false, _) => return Runners::Known(servers, true),
+            (true, 1) => return Runners::Known(mounted, false),
+            (true, 0) => {}
+            _ => return Runners::Unclear,
+        }
+
+        let mut around = some(&|s| s.owns(&f.rel).is_some() && built(s));
+        let depth = around.iter().filter_map(|&i| self.list[i].owns(&f.rel)).max();
+        around.retain(|&i| self.list[i].owns(&f.rel) == depth);
+        if around.len() > 1 {
+            // Several built from one folder: the one whose Dockerfile is beside the file.
+            around.retain(|&i| self.list[i].dockerfiles.iter().any(|d| config::dir(d) == config::dir(&f.rel)));
+        }
+        match around.as_slice() {
+            [] if depth.is_some() => return Runners::Unclear,
+            [] => {}
+            [_] => return Runners::Known(around, true),
+            _ => return Runners::Unclear,
+        }
+
+        let images = some(&|s| {
+            s.image.as_deref().is_some_and(|i| product.image(i))
+                && holds(config::dir(&s.at.file))
+                && !s.mounts.iter().any(|(_, to)| product.keeps(to) && !to.contains("html"))
+        });
+        if images.len() == 1 { Runners::Known(images, false) } else { Runners::Outside }
     }
 
     /// `requests` edges from each proxy to the services it forwards to, one per
@@ -423,7 +544,7 @@ impl Services {
             .into_iter()
             .map(|((from, to), rules)| {
                 let (from, to) = (self.list[from].id(), self.list[to].id());
-                let sure = rules.iter().any(|r| r.sure);
+                let sure = rules.iter().all(|r| r.sure);
                 let config = |r: &&Forward| json!({"variable": r.path, "value": r.url, "file": r.at.file, "line": r.at.line});
                 Edge {
                     id: format!("requests:{from}->{to}"),
@@ -441,7 +562,7 @@ impl Services {
                         reason: Some(if sure {
                             "the proxy's configuration forwards to the service's host".into()
                         } else {
-                            "a proxy configuration forwards to it, matched by port or not tied to a service that runs it".into()
+                            "a proxy configuration forwards to it, but which service runs it, or which one the address is, is not certain".into()
                         }),
                     },
                     from,
@@ -590,7 +711,7 @@ ProxyPass / balancer://pool/
         let conf = "location / { proxy_pass http://api; }";
         assert!(forwards(&[("compose.yml", compose), ("ops/site.conf", conf)]).is_empty());
         let one = "services:\n  edge: { image: nginx }\n  api: { build: ./api }\n";
-        assert_eq!(forwards(&[("compose.yml", one), ("ops/site.conf", conf)]), ["edge -> api / http://api 1 high"]);
+        assert_eq!(forwards(&[("compose.yml", one), ("ops/site.conf", conf)]), ["edge -> api / http://api 1 medium"]);
         // Nor does one that forwards outside the workspace make a service.
         let out = [("compose.yml", "services:\n  api: { build: ./api }\n"), ("ops/site.conf", "location / { proxy_pass http://example.com; }")];
         let files: Vec<ConfigFile> = out.iter().map(|(rel, text)| ConfigFile { rel: rel.to_string(), text: text.to_string() }).collect();
@@ -606,5 +727,91 @@ ProxyPass / balancer://pool/
             nginx(&whole[end..]);
             apache(&whole[end..]);
         }
+    }
+
+    #[test]
+    fn values_that_name_each_other_end() {
+        let conf = |set: &str| format!("server {{ {set} location / {{ proxy_pass http://$a; }} }}");
+        let many = |n: &str| format!("\"{}\"", format!("${n}").repeat(300));
+        let circle = conf(&format!("set $a {};", many("a")));
+        let chain = conf(&format!("set $a {}; set $b {}; set $c {}; set $d \"\";", many("b"), many("c"), many("d")));
+        for text in [circle, chain] {
+            assert!(forwards(&[("compose.yml", COMPOSE), ("deploy/nginx/site.conf", &text)]).is_empty());
+        }
+    }
+
+    #[test]
+    fn variables_hold_in_the_block_that_sets_them() {
+        let conf = r#"
+map $host $up { default api:8000; }
+server { set $up auth; location /a { proxy_pass http://$up; } location /c { set $up api; proxy_pass http://$up; } }
+server { set $path ""; location /b { proxy_pass http://$up; } location /d { proxy_pass http://$API_HOST:8000$path; } }
+upstream old { server auth down; }
+server { location /e { proxy_pass http://old; } }
+"#;
+        let want = ["web -> api /c http://api 3 high", "web -> api /d http://api:8000 4 high", "web -> auth /a http://auth 3 high"];
+        assert_eq!(forwards(&[("compose.yml", COMPOSE), ("deploy/nginx/site.conf", conf)]), want);
+    }
+
+    #[test]
+    fn a_name_is_one_of_the_proxys_own_compose_project() {
+        let a = "services:\n  api: { build: ./api }\n  only: { build: ./only }\n";
+        let b = "services:\n  web: { image: nginx, volumes: ['./n.conf:/etc/nginx/nginx.conf'] }\n  api: { build: ./api }\n";
+        let conf = "location / { proxy_pass http://api:80; }\nlocation /o { proxy_pass http://only; }";
+        let got = forwards(&[("a/compose.yml", a), ("b/compose.yml", b), ("b/n.conf", &format!("server {{ {conf} }}"))]);
+        assert_eq!(got, ["web -> only /o http://only 2 medium", "web -> b/api / http://api:80 1 high"]);
+    }
+
+    #[test]
+    fn a_shared_build_folder_leaves_each_service_its_dockerfile() {
+        let service = |name: &str, file: &str| format!("  {name}: {{ build: {{ context: ., dockerfile: {file} }} }}\n");
+        let (nginx, api) = (service("nginx", "nginx/Dockerfile"), service("api", "Dockerfile"));
+        let web = "  web: { build: ./web }\n";
+        for order in [[&nginx, &api], [&api, &nginx]] {
+            let compose = format!("services:\n{}{}{web}", order[0], order[1]);
+            let files = [
+                ("compose.yml", compose.as_str()),
+                ("Dockerfile", "FROM python"),
+                ("nginx/Dockerfile", "FROM nginx:1"),
+                ("nginx/site.conf", "location / { proxy_pass http://web; }"),
+            ];
+            assert_eq!(forwards(&files), ["nginx -> web / http://web 1 high"]);
+        }
+    }
+
+    #[test]
+    fn helpers_and_servers_with_files_of_their_own_are_not_the_proxy() {
+        let conf = "location / { proxy_pass http://api; }";
+        let compose = |more: &str| format!("services:\n  api: {{ build: ./api }}\n{more}");
+        let run = |more: &str| forwards(&[("compose.yml", &compose(more)), ("ops/site.conf", conf)]);
+        let mount = "volumes: ['./ops:/etc/nginx/conf.d']";
+        assert_eq!(run("  metrics: { image: nginx/nginx-prometheus-exporter }\n"), ["nginx -> api / http://api 1 medium"]);
+        assert_eq!(
+            run(&format!("  certbot: {{ image: certbot/certbot, {mount} }}\n  web: {{ image: nginx, {mount} }}\n")),
+            ["web -> api / http://api 1 high"]
+        );
+        let own = "  static: { image: nginx, volumes: ['./static.conf:/etc/nginx/nginx.conf'] }\n";
+        assert_eq!(run(own), ["nginx -> api / http://api 1 medium"]);
+        // `${PWD}` is the project's folder; with the host's network `localhost` is the host.
+        assert_eq!(run("  web: { image: acme/edge, volumes: ['${PWD}/ops:/etc/nginx/conf.d'] }\n"), ["web -> api / http://api 1 medium"]);
+        let host =
+            "  web: { image: nginx, network_mode: host, volumes: ['./n.conf:/etc/nginx/nginx.conf'] }\n  shop: { build: ./shop, ports: ['81:80'] }\n";
+        let got = forwards(&[("compose.yml", &compose(host)), ("n.conf", "location / { proxy_pass http://localhost:81; }")]);
+        assert_eq!(got, ["web -> shop / http://localhost:81 1 medium"]);
+    }
+
+    #[test]
+    fn files_no_service_runs_share_upstreams_only_in_one_folder() {
+        let compose = ("compose.yml", "services:\n  api: { build: ./api }\n");
+        let (pass, upstream) = ("location / { proxy_pass http://backend; }", "upstream backend { server api; }");
+        assert!(forwards(&[compose, ("edge/a.conf", pass), ("old/b.conf", upstream), ("docs/c.conf", upstream)]).is_empty());
+        assert_eq!(forwards(&[compose, ("edge/a.conf", pass), ("edge/b.conf", upstream)]), ["nginx -> api / http://api 1 medium"]);
+    }
+
+    #[test]
+    fn an_apache_file_may_talk_about_upstreams() {
+        let conf = "# forward to the upstream API, like proxy_pass\nProxyPass / http://api/\n";
+        let compose = "services:\n  web: { image: 'php:8.3-apache', volumes: ['./w.conf:/etc/apache2/w.conf'] }\n  api: { build: ./api }\n";
+        assert_eq!(forwards(&[("compose.yml", compose), ("w.conf", conf)]), ["web -> api / http://api/ 2 high"]);
     }
 }

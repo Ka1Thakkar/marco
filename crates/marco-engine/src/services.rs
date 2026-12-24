@@ -52,10 +52,33 @@ pub(crate) struct Service {
     pub depends: Vec<(String, Location)>,
     /// Workspace files and folders compose mounts, and where in the container.
     pub mounts: Vec<(String, String)>,
+    /// The Dockerfiles it is built from.
+    pub dockerfiles: Vec<String>,
+    /// Does it share the host's network (`network_mode: host`)?
+    pub host_network: bool,
     pub at: Location,
 }
 
 impl Service {
+    fn new(name: String, source: &'static str, at: Location) -> Service {
+        Service {
+            name,
+            root: None,
+            source,
+            image: None,
+            hosts: BTreeSet::new(),
+            ports: BTreeSet::new(),
+            env: BTreeMap::new(),
+            props: BTreeMap::new(),
+            from: None,
+            depends: Vec::new(),
+            mounts: Vec::new(),
+            dockerfiles: Vec::new(),
+            host_network: false,
+            at,
+        }
+    }
+
     pub fn id(&self) -> String {
         format!("service:{}", self.name)
     }
@@ -323,9 +346,11 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
     for (i, root) in &joined {
         let Some(folder) = list.iter().position(|s| of_folder(s, root)) else { continue };
         let (hosts, env) = (list[folder].hosts.clone(), list[folder].env.clone());
+        let dockerfiles = list[folder].dockerfiles.clone();
         let s = &mut list[*i];
         s.root = Some(root.clone());
         s.hosts.extend(hosts);
+        s.dockerfiles.extend(dockerfiles);
         for (key, settings) in env {
             for setting in settings {
                 s.set(&key, setting.value, setting.at);
@@ -359,9 +384,11 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 let build = svc.get("build");
                 let context = build.and_then(|b| b.str().or_else(|| b.get("context").and_then(Yaml::str)));
                 let root = context.and_then(|c| join(base, &config::interpolate(c, &lookup)));
+                let mut own = None;
                 if let Some(r) = &root {
                     let dockerfile = build.and_then(|b| b.get("dockerfile")).and_then(Yaml::str).unwrap_or("Dockerfile");
-                    built.extend(join(r, dockerfile));
+                    own = join(r, dockerfile);
+                    built.extend(own.clone());
                 }
                 let at = location(&file.rel, svc.line, svc.column);
                 let existing = list.iter().position(|s| s.source == "compose" && s.hosts.contains(&key.to_ascii_lowercase()));
@@ -370,24 +397,13 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                     other => {
                         // The same name in another compose project: qualify it with that project's folder.
                         let name = if other.is_some() { format!("{}/{key}", basename(base)) } else { key.clone() };
-                        list.push(Service {
-                            name,
-                            root: None,
-                            source: "compose",
-                            image: None,
-                            hosts: BTreeSet::new(),
-                            ports: BTreeSet::new(),
-                            env: BTreeMap::new(),
-                            props: BTreeMap::new(),
-                            from: None,
-                            depends: Vec::new(),
-                            mounts: Vec::new(),
-                            at,
-                        });
+                        list.push(Service::new(name, "compose", at));
                         list.len() - 1
                     }
                 };
                 let s = &mut list[i];
+                s.dockerfiles.extend(own);
+                s.host_network |= svc.get("network_mode").and_then(Yaml::str) == Some("host");
                 if s.root.is_none() {
                     s.root = root;
                 }
@@ -424,15 +440,17 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                         s.depends.push((name.to_ascii_lowercase(), yaml_at(&file.rel, link)));
                     }
                 }
+                // Compose runs in the project's folder.
+                let folder = |k: &str| if k == "PWD" { Some(".".to_string()) } else { lookup(k) };
                 for v in svc.get("volumes").map(Yaml::items).unwrap_or_default() {
                     let (from, to) = match v.str() {
                         Some(short) => {
-                            let short = config::interpolate(short, &lookup);
+                            let short = config::interpolate(short, &folder);
                             let mut parts = short.split(':');
                             (parts.next().map(String::from), parts.next().map(String::from))
                         }
                         None => {
-                            let path = |k: &str| v.get(k).and_then(Yaml::str).map(|p| config::interpolate(p, &lookup));
+                            let path = |k: &str| v.get(k).and_then(Yaml::str).map(|p| config::interpolate(p, &folder));
                             (path("source"), path("target"))
                         }
                     };
@@ -474,23 +492,23 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     let builds: BTreeSet<&str> = of_kind(Kind::Manifest).filter(|f| config::jvm_build(&f.rel)).map(|f| dir(&f.rel)).collect();
     for file in of_kind(Kind::Dockerfile) {
         let Some(root) = packaged(dir(&file.rel), &modules, &builds) else { continue };
-        if built.contains(&file.rel) || list.iter().any(|s| s.root.as_deref().is_some_and(|r| r == root || r == dir(&file.rel))) {
+        if built.contains(&file.rel) {
+            continue;
+        }
+        let beside: Vec<usize> = (0..list.len()).filter(|&i| list[i].root.as_deref().is_some_and(|r| r == root || r == dir(&file.rel))).collect();
+        if !beside.is_empty() {
+            // `Dockerfile.prod` beside the one compose builds, when the folder is one service's.
+            if let [one] = beside.as_slice() {
+                list[*one].dockerfiles.push(file.rel.clone());
+            }
             continue;
         }
         let name = if root.is_empty() { "app".to_string() } else { basename(&root).to_string() };
         list.push(Service {
             hosts: BTreeSet::from([name.to_ascii_lowercase()]),
-            name,
             root: Some(root),
-            source: "dockerfile",
-            image: None,
-            ports: BTreeSet::new(),
-            env: BTreeMap::new(),
-            props: BTreeMap::new(),
-            from: None,
-            depends: Vec::new(),
-            mounts: Vec::new(),
-            at: location(&file.rel, 1, 1),
+            dockerfiles: vec![file.rel.clone()],
+            ..Service::new(name, "dockerfile", location(&file.rel, 1, 1))
         });
     }
 
@@ -532,20 +550,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         let i = match list.iter().position(|s| s.root.is_some() && matches(s)) {
             Some(i) => i,
             None => {
-                list.push(Service {
-                    name: name.clone(),
-                    root: None,
-                    source: "helm",
-                    image: None,
-                    hosts: BTreeSet::new(),
-                    ports: BTreeSet::new(),
-                    env: BTreeMap::new(),
-                    props: BTreeMap::new(),
-                    from: None,
-                    depends: Vec::new(),
-                    mounts: Vec::new(),
-                    at: location(&chart.rel, doc.line, doc.column),
-                });
+                list.push(Service::new(name.clone(), "helm", location(&chart.rel, doc.line, doc.column)));
                 list.len() - 1
             }
         };
@@ -583,17 +588,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             let manifest = files.iter().find(|f| config::kind(&f.rel) == Some(Kind::Manifest) && dir(&f.rel) == root).map(|f| f.rel.clone());
             list.push(Service {
                 hosts: BTreeSet::from([name.to_ascii_lowercase()]),
-                name,
                 root: Some(root),
-                source: "package",
-                image: None,
-                ports: BTreeSet::new(),
-                env: BTreeMap::new(),
-                props: BTreeMap::new(),
-                from: None,
-                depends: Vec::new(),
-                mounts: Vec::new(),
-                at: location(&manifest.unwrap_or_default(), 1, 1),
+                ..Service::new(name, "package", location(&manifest.unwrap_or_default(), 1, 1))
             });
         }
     }

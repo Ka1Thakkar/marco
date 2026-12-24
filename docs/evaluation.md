@@ -627,8 +627,9 @@ All 19 goldens give identical reports. In the evaluation checkouts no node or ex
 
 nginx (`proxy_pass`) and Apache (`ProxyPass`, `ProxyPassMatch`) configuration in `*.conf` and `*.conf.template` files is now read, with `upstream` and `balancer://` groups, `set` and `Define` variables, and `${NAME}` filled from the proxy's environment. Each proxy gets a `requests` edge to every service it forwards to, listing the paths.
 
-* **Which service runs the file.** The compose service that mounts it into an nginx or Apache folder, else the service in whose folder it is if its Dockerfile builds on that server, else the only compose service running that server's image. If none does and the file forwards to a service in the workspace, the proxy becomes a service of its own, called `nginx` or `apache`, with medium-confidence links.
-* **Not linked.** `localhost` in a proxy that runs in a container, which is the container itself; an address with a variable set per request; and files under `docs`, `example*` or `sample*` folders that nothing runs.
+* **Which service runs the file.** The compose service that mounts it into an nginx or Apache folder and runs that server, else the service around it whose own Dockerfile builds on the server: high confidence. Else the only compose service of the project that runs the server's image and mounts no configuration: medium. If none does and the file forwards to a service in the workspace, the proxy becomes a service of its own, called `nginx` or `apache`, with medium-confidence links. If several could, nothing is linked.
+* **Which service an address is.** One of the proxy's own compose project first; one of another project is medium confidence. So is a match by port.
+* **Not linked.** `localhost` in a proxy that runs in a container without the host's network, which is the container itself; an address with a variable set per request; upstream servers marked `down`; and files under `docs`, `example*` or `sample*` folders that no service runs.
 * **Ports.** A client URL whose unknown path follows the port with no slash (`http://localhost:11081{path}`) now keeps its port, so it reaches the service on that port. Before, the path was also taken to be `/`.
 
 On the dataset above, precision / recall / F1:
