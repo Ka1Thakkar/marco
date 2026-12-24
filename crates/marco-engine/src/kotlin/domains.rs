@@ -16,13 +16,13 @@
 //! may sit behind a property or function of the class (`if (!order.isOpen) return`),
 //! and a state passed to a function is read from the calls that pass it. A test
 //! kept in a function that throws or returns an error is read in `guards.rs`.
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
-use super::calls::Calls;
+use super::calls::{Calls, Whose};
 use super::flow::{CLASSES, Call, annotations, arguments, child, name_of};
 use super::scope::{
     Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, is_type, last, member, parameters, path, private, referred,
@@ -217,7 +217,7 @@ struct Reader<'t> {
     /// What was already read from functions that test a state.
     asked: RefCell<HashMap<Asked, Option<States>>>,
     /// Which function a call is of.
-    resolver: Calls<'t>,
+    resolver: OnceCell<Calls<'t>>,
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
@@ -238,7 +238,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         declared: Vec::new(),
         domains: Vec::new(),
         asked: RefCell::default(),
-        resolver: Calls::new(files),
+        resolver: OnceCell::new(),
     };
     let ids = r.declare();
     if r.domains.is_empty() {
@@ -1127,7 +1127,7 @@ impl<'t> Reader<'t> {
         }
         let src = self.src(fi);
         let file = &self.code.files[fi];
-        let of = |fi, held: &Held| Of { fi, domain: d, object: held.object.clone(), value: None, hops: 0 };
+        let of = |fi, held: &Held| Of { fi, domain: d, object: held.object.clone(), value: None, hops: 0, choices: 0 };
         let here = of(fi, &t.held);
         let fresh = t.made.is_some_and(|from| !self.touched(&here, from, t.site.start_byte()));
         // Values given under different prior states are different transitions.
@@ -1356,7 +1356,14 @@ impl<'t> Reader<'t> {
         let owners = self.owners.get(of.domain)?;
         let mut all = States::new();
         let mut any = false;
-        for m in self.members.get(name)?.iter().filter(|m| m.called == (at.kind() == "call_expression")) {
+        // A property of the class around an inner one is not of the inner one's object.
+        let own = on.is_none().then(|| match self.receiver(of.fi, at) {
+            Some(r) => self.type_of(of.fi, r, 0),
+            None => self.this_type(of.fi, at),
+        });
+        let own = own.flatten();
+        let theirs = |m: &Member| own.as_ref().is_some_and(|t| !self.related(t, name_of(m.class, self.src(m.fi))));
+        for m in self.members.get(name)?.iter().filter(|m| m.called == (at.kind() == "call_expression") && !theirs(m)) {
             let key = (m.fi, m.class.id());
             let mine = if itself { self.declared[of.domain] == key } else { owners.contains_key(&key) };
             if !mine {
@@ -1376,7 +1383,7 @@ impl<'t> Reader<'t> {
             }
             let this = Some("this".to_string());
             let (object, value) = if itself { (None, this) } else { (this, None) };
-            let of = Of { fi: m.fi, domain: of.domain, object, value, hops: of.hops };
+            let of = Of { fi: m.fi, domain: of.domain, object, value, hops: of.hops, choices: of.choices };
             let said = match m.expression {
                 Some(e) => self.implied(&of, e, truth, depth + 1),
                 // A function or getter whose answer is not read may give anything.
@@ -1594,7 +1601,7 @@ impl<'t> Reader<'t> {
             "call_expression" => {
                 let Some(call) = Call::of(s, src) else { return };
                 match (call.name.as_str(), call.receiver, call.args.first()) {
-                    ("require" | "check", None, Some((_, cond))) if self.resolver.runs(of.fi, s).is_none() => {
+                    ("require" | "check", None, Some((_, cond))) if self.resolver().runs(of.fi, s).is_none() => {
                         learn(self.implied(of, *cond, true, 0), *cond);
                     }
                     // `order.canPay(user).onLeft { return it.left() }`
@@ -1636,8 +1643,9 @@ struct Of {
     /// What stands for the state itself, where there is no object: `this` inside
     /// the enum class, or a parameter that is given the state.
     value: Option<String>,
-    /// How many functions deep this is asked.
+    /// How many functions deep this is asked, and how many `if` or `when` that give an answer.
     hops: usize,
+    choices: usize,
 }
 
 /// The value a call gives a parameter, by name or by place.
@@ -1698,12 +1706,23 @@ fn both(a: Option<States>, b: Option<States>) -> Option<States> {
     }
 }
 
+/// The last thing a block does, also in the blocks that end it.
+fn end_of(n: Node) -> Node {
+    let mut end = n;
+    while matches!(end.kind(), "control_structure_body" | "statements")
+        && let Some(last) = final_of(end)
+    {
+        end = last;
+    }
+    end
+}
+
 /// Does running this always leave the block: `throw`, `return`, `error(...)`?
 pub(super) fn exits(n: Node, src: &str) -> bool {
+    let n = end_of(n);
     match n.kind() {
         "jump_expression" => true,
         "call_expression" => n.named_child(0).is_some_and(|c| matches!(text(c, src), "error" | "TODO")),
-        "control_structure_body" | "statements" => final_of(n).is_some_and(|s| exits(s, src)),
         _ => false,
     }
 }

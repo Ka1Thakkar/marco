@@ -10,7 +10,7 @@
 //! does a call of a function that cannot be told.
 use super::*;
 
-/// How many functions deep a guard is followed.
+/// How many functions deep a guard is followed, and how many choices.
 const MAX_GUARDS: usize = 3;
 /// The "domain" of a Boolean parameter: its states are false (0) and true (1).
 const BOOL: usize = usize::MAX;
@@ -40,6 +40,11 @@ impl<'t> Reader<'t> {
         of.domain == BOOL && self.reads(of, cond, 0)
     }
 
+    /// Which function a call is of. Read when first asked: most projects have no state.
+    pub(super) fn resolver(&self) -> &Calls<'t> {
+        self.resolver.get_or_init(|| Calls::new(self.code.files))
+    }
+
     /// The states the object may be in once the call `n` has ended this way.
     pub(super) fn passing(&self, of: &Of, n: Node<'t>, outcome: Outcome, depth: usize) -> Option<States> {
         let src = self.src(of.fi);
@@ -62,11 +67,19 @@ impl<'t> Reader<'t> {
         {
             return self.passing(of, r, outcome, depth + 1);
         }
-        let (functions, true) = self.resolver.runs(of.fi, n)? else { return None };
+        let runs = self.resolver().runs(of.fi, n).filter(|r| r.sure)?;
+        // The object that is `this` in the function, where the call shows which.
+        let implicit = || self.implicit(of.fi, n);
+        let this = match runs.whose {
+            Whose::Receiver => call.receiver.map(|r| self.object(of.fi, r, 0)),
+            Whose::Nearest => Some(implicit()),
+            Whose::Around => Some(implicit()).filter(|o| o == "this"),
+            Whose::Unknown => None,
+        };
         // Any of the functions can have run.
         let mut all = States::new();
-        for f in functions {
-            all.extend(self.learned(of, n, &call, f, outcome, depth)?);
+        for f in runs.functions {
+            all.extend(self.learned(of, &call, this.as_deref(), f, outcome, depth)?);
         }
         self.telling(of, all)
     }
@@ -78,9 +91,10 @@ impl<'t> Reader<'t> {
 
     /// What a call of one function says of the state: by the object or state it
     /// is given, and by the conditions it is given.
-    fn learned(&self, of: &Of, n: Node<'t>, call: &Call<'t>, (fi, f): (usize, Node<'t>), outcome: Outcome, depth: usize) -> Option<States> {
+    fn learned(&self, of: &Of, call: &Call<'t>, this: Option<&str>, (fi, f): (usize, Node<'t>), outcome: Outcome, depth: usize) -> Option<States> {
         let src = self.src(fi);
-        let there = |object: Option<String>, value: Option<String>| Of { fi, domain: of.domain, object, value, hops: of.hops + 1 };
+        let there =
+            |object: Option<String>, value: Option<String>| Of { fi, domain: of.domain, object, value, hops: of.hops + 1, choices: of.choices };
         let mut known = None;
         let mut ask = |of: Of| known = both(known.take(), self.summary((fi, f), of, outcome));
         let mut flags = Vec::new();
@@ -96,16 +110,15 @@ impl<'t> Reader<'t> {
                 flags.push((a, id));
             }
         }
-        if child(f, "receiver_type").is_some() || class_of(f).is_some() {
-            let on = call.receiver.map_or_else(|| self.implicit(of.fi, n), |r| self.object(of.fi, r, 0));
-            if call.receiver.map_or_else(|| of.value.as_ref() == Some(&on), |r| self.reads(of, r, 0)) {
+        if let Some(on) = this {
+            if call.receiver.map_or_else(|| of.value.as_deref() == Some(on), |r| self.reads(of, r, 0)) {
                 ask(there(None, Some("this".into())));
-            } else if let Some(rest) = of.object.as_deref().and_then(|o| within(o, &on)) {
+            } else if let Some(rest) = of.object.as_deref().and_then(|o| within(o, on)) {
                 ask(there(Some(rest), None));
             }
         }
         for (a, id) in flags {
-            let flag = Of { fi, domain: BOOL, object: None, value: Some(id), hops: of.hops + 1 };
+            let flag = Of { fi, domain: BOOL, object: None, value: Some(id), hops: of.hops + 1, choices: of.choices };
             if let Some(needed) = self.summary((fi, f), flag, outcome) {
                 known = both(known, self.implied(of, a, needed.contains(&1), depth + 1));
             }
@@ -176,14 +189,14 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// The states in which an `if` or `when` gives `truth`. Counts as a function
-    /// deeper: the tests inside may ask for what is being worked out.
+    /// The states in which an `if` or `when` gives `truth`. Only so many deep:
+    /// the tests inside may ask for what is being worked out.
     pub(super) fn chosen(&self, of: &Of, choice: Node<'t>, truth: bool, depth: usize) -> Option<States> {
         let values = self.values(of.fi, choice);
-        if of.hops >= MAX_GUARDS || values.iter().any(|v| v.id() == choice.id()) {
+        if of.choices >= MAX_GUARDS || values.iter().any(|v| v.id() == choice.id()) {
             return None;
         }
-        let of = Of { hops: of.hops + 1, ..of.clone() };
+        let of = Of { choices: of.choices + 1, ..of.clone() };
         self.together(&of, values, Some(choice), Outcome::Answered(truth), depth + 1).filter(|all| !all.is_empty())
     }
 
@@ -213,13 +226,8 @@ impl<'t> Reader<'t> {
 
     /// Does running this always leave the block? A project's own `error(...)` that comes back does not.
     pub(super) fn exits(&self, fi: usize, n: Node<'t>) -> bool {
-        let mut end = n;
-        while matches!(end.kind(), "control_structure_body" | "statements")
-            && let Some(last) = final_of(end)
-        {
-            end = last;
-        }
-        exits(end, self.src(fi)) && !(end.kind() == "call_expression" && self.resolver.comes_back(fi, end))
+        let end = end_of(n);
+        exits(end, self.src(fi)) && !(end.kind() == "call_expression" && self.resolver().comes_back(fi, end))
     }
 
     /// Does the lambda given to a call leave the function around it?

@@ -21,7 +21,7 @@ use tree_sitter::Node;
 
 use super::domains::exits;
 use super::flow::{CLASSES, Call, caller, child, name_of};
-use super::scope::{Code, Local, called, class_path, declared, dotted, is_type, last, marked, member, private, reference, trigger_of};
+use super::scope::{Code, Local, called, class_path, declared, dotted, is_type, last, marked, member, path, private, reference, trigger_of};
 use crate::java::service;
 use crate::lang::{Flow, fn_id};
 use crate::source::SourceFile;
@@ -274,6 +274,31 @@ struct Found<'t> {
     more: bool,
     /// It takes a narrower type than an argument is known to have.
     narrow: bool,
+    /// A variable or property is called that holds, or may hold, a lambda.
+    value: bool,
+    whose: Whose,
+}
+
+/// What `this` is in the function a call runs.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Whose {
+    /// None, or an object that the call does not name.
+    #[default]
+    Unknown,
+    /// What the call is made on.
+    Receiver,
+    /// The nearest `this` where the call is.
+    Nearest,
+    /// That of the function the called one is declared in.
+    Around,
+}
+
+/// The functions of the project a call can run.
+pub(super) struct Runs<'t> {
+    pub functions: Vec<(usize, Node<'t>)>,
+    /// Certainly one of these, and no other.
+    pub sure: bool,
+    pub whose: Whose,
 }
 
 impl<'t> Found<'t> {
@@ -351,6 +376,8 @@ pub(super) struct Calls<'t> {
     nested: HashSet<&'t str>,
     /// The names of functions declared inside another one.
     local: HashSet<&'t str>,
+    /// The names of functions that entries of an enum class have of their own.
+    in_entries: HashSet<&'t str>,
     types: RefCell<HashMap<(usize, usize), Slot>>,
     /// How many types are being worked out, and the outermost of them that was asked for again.
     open: Cell<usize>,
@@ -436,6 +463,7 @@ impl<'t> Calls<'t> {
             aliases: HashMap::new(),
             nested: HashSet::new(),
             local: HashSet::new(),
+            in_entries: HashSet::new(),
             types: RefCell::default(),
             open: Cell::new(0),
             lowest: Cell::new(usize::MAX),
@@ -459,6 +487,11 @@ impl<'t> Calls<'t> {
             walk(file.tree_root(), &mut |n| {
                 if n.kind() == "function_declaration" && n.parent().is_some_and(|p| p.kind() == "statements") {
                     c.local.insert(name_of(n, src));
+                }
+                if n.kind() == "enum_entry"
+                    && let Some(body) = child(n, "class_body")
+                {
+                    c.in_entries.extend(named_children(body).into_iter().filter(|m| m.kind() == "function_declaration").map(|m| name_of(m, src)));
                 }
                 let named = CLASSES.contains(&n.kind());
                 if !named && n.kind() != "object_literal" {
@@ -955,7 +988,8 @@ impl<'t> Calls<'t> {
             | "check_expression"
             | "conjunction_expression"
             | "disjunction_expression" => Some(Type::holding("Boolean", vec![])),
-            "prefix_expression" if text(n, src).starts_with('!') => Some(Type::holding("Boolean", vec![])),
+            // A class can have its own `not`.
+            "prefix_expression" if text(n, src).starts_with('!') => self.ty(fi, n.named_child(0)?, depth).filter(|t| t.is(&["Boolean"])),
             "character_literal" => Some(Type::holding("Char", vec![])),
             "object_literal" => self.this(fi, n).map(|t| Type { exact: true, ..t }),
             "indexing_expression" => self.ty(fi, n.named_child(0)?, depth).and_then(|t| self.element(&t)),
@@ -1784,28 +1818,75 @@ impl<'t> Calls<'t> {
         Vec::new()
     }
 
-    /// The project's functions a call can run, and whether it is certain that
-    /// these are all. `None` when it is not a call of the project's.
-    pub(super) fn runs(&self, fi: usize, n: Node<'t>) -> Option<(Vec<(usize, Node<'t>)>, bool)> {
+    /// The project's functions a call can run; `None` when it is not a call of the project's.
+    pub(super) fn runs(&self, fi: usize, n: Node<'t>) -> Option<Runs<'t>> {
         let call = Call::of(n, self.src(fi))?;
         let f = self.resolve(call.receiver, &call.name, Site { fi, at: n, given: Some(&call), depth: 0, wide: false });
         // What is written takes another type: more likely a library's function of the name.
-        if f.declared.is_empty() || f.narrow {
+        if f.declared.is_empty() && !f.value || f.narrow {
             return None;
         }
-        // A lambda can stand for a `fun interface`.
-        let lambda = |(fi, f): &(usize, Node<'t>)| {
-            let class = holder(*f).filter(|c| child(*f, "function_body").is_none() && c.kind() == "class_declaration");
-            class.is_some_and(|c| children(c).iter().take_while(|p| p.kind() != "interface").any(|p| text(*p, self.src(*fi)) == "fun"))
-        };
-        let sure = !(f.unsure || f.more || f.functions.is_empty() || f.declared.iter().any(lambda));
-        Some((f.functions, sure))
+        let unseen = f.declared.iter().any(|d| self.replaced_unseen(*d, &call.name));
+        // `fun Any.validate()` on a type of a library, which may have its own.
+        let theirs = call.receiver.and_then(|r| self.ty(fi, r, 0)).filter(|t| t.class.is_none());
+        let theirs = theirs.is_some_and(|t| {
+            let extended = |(fi, f): &(usize, Node<'t>)| child(*f, "receiver_type").map(|r| path(r, self.src(*fi)));
+            f.functions.iter().filter_map(extended).any(|e| last(e.split('<').next().unwrap_or("").trim_end_matches('?')) != t.name)
+        });
+        let sure = !(f.unsure || f.more || f.functions.is_empty() || unseen || theirs);
+        // A companion's function has the companion as `this`, not the object that calls it.
+        let id = |n| companion(n).map(|c| c.id());
+        let apart = |(_, f): &(usize, Node<'t>)| companion(*f).is_some() && id(*f) != id(n);
+        let whose = if f.whose == Whose::Nearest && f.functions.iter().any(apart) { Whose::Unknown } else { f.whose };
+        Some(Runs { functions: f.functions, sure, whose })
     }
 
-    /// Is this a call of a function of the project that comes back? One that
-    /// gives `Nothing` does not.
+    /// Can something run for a function of a class that is not listed as an
+    /// override: a lambda for a `fun interface`, an entry of an enum with its own,
+    /// what a class delegates to, or a class of another library?
+    fn replaced_unseen(&self, (fi, f): (usize, Node<'t>), name: &str) -> bool {
+        let Some(&class) = holder(f).and_then(|h| self.index.get(&(fi, h.id()))) else { return false };
+        if self.in_entries.contains(name) {
+            return true;
+        }
+        let abstracted = child(f, "function_body").is_none();
+        let (mut next, mut seen) = (vec![class], HashSet::from([class]));
+        while let Some(i) = next.pop() {
+            let c = &self.classes[i];
+            let lambda = || children(c.node).iter().take_while(|p| p.kind() != "interface").any(|p| text(*p, self.src(c.fi)) == "fun");
+            let given = || {
+                let delegates = |s: &Node| s.kind() == "delegation_specifier" && child(*s, "explicit_delegation").is_some();
+                i != class && !c.functions.contains_key(name) && (c.library || named_children(c.node).iter().any(delegates))
+            };
+            if abstracted && c.interface && lambda() || given() {
+                return true;
+            }
+            next.extend(self.subs[i].iter().copied().filter(|s| seen.insert(*s)));
+        }
+        false
+    }
+
+    /// Is this a call of a function or value of the project that comes back? A
+    /// function that gives `Nothing` does not.
     pub(super) fn comes_back(&self, fi: usize, n: Node<'t>) -> bool {
-        self.runs(fi, n).is_some_and(|(all, _)| all.iter().any(|(fi, f)| returns(*f).is_none_or(|t| text(t, self.src(*fi)) != "Nothing")))
+        let Some(call) = Call::of(n, self.src(fi)) else { return false };
+        let found = self.resolve(call.receiver, &call.name, Site { fi, at: n, given: Some(&call), depth: 0, wide: false });
+        found.value || !found.narrow && found.declared.iter().any(|(fi, f)| !self.gives_nothing(*fi, *f))
+    }
+
+    /// `fun fail(why: String): Nothing`, `fun fail(why: String) = throw Failed(why)`
+    fn gives_nothing(&self, fi: usize, f: Node<'t>) -> bool {
+        let src = self.src(fi);
+        if let Some(t) = returns(f) {
+            return last(&path(t, src)) == "Nothing";
+        }
+        let Some(body) = child(f, "function_body").filter(|b| text(*b, src).starts_with('=')) else { return false };
+        let Some(end) = named_children(body).into_iter().rfind(|c| !c.kind().contains("comment")) else { return false };
+        match end.kind() {
+            "jump_expression" => true,
+            "call_expression" => text(end, src).starts_with("kotlin.error(") || exits(end, src) && self.runs(fi, end).is_none(),
+            _ => false,
+        }
     }
 
     /// The functions a call or a reference runs.
@@ -1863,11 +1944,11 @@ impl<'t> Calls<'t> {
     /// or the `invoke` of a property.
     fn called_on(&self, on: &Type, name: &str, site: Site<'_, 't>) -> Option<Found<'t>> {
         if let Some(found) = self.method(on, name, false, site) {
-            return Some(found);
+            return Some(Found { whose: Whose::Receiver, ..found });
         }
         let extensions = self.extension(Some(on), name, site);
         if !extensions.is_empty() {
-            return Some(Found::sure(extensions));
+            return Some(Found { whose: Whose::Receiver, ..Found::sure(extensions) });
         }
         // `service.validate(order)` where `validate` is a property that can be called.
         self.property(on, name, site.depth).and_then(|t| self.method(&t, "invoke", false, site))
@@ -1877,7 +1958,7 @@ impl<'t> Calls<'t> {
     /// called, so that a function of its name is meant.
     fn invoked(&self, value: Option<Type>, site: Site<'_, 't>) -> Option<Found<'t>> {
         // A lambda, or a value that may be one.
-        let Some(t) = value.filter(|t| !t.is(&["->"])) else { return Some(Found::default()) };
+        let Some(t) = value.filter(|t| !t.is(&["->"])) else { return Some(Found { value: true, ..Found::default() }) };
         self.method(&t, "invoke", false, site)
     }
 
@@ -1886,7 +1967,7 @@ impl<'t> Calls<'t> {
         let plain = |f: &(usize, Node<'t>)| child(f.1, "receiver_type").is_none() && child(f.1, "function_body").is_some();
         let local = self.fitting(self.local(site, name).into_iter().map(|f| (fi, f)).filter(plain).collect(), site);
         if !local.is_empty() {
-            return Found::sure(local);
+            return Found { whose: Whose::Around, ..Found::sure(local) };
         }
         if self.code.bound(fi, at, name).is_some()
             && let Some(found) = self.invoked(self.name_type(fi, at, name, depth), site)
@@ -1896,7 +1977,8 @@ impl<'t> Calls<'t> {
         let receivers = self.receivers(fi, at, depth);
         // A `this` of an unknown or another library's type may have the function itself.
         let mut unsure = false;
-        for This { ty, fixed } in &receivers {
+        let nearest = |i: usize| if i == 0 { Whose::Nearest } else { Whose::Unknown };
+        for (i, This { ty, fixed }) in receivers.iter().enumerate() {
             let Some(t) = ty else {
                 unsure = true;
                 continue;
@@ -1908,7 +1990,7 @@ impl<'t> Calls<'t> {
                 continue;
             }
             if let Some(found) = self.method(t, name, *fixed, site) {
-                return Found { unsure, ..found };
+                return Found { unsure, whose: nearest(i), ..found };
             }
             if let Some((on, pfi, p)) = self.find_property(t, name, *fixed)
                 && let Some(found) = self.invoked(self.declared_type(pfi, p, depth).and_then(|t| self.seen_from(&on, t)), site)
@@ -1917,10 +1999,10 @@ impl<'t> Calls<'t> {
             }
             unsure |= t.class.is_none() || !fixed && self.up(t).iter().any(|u| u.class.is_some_and(|c| self.classes[c].library));
         }
-        for t in receivers.iter().filter(|r| !r.fixed).filter_map(|r| r.ty.as_ref()) {
+        for (i, t) in receivers.iter().enumerate().filter(|(_, r)| !r.fixed).filter_map(|(i, r)| Some((i, r.ty.as_ref()?))) {
             let functions = self.extension(Some(t), name, site);
             if !functions.is_empty() {
-                return Found { unsure, ..Found::sure(functions) };
+                return Found { unsure, whose: nearest(i), ..Found::sure(functions) };
             }
         }
         // A local extension function, on a `this` whose type is not stated.
