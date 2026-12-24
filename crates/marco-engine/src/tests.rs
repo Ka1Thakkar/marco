@@ -4786,6 +4786,107 @@ pub fn main() void { router.post("/finish", finish, .{}); }
     assert!(edge("src/entry.zig:finish", "src/jobs.zig:Job.close"), "`*jobs.Job` resolves through the import, among three `close` methods");
 }
 
+/// `interface CardClient extends CardApi`: the mappings are the parent's, the
+/// address is the client's.
+#[test]
+fn feign_clients_send_the_requests_they_inherit() {
+    let requests = |sources: &[(&str, &str)]| {
+        let g = index_sources(sources, &[]).unwrap();
+        let mut out: Vec<String> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == marco_graph::EdgeKind::Requests)
+            .map(|e| {
+                let code = e.attrs["code"].as_str().unwrap_or_default().to_string();
+                format!("{code} -> {}", e.to.trim_start_matches("endpoint:http:"))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let cards = r#"
+@RestController
+@RequestMapping("/api")
+public class CardController {
+    @GetMapping("/cards") public List<Card> all() { return null; }
+    @GetMapping("/cards/{id}") public Card one(@PathVariable Long id) { return null; }
+    @GetMapping("/by-owner") public List<Card> owned(Long owner) { return null; }
+    @PostMapping("/v2/cards") public void add(Card card) { }
+}
+"#;
+    let api = r#"
+package shop.api;
+@RequestMapping("/api")
+public interface CardApi extends Base<Card> {
+    String PREFIX = "/cards";
+    @GetMapping(PREFIX) List<Card> find();
+    @GetMapping("/by-owner") List<Card> find(Long owner);
+    @PostMapping("/old") void add(Card card);
+    @GetMapping(Elsewhere.PATH) Card lost();
+}
+"#;
+    let base = "package shop.api;\npublic interface Base<T> { @GetMapping(\"/cards/{id}\") T get(Long id); }\n";
+    let client = r#"
+package shop.web;
+import shop.api.CardApi;
+@FeignClient(name = "cards")
+public interface CardClient extends CardApi {
+    @PostMapping("/v2/cards") void add(Card card);
+}
+"#;
+    let page = r#"
+package shop.web;
+@Service
+public class Page {
+    private CardClient cards;
+    public void show() { cards.find(); cards.find(1L); cards.get(2L); cards.add(null); cards.lost(); }
+}
+"#;
+    // Another module's copy of the interface, with other paths.
+    let copy = api.replace("/by-owner", "/other").replace("\"/cards\"", "\"/wrong\"");
+    let want = [
+        "cards.add(null) -> POST /api/v2/cards",
+        "cards.find() -> GET /api/cards",
+        "cards.find(1L) -> GET /api/by-owner",
+        "cards.get(2L) -> GET /api/cards/:id",
+        "cards.lost() -> GET http://cards/api/{**}",
+    ];
+    let java = [
+        ("cards/pom.xml", ""),
+        ("cards/src/main/java/CardController.java", cards),
+        ("cards/src/main/java/shop/api/CardApi.java", copy.as_str()),
+        ("web/pom.xml", ""),
+        ("web/src/main/java/shop/api/CardApi.java", api),
+        ("web/src/main/java/shop/api/Base.java", base),
+        ("web/src/main/java/shop/web/CardClient.java", client),
+        ("web/src/main/java/shop/web/Page.java", page),
+    ];
+    assert_eq!(requests(&java), want);
+
+    let kotlin = r#"
+package shop.web
+interface Base<T> { @GetMapping("/cards/{id}") fun get(id: Long): T }
+@RequestMapping("/api")
+interface CardApi : Base<Card> {
+    @GetMapping("/cards") fun find(): List<Card>
+    @GetMapping("/by-owner") fun find(owner: Long): List<Card>
+    @PostMapping("/old") fun add(card: Card?)
+    @GetMapping(Elsewhere.PATH) fun lost(): Card
+}
+@FeignClient(name = "cards")
+interface CardClient : CardApi {
+    @PostMapping("/v2/cards") override fun add(card: Card?)
+}
+@Service
+class Page(private val cards: CardClient) {
+    fun show() { cards.find(); cards.find(1L); cards.get(2L); cards.add(null); cards.lost() }
+}
+"#;
+    let kotlin =
+        [("cards/pom.xml", ""), ("cards/src/main/java/CardController.java", cards), ("web/pom.xml", ""), ("web/src/main/kotlin/Page.kt", kotlin)];
+    assert_eq!(requests(&kotlin), want);
+}
+
 /// `http://localhost:8081` + an unknown path: the port still says which service
 /// is called, and the path is unknown, not `/`.
 #[test]

@@ -33,7 +33,7 @@ pub(super) struct Class<'t> {
     pub name: String,
     pub interface: bool,
     /// Simple names of the superclass and the interfaces.
-    supers: Vec<String>,
+    pub supers: Vec<String>,
     /// Field name → simple type name.
     pub fields: HashMap<String, String>,
     /// Method name → declarations with a body.
@@ -669,7 +669,7 @@ fn calls(files: &[SourceFile], classes: &[Class], http: &Http, flow: &mut Flow) 
             };
             let Some(ty) = ty else { return };
             // A method of a Feign or Retrofit interface sends an HTTP request.
-            if let Some(requests) = http.declared(ty, &method) {
+            if let Some(requests) = http.declared(ty, &method, n) {
                 let Some(from) = caller(file, n, flow) else { return };
                 for (verb, url, library) in requests {
                     flow.http_call(&from, verb, url, loc(file, n), library, one_line(text(n, src), 100));

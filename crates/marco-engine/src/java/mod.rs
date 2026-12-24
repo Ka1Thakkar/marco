@@ -11,7 +11,7 @@ mod queries;
 mod shape;
 
 pub(crate) use flow::{MAPPINGS, service, spring_path};
-pub(crate) use http::{REST_TEMPLATE, VERBS, format_spec, join, placeholders};
+pub(crate) use http::{REST_TEMPLATE, UNKNOWN_PATH, VERBS, format_spec, join, overloads, placeholders};
 
 use ast_grep_language::SupportLang;
 use marco_graph::Graph;

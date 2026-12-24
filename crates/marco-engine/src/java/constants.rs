@@ -94,7 +94,7 @@ impl<'t> Constants<'t> {
                 // Its own class, then the classes around it, then a static import.
                 let chain = classes_of(n, src);
                 for i in (1..=chain.len()).rev() {
-                    if let Some(v) = self.exact(&chain[..i].join("."), name, depth) {
+                    if let Some(v) = self.exact(&chain[..i].join("."), name, Some(fi), depth) {
                         return Some(v);
                     }
                 }
@@ -131,7 +131,7 @@ impl<'t> Constants<'t> {
         let class: Vec<&str> = class.split('.').skip_while(|s| s.starts_with(|c: char| c.is_ascii_lowercase())).collect();
         let class = class.join(".");
         let fits = |chain: &str| chain == class || chain.ends_with(&format!(".{class}"));
-        let mut values: Vec<String> = self.by_class.keys().filter(|c| fits(c)).filter_map(|c| self.exact(c, name, depth)).collect();
+        let mut values: Vec<String> = self.by_class.keys().filter(|c| fits(c)).filter_map(|c| self.exact(c, name, None, depth)).collect();
         values.sort();
         values.dedup();
         match values.as_slice() {
@@ -140,9 +140,13 @@ impl<'t> Constants<'t> {
         }
     }
 
-    fn exact(&self, class: &str, name: &str, depth: usize) -> Option<String> {
+    /// A constant of the class with this chain. `own` is the file of code inside
+    /// the class: another class of that name elsewhere is not the one it means.
+    fn exact(&self, class: &str, name: &str, own: Option<usize>, depth: usize) -> Option<String> {
         let found = self.by_class.get(class)?.get(name)?;
-        let mut values: Vec<String> = found.iter().filter_map(|(f, v)| self.eval(*f, *v, depth + 1)).collect();
+        let here = own.filter(|fi| found.iter().any(|(f, _)| f == fi));
+        let mut values: Vec<String> =
+            found.iter().filter(|(f, _)| here.is_none_or(|fi| fi == *f)).filter_map(|(f, v)| self.eval(*f, *v, depth + 1)).collect();
         values.sort();
         values.dedup();
         match values.as_slice() {
