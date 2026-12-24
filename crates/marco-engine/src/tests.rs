@@ -6111,6 +6111,185 @@ fn kotlin_prior_states_end_at_the_last_change() {
 }
 
 #[test]
+fn kotlin_guards_in_other_functions_give_the_prior_state() {
+    let moves = |guard: &str, body: &str| {
+        let of = format!("{guard}\nfun f(o: Order, x: Boolean): Any {{ {body}\no.status = St.SHIPPED\nreturn o }}");
+        kotlin_order_moves(&of).into_iter().filter(|m| m.ends_with(" @ f")).collect::<Vec<_>>().join(", ")
+    };
+    let paid = "PAID -> SHIPPED @ f";
+    let any = "* -> SHIPPED @ f";
+
+    // A guard that throws, reading its argument, its receiver or the state itself.
+    let throws = "fun guard(o: Order, why: String) { if (o.status != St.PAID) throw Bad(why) }";
+    assert_eq!(moves(throws, "guard(o, \"x\")"), paid);
+    assert_eq!(moves(throws, "guard(why = \"x\", o = o)"), paid);
+    assert_eq!(moves(throws, "guard(other(), \"x\")"), any, "another object");
+    assert_eq!(moves(throws, "if (x) guard(o, \"x\")"), any, "only sometimes run");
+    assert_eq!(moves("fun Order.guard() { require(status == St.PAID) }", "o.guard()"), paid);
+    assert_eq!(moves("fun guard(s: St) { require(s == St.PAID) }", "guard(o.status)"), paid);
+    assert_eq!(moves("fun St.guard() { check(this == St.PAID) }", "o.status.guard()"), paid);
+    assert_eq!(moves("fun a(o: Order) { b(o) }\nfun b(o: Order) = require(o.status == St.PAID)", "a(o)"), paid);
+    assert_eq!(moves("fun a(o: Order) { b(o) }\nfun b(o: Order) { require(o.status == St.PAID) }", "a(o)"), paid);
+
+    // A project's own `require`, and one behind another.
+    let own = "inline fun failIf(bad: Boolean, code: Int = 1, why: () -> String) { if (bad) { throw Bad(why()) } }
+        inline fun failUnless(ok: Boolean, why: () -> String) { failIf(!ok) { why() } }";
+    assert_eq!(moves(own, "failIf(o.status != St.PAID) { \"x\" }"), paid);
+    assert_eq!(moves(own, "failUnless(o.status == St.PAID) { \"x\" }"), paid);
+    assert_eq!(moves(own, "failUnless(x) { \"x\" }"), any);
+    assert_eq!(moves("fun note(b: Boolean) { if (b) log() }", "note(o.status == St.PAID)"), any);
+
+    // A guard that returns an error value.
+    let either = r#"
+        fun Order.can(who: Int): Either<E, Unit> {
+            if (who == 3) return E.Who.left()
+            return when (status) {
+                St.PAID -> if (who == 1) E.Mine.left() else Unit.right()
+                St.NEW, St.SHIPPED, St.CANCELLED -> E.Wrong(status).left()
+            }
+        }
+        fun Order.may(who: Int): Either<E, Unit> {
+            when (status) { St.PAID -> Unit; else -> return E.Wrong(status).left() }
+            if (who == 1) { return E.Mine.left() }
+            return Unit.right()
+        }
+        fun Order.both(who: Int) = can(who).mapLeft { E.Other(it) }
+    "#;
+    for guard in ["can", "may", "both"] {
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ return it.left() }}")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("val u = o.{guard}(1).getOrElse {{ throw Bad(it) }}")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("if (o.{guard}(1).isLeft()) return 1")), paid, "{guard}");
+        assert_eq!(moves(either, &format!("o.{guard}(1)")), any, "{guard}: the error is dropped");
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ log(it) }}")), any, "{guard}: the error is only logged");
+        assert_eq!(moves(either, &format!("o.{guard}(1).onLeft {{ return@onLeft }}")), any, "{guard}: only the lambda is left");
+    }
+    // One way through that says nothing of the state leaves it open.
+    let open = "fun Order.can(who: Int): Either<E, Unit> { if (who == 1) return Unit.right()\nreturn if (status == St.PAID) Unit.right() else E.Wrong.left() }";
+    assert_eq!(moves(open, "o.can(1).onLeft { return it.left() }"), any);
+    let unread = "fun Order.can(): Either<E, Unit> = if (status == St.PAID) Unit.right() else other()";
+    assert_eq!(moves(unread, "o.can().onLeft { return it.left() }"), any, "`other()` may be a success");
+
+    // Yes or no, with arguments.
+    let asks = "fun can(o: Order, who: Int): Boolean { if (who == 1) return false\nreturn o.status == St.PAID && who > 2 }";
+    assert_eq!(moves(asks, "if (!can(o, 1)) return 1"), paid);
+    assert_eq!(moves(asks, "if (can(o, 1)) return 1"), any, "`false` has other reasons");
+    let when = "fun Order.can(who: Int) = when (status) { St.PAID -> true; St.NEW, St.SHIPPED, St.CANCELLED -> false }";
+    assert_eq!(moves(when, "require(o.can(1))"), paid);
+    assert_eq!(moves(when, "check(!o.can(1))"), "NEW|SHIPPED|CANCELLED -> SHIPPED @ f");
+
+    // Two functions a call may mean must both say so.
+    let two = "fun guard(o: Order) { require(o.status == St.PAID) }\nfun guard(o: Order, n: Int = 1) { log() }";
+    assert_eq!(moves(two, "guard(o)"), any);
+    // A guard that changes the state says nothing of the state before.
+    let changes = "fun guard(o: Order) { require(o.status == St.PAID)\no.status = St.NEW }";
+    assert_eq!(moves(changes, "guard(o)"), any);
+    // A name bound here is not the function.
+    let local = "fun guard(o: Order) { require(o.status == St.PAID) }";
+    assert_eq!(moves(local, "val guard = { p: Order -> log(p) }\nguard(o)"), any);
+    // A guard that calls itself ends.
+    assert_eq!(moves("fun guard(o: Order) { guard(o) }", "guard(o)"), any);
+
+    // One that may not run at all.
+    let nullable = "class V { fun guard(o: Order) { require(o.status == St.PAID) }\nfun can(o: Order): Either<E, Unit> = if (o.status == St.PAID) Unit.right() else E.Wrong.left() }\nval v: V? = find()";
+    assert_eq!(moves(nullable, "v!!.guard(o)"), paid);
+    assert_eq!(moves(nullable, "v?.guard(o)"), any);
+    assert_eq!(moves(nullable, "v?.can(o)?.onLeft { return it }"), any);
+    // Functions that ask each other.
+    let asks =
+        "fun Order.a(): Boolean = if (other > 1) status == St.PAID else b()\nfun Order.b(): Boolean = when (status) { St.PAID -> a(); else -> b() }";
+    assert_eq!(moves(asks, "if (!o.a()) return 1"), any);
+
+    // A project's own `check` that takes something else, and an `error` that comes back.
+    assert_eq!(moves("fun check(o: Order) { log() }", "check(o.status == St.PAID)"), paid);
+    assert_eq!(moves("fun check(b: Boolean) { log() }", "check(o.status == St.PAID)"), any);
+    let error = "fun error(s: String) { log(s) }\nfun guard(o: Order) { if (o.status != St.PAID) error(\"x\") }";
+    assert_eq!(moves(error, "guard(o)"), any);
+    assert_eq!(moves(&error.replace("(s: String)", "(s: String): Nothing"), "guard(o)"), paid);
+
+    // The function in the nearest scope is meant, also a property that holds one.
+    let scoped = |class: &str, body: &str| {
+        let own = "fun guard(o: Order) { require(o.status == St.PAID) }";
+        kotlin_order_moves(&format!("{own}\n{class} {{\n{body}\n}}")).pop().unwrap()
+    };
+    let ship = "guard(o)\no.status = St.SHIPPED";
+    let quiet = "fun guard(o: Order) { log(o) }";
+    assert_eq!(scoped("class S", &format!("fun f(o: Order) {{ {ship} }}")), "PAID -> SHIPPED @ S.f");
+    assert_eq!(scoped("class S(private val guard: (Order) -> Unit)", &format!("fun f(o: Order) {{ {ship} }}")), "* -> SHIPPED @ S.f");
+    assert_eq!(scoped("class S", &format!("{quiet}\ninner class J {{\nfun f(o: Order) {{ {ship} }}\n}}")), "* -> SHIPPED @ S.J.f");
+    assert_eq!(scoped("class S", &format!("{quiet}\nfun f(o: Order, c: Bag) {{ with(c) {{ {ship} }} }}")), "* -> SHIPPED @ S.f");
+    // A lambda can stand for a `fun interface`.
+    for (kind, from) in [("fun interface", "*"), ("interface", "PAID")] {
+        let rule =
+            format!("{kind} Rule {{\nfun ok(o: Order)\n}}\nclass Strict : Rule {{\noverride fun ok(o: Order) {{ require(o.status == St.PAID) }}\n}}");
+        let given = format!("{rule}\nfun f(r: Rule, o: Order) {{ r.ok(o)\no.status = St.SHIPPED }}");
+        assert_eq!(kotlin_order_moves(&given), [format!("{from} -> SHIPPED @ f")], "{kind}");
+    }
+
+    let inherited = "interface Base {\nfun ok(o: Order)\n}\nfun interface Rule : Base\nclass Strict : Rule {\noverride fun ok(o: Order) { require(o.status == St.PAID) }\n}";
+    assert_eq!(moves(&format!("{inherited}\nval r: Rule = find()"), "r.ok(o)"), any);
+    // So can an entry of an enum, and what a class delegates to.
+    let entry = |own: &str| {
+        format!("enum class Rule {{\nA {{\n{own}\n}},\nB;\nopen fun ok(o: Order) {{ require(o.status == St.PAID) }}\n}}\nval r: Rule = find()")
+    };
+    assert_eq!(moves(&entry("fun other() { log() }"), "r.ok(o)"), paid);
+    assert_eq!(moves(&entry("override fun ok(o: Order) { log() }"), "r.ok(o)"), any);
+    let by = "interface Rule {\nfun ok(o: Order) { require(o.status == St.PAID) }\n}";
+    assert_eq!(moves(&format!("{by}\nclass S : Rule {{\n}}\nval s = S()"), "s.ok(o)"), paid);
+    assert_eq!(moves(&format!("{by}\nclass S(r: Rule) : Rule by r {{\n}}\nval s = S(find())"), "s.ok(o)"), any);
+    assert_eq!(moves("fun Any.ok(o: Order) { require(o.status == St.PAID) }\nval l: LibThing = find()", "l.ok(o)"), any);
+
+    // `error` that is only declared, or a lambda; and one that shows it throws.
+    let on_error = |class: &str, own: &str| {
+        kotlin_order_moves(&format!("{class} {{\n{own}\nfun f(o: Order) {{ if (o.status != St.PAID) error(\"x\")\no.status = St.SHIPPED }}\n}}"))
+            .pop()
+            .unwrap()
+    };
+    assert_eq!(on_error("abstract class S", "abstract fun error(s: String)"), "* -> SHIPPED @ S.f");
+    assert_eq!(on_error("class S(private val error: (String) -> Unit)", ""), "* -> SHIPPED @ S.f");
+    for throws in
+        ["fun error(s: String) = throw Bad(s)", "fun error(s: String) = kotlin.error(s)", "fun error(s: String): kotlin.Nothing { throw Bad(s) }"]
+    {
+        assert_eq!(on_error("class S", throws), "PAID -> SHIPPED @ S.f", "{throws}");
+    }
+
+    // The `this` of the guard is not always the one that is written.
+    let own = "var status: St = St.NEW\nprivate fun ready() { require(status == St.PAID) }";
+    let whose = |body: &str| {
+        kotlin_order_moves(&format!("class Gate {{\nvar status: St = St.PAID\noperator fun invoke() {{ require(status == St.PAID) }}\n}}\nclass S {{\nval gate = Gate()\n{own}\n{body}\n}}")).pop().unwrap()
+    };
+    assert_eq!(whose("fun f() { ready()\nstatus = St.SHIPPED }"), "PAID -> SHIPPED @ S.f");
+    assert_eq!(whose("fun f() { fun near() { require(status == St.PAID) }\nnear()\nstatus = St.SHIPPED }"), "PAID -> SHIPPED @ S.f");
+    assert_eq!(whose("fun Order.f() { ready()\nstatus = St.SHIPPED }"), "* -> SHIPPED @ S.Order.f");
+    assert_eq!(whose("fun f(o: Order) { o.apply { ready()\nstatus = St.SHIPPED } }"), "* -> SHIPPED @ S.f");
+    assert_eq!(whose("fun f() { gate()\nstatus = St.SHIPPED }"), "* -> SHIPPED @ S.f");
+    let inner = "val open get() = status == St.PAID\ninner class J {\nvar status: St = St.NEW\nfun f() { GUARD\nstatus = St.SHIPPED }\n}";
+    assert_eq!(whose(&inner.replace("GUARD", "ready()")), "* -> SHIPPED @ S.J.f");
+    assert_eq!(whose(&inner.replace("GUARD", "if (!open) return")), "* -> SHIPPED @ S.J.f");
+
+    // The answer an enum's entries are made with.
+    let flags = r#"
+        package shop
+        enum class Flag(private val open: Boolean, val code: Int = 1) { A(true), B(open = true, code = 2), C(false);
+            fun open() = open
+        }
+        class Door(var flag: Flag) {
+            fun open() = flag.open()
+            fun shut() { if (!open()) return
+                flag = Flag.C }
+        }
+    "#;
+    let g = index_sources(&[("src/Door.kt", flags)], &[]).unwrap();
+    assert_eq!(kotlin_moves(&g, "Flag"), ["A|B -> C @ Door.shut"]);
+    // Not when it can change, or a function of the name answers in its own way.
+    let can_change = flags.replace("private val open", "var open").replace("fun open() = open\n", "\n").replace("flag.open()", "flag.open");
+    let own_way = flags.replace("fun open() = open\n", "fun open(): Boolean { if (odd()) return true\nreturn open }\n");
+    for source in [can_change, own_way] {
+        let g = index_sources(&[("src/Door.kt", &source)], &[]).unwrap();
+        assert_eq!(kotlin_moves(&g, "Flag"), ["* -> C @ Door.shut"], "{source}");
+    }
+}
+
+#[test]
 fn kotlin_objects_and_members_of_one_name_are_told_apart() {
     let shadowed = r#"
         fun a(order: Order, others: List<Order>) {
@@ -6130,12 +6309,15 @@ fn kotlin_objects_and_members_of_one_name_are_told_apart() {
         class Ticket { var status = St.NEW
             val startedNew = status == St.NEW
             fun isOpen(): Boolean { log(); return status == St.PAID }
+            fun isOdd(): Boolean { log(); return status == St.PAID || odd() }
             fun go() { if (startedNew) status = St.SHIPPED } }
         class Cart { var status = St.NEW
-            fun isOpen() = status == St.NEW }
-        fun f(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
+            fun isOpen() = status == St.NEW
+            fun isOdd() = status == St.NEW }
+        fun f(t: Ticket) { if (t.isOdd()) t.status = St.SHIPPED }
+        fun g(t: Ticket) { if (t.isOpen()) t.status = St.SHIPPED }
     "#;
-    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f"]);
+    assert_eq!(kotlin_order_moves(answers), ["* -> SHIPPED @ Ticket.go", "* -> SHIPPED @ f", "PAID -> SHIPPED @ g"]);
 
     // A set's `add` is not the order's.
     let named = r#"
@@ -6396,6 +6578,82 @@ fn kotlin_ktor_routes_each_have_their_own_handler() {
     assert_eq!(served("GET /api/orders/key"), Vec::<&str>::new());
     assert_eq!(leads(served("GET /api/orders")[0], marco_graph::EdgeKind::Calls), Vec::<&str>::new());
     assert_eq!(leads(served("DELETE /api/orders/:id")[0], marco_graph::EdgeKind::Writes).len(), 1);
+}
+
+#[test]
+fn kotlin_guards_are_about_the_nearest_this() {
+    let moves = |code: &str| {
+        let of = format!(
+            "fun Order.edit(block: Order.() -> Unit) {{ block() }}
+            fun Order.guard() {{ require(status == St.PAID) }}
+            class Note {{ var text = \"\" }}
+            {code}"
+        );
+        let moves = kotlin_order_moves(&of).into_iter().filter_map(|m| {
+            let (change, function) = m.split_once(" @ ")?;
+            (function.rsplit('.').next() == Some("f")).then(|| format!("{change} @ f"))
+        });
+        moves.collect::<Vec<_>>().join(", ")
+    };
+    let svc = |body: &str| {
+        moves(&format!(
+            "class Svc {{\nvar status: St = St.NEW\nval isPaid get() = status == St.PAID\nfun ready() {{ require(status == St.PAID) }}\n{body}\n}}"
+        ))
+    };
+    let paid = "PAID -> SHIPPED @ f";
+    let any = "* -> SHIPPED @ f";
+
+    // `o.edit { }` has the order as `this`, not the service.
+    for guard in ["guard()", "this.guard()", "if (status != St.PAID) return@edit", "if (this.status != St.PAID) return@edit"] {
+        assert_eq!(svc(&format!("fun f(o: Order) {{ o.edit {{\n{guard}\nthis@Svc.status = St.SHIPPED\n}} }}")), any, "{guard}");
+        assert_eq!(svc(&format!("fun f(o: Order) {{ o.edit {{\n{guard}\nstatus = St.SHIPPED\n}} }}")), paid, "{guard}");
+    }
+    assert_eq!(svc("fun Order.f() {\nguard()\nthis@Svc.status = St.SHIPPED\n}"), any, "the order is not the service");
+    // The object of a builder is not one that is meant.
+    assert_eq!(svc("fun f() { val s = buildString {\nready()\nstatus = St.SHIPPED\n} }"), paid);
+
+    // A getter of the class around is about that class's state, unless the inner one has its own.
+    let inner = |own: &str| svc(&format!("inner class In {{\n{own}\nfun f() {{\nif (!isPaid) return\nstatus = St.SHIPPED\n}}\n}}"));
+    assert_eq!(inner(""), paid);
+    assert_eq!(inner("var status: St = St.NEW"), any);
+    assert_eq!(svc("fun Note.f() {\nif (!isPaid) return\nstatus = St.SHIPPED\n}"), paid);
+
+    // A variable called `error` hides Kotlin's only if it can be called.
+    let error = |set: &str| moves(&format!("fun f(o: Order) {{\n{set}\nif (o.status != St.PAID) error(\"x\")\no.status = St.SHIPPED\n}}"));
+    assert_eq!(error("val error = lookup()"), paid);
+    assert_eq!(error("val error = { s: String -> println(s) }"), any);
+    assert_eq!(error("val error = ::println"), any);
+
+    // Only an entry of the enum the guard is in can replace it.
+    let entry = |m: &str| {
+        moves(&format!(
+            "enum class Mode {{\nALL {{\noverride fun allows(o: Order) = true\n}},\nSOME;\nopen fun allows(o: Order) = o.status == St.PAID\n}}
+            open class Checker {{\nopen fun allows(o: Order) = o.status == St.PAID\n}}
+            fun f(m: {m}, o: Order) {{\nif (!m.allows(o)) return\no.status = St.SHIPPED\n}}"
+        ))
+    };
+    assert_eq!(entry("Mode"), any);
+    assert_eq!(entry("Checker"), paid);
+    // `T : Order` is an order.
+    assert_eq!(moves("fun <T : Order> f(o: T) {\no.guard()\no.status = St.SHIPPED\n}"), paid);
+}
+
+#[test]
+fn kotlin_not_is_a_boolean_only_where_no_class_has_its_own() {
+    let source = r#"
+        package shop
+        import shop.model.*
+        class Spec {
+            operator fun not(): Spec = this
+        }
+        fun take(b: Boolean, o: Order) { o.status = St.PAID }
+        class R {
+            fun take(s: Spec, o: Order) { o.status = St.SHIPPED }
+            fun go(s: Spec, o: Order) { take(!s, o) }
+            fun more(a: Int, o: Order) { take(a > 1, o) }
+        }
+    "#;
+    assert_eq!(kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/R.kt", source)]), ["R.go -> R.take", "R.more -> take"]);
 }
 
 #[test]

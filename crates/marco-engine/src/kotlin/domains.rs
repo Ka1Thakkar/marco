@@ -14,18 +14,28 @@
 //! it. A test counts only when it reads the same object the write changes. An
 //! enum's states are all known, so a negative test leaves the others. A test
 //! may sit behind a property or function of the class (`if (!order.isOpen) return`),
-//! and a state passed to a function is read from the calls that pass it.
+//! and a state passed to a function is read from the calls that pass it. A test
+//! kept in a function that throws or returns an error is read in `guards.rs`.
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
-use super::flow::{CLASSES, Call, annotations, child, name_of};
-use super::scope::{Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, last, member, path, referred, trigger_of};
+use super::calls::{Calls, Whose};
+use super::flow::{CLASSES, Call, annotations, arguments, child, name_of};
+use super::scope::{
+    Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, is_type, last, member, parameters, path, private, referred,
+    trigger_of,
+};
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
 use crate::source::SourceFile;
 use crate::syntax::{children, loc, named_children, one_line, text, walk};
+
+mod guards;
+
+use guards::{Asked, Outcome};
 
 /// Observables that hold a value: written through `.value` and the calls below.
 const CELLS: [&str; 5] = ["MutableStateFlow", "MutableLiveData", "MutableState", "MutableSharedFlow", "BehaviorSubject"];
@@ -172,6 +182,8 @@ struct Member<'t> {
     expression: Option<Node<'t>>,
     /// Worked out once, when the object is made.
     stored: bool,
+    /// A function: `open()` and a property `open` are two members.
+    called: bool,
 }
 
 struct Reader<'t> {
@@ -186,8 +198,8 @@ struct Reader<'t> {
     properties: HashMap<String, (usize, Node<'t>)>,
     /// What a class's functions without parameters and its properties give, by name.
     members: HashMap<&'t str, Vec<Member<'t>>>,
-    /// The files with a function of a name that has a body, and every call by name.
-    bodies: HashMap<&'t str, Vec<usize>>,
+    /// The functions of a name that have a body, and every call by name.
+    bodies: HashMap<&'t str, Vec<(usize, Node<'t>)>>,
     calls: HashMap<String, Vec<(usize, Node<'t>)>>,
     /// Calls that are given a function by name (`order.let(::pay)`), by that name.
     references: HashMap<&'t str, Vec<(usize, Node<'t>)>>,
@@ -202,6 +214,10 @@ struct Reader<'t> {
     /// The enum class or sealed type of each domain.
     declared: Vec<(usize, usize)>,
     domains: Vec<Domain>,
+    /// What was already read from functions that test a state.
+    asked: RefCell<HashMap<Asked, Option<States>>>,
+    /// Which function a call is of.
+    resolver: OnceCell<Calls<'t>>,
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
@@ -221,6 +237,8 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         events: Vec::new(),
         declared: Vec::new(),
         domains: Vec::new(),
+        asked: RefCell::default(),
+        resolver: OnceCell::new(),
     };
     let ids = r.declare();
     if r.domains.is_empty() {
@@ -277,12 +295,12 @@ impl<'t> Reader<'t> {
                     self.calls.entry(call.name).or_default().push((fi, n));
                 }
                 if n.kind() == "function_declaration" && child(n, "function_body").is_some() {
-                    self.bodies.entry(name_of(n, src)).or_default().push(fi);
+                    self.bodies.entry(name_of(n, src)).or_default().push((fi, n));
                 }
                 if let Some((name, expression, stored)) = answer(n, src)
                     && let Some(class) = class_of(n)
                 {
-                    self.members.entry(name).or_default().push(Member { fi, class, expression, stored });
+                    self.members.entry(name).or_default().push(Member { fi, class, expression, stored, called: n.kind() == "function_declaration" });
                 }
                 if CLASSES.contains(&n.kind()) {
                     classes.push(n);
@@ -520,13 +538,13 @@ impl<'t> Reader<'t> {
         }
         match n.kind() {
             "parenthesized_expression" | "postfix_expression" => n.named_child(0).map(|c| self.object(fi, c, depth + 1)).unwrap_or_default(),
-            "this_expression" => match self.receiver(fi, n) {
-                Some(r) if n.named_child_count() == 0 => self.object(fi, r, depth + 1),
+            "this_expression" => match n.named_child(0).map(|l| text(l, src)) {
+                None => self.nearest(fi, n, None, depth + 1),
                 // `this@Order` is the class or function around it, or one further out.
-                _ => match n.named_child(0).map(|l| text(l, src)) {
-                    Some(l) if class_of(n).is_none_or(|c| name_of(c, src) != l) && trigger_of(n, src).0 != l => path(n, src),
-                    _ => "this".into(),
-                },
+                Some(l) if trigger_of(n, src).0 == l => "this".into(),
+                // In `fun Order.ship()`, the class around it is another object.
+                Some(l) if class_of(n).is_some_and(|c| name_of(c, src) == l) && !extends(n) => "this".into(),
+                _ => path(n, src),
             },
             "simple_identifier" => match self.passed(fi, n, text(n, src)) {
                 Some((r, update)) => format!("{}{}", self.object(fi, r, depth + 1), if update { ".value" } else { "" }),
@@ -573,7 +591,31 @@ impl<'t> Reader<'t> {
 
     /// The object an unqualified property belongs to.
     fn implicit(&self, fi: usize, at: Node<'t>) -> String {
-        self.receiver(fi, at).map_or_else(|| "this".into(), |r| self.object(fi, r, 0))
+        let src = self.src(fi);
+        let name = if at.kind() == "call_expression" { Call::of(at, src).map(|c| c.name) } else { Some(text(at, src).to_string()) };
+        self.nearest(fi, at, name.as_deref(), 0)
+    }
+
+    /// The nearest object that is `this` at a node, of those that have the member `name`.
+    fn nearest(&self, fi: usize, at: Node<'t>, name: Option<&str>, depth: usize) -> String {
+        let receiver = self.receiver(fi, at);
+        let mut cur = at.parent();
+        while let Some(p) = cur.filter(|p| p.kind() != "function_declaration" && !CLASSES.contains(&p.kind())) {
+            if p.kind() == "lambda_literal"
+                && let Some(call) = called(p).and_then(|c| Call::of(c, self.src(fi)))
+            {
+                if AS_THIS.contains(&call.name.as_str()) || call.name == "with" {
+                    if receiver.is_some_and(|r| call.receiver == Some(r) || call.args.first().is_some_and(|a| a.1 == r)) {
+                        break;
+                    }
+                } else if self.resolver().has_this(fi, p, name) {
+                    // `order.edit { }`, a function of the project that takes an `Order.() -> Unit`.
+                    return format!("this#{}", p.id());
+                }
+            }
+            cur = p.parent();
+        }
+        receiver.map_or_else(|| "this".into(), |r| self.object(fi, r, depth))
     }
 
     /// Where this object is made, if that is here: a constructor call, or a `val` set to one.
@@ -720,7 +762,7 @@ impl<'t> Reader<'t> {
             }
             Some(out)
         };
-        if exits(n, src) || n.kind() == "null_literal" {
+        if self.exits(fi, n) || n.kind() == "null_literal" {
             return Some(vec![]);
         }
         match n.kind() {
@@ -766,17 +808,12 @@ impl<'t> Reader<'t> {
     fn given(&self, fi: usize, function: Node<'t>, i: usize, held: &Held) -> Option<Vec<Leaf<'t>>> {
         let src = self.src(fi);
         let name = name_of(function, src);
-        let private = child(function, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == "private"));
+        let private = private(function, src);
         let seen = |file: &usize| !private || *file == fi;
-        if held.hops >= MAX_HOPS || self.bodies.get(name)?.iter().filter(|f| seen(f)).count() != 1 {
+        if held.hops >= MAX_HOPS || self.bodies.get(name)?.iter().filter(|(f, _)| seen(f)).count() != 1 {
             return None;
         }
-        let nodes: Vec<Node> = child(function, "function_value_parameters")
-            .map(named_children)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.kind() == "parameter")
-            .collect();
+        let nodes = parameters(function);
         let params: Vec<&str> = nodes.iter().map(|p| child(*p, "simple_identifier").map(|s| text(s, src)).unwrap_or("")).collect();
         let calls: Vec<&(usize, Node)> = self.calls.get(name)?.iter().filter(|(f, n)| seen(f) && self.meant(fi, function, *f, *n)).collect();
         if calls.len() > MAX_CALLERS {
@@ -863,10 +900,10 @@ impl<'t> Reader<'t> {
             return None;
         }
         let stated = |t: Node| last(&bare(t, src)).to_string();
-        let is_type = |t: &Node| matches!(t.kind(), "user_type" | "nullable_type");
+        let is_named = |t: &Node| matches!(t.kind(), "user_type" | "nullable_type");
         match n.kind() {
             "parenthesized_expression" | "postfix_expression" => self.type_of(fi, n.named_child(0)?, depth + 1),
-            "as_expression" => named_children(n).last().filter(|t| is_type(t)).map(|t| stated(*t)),
+            "as_expression" => named_children(n).last().filter(|t| is_named(t)).map(|t| stated(*t)),
             "this_expression" => match self.receiver(fi, n) {
                 Some(r) => self.type_of(fi, r, depth + 1),
                 None => self.this_type(fi, n),
@@ -889,9 +926,8 @@ impl<'t> Reader<'t> {
                         typed.map(stated).or_else(|| self.type_of(fi, v, depth + 1))
                     }
                     Some(Local::Param(f, i)) => {
-                        let params = child(f, "function_value_parameters").map(named_children)?;
-                        let p = params.into_iter().filter(|p| p.kind() == "parameter").nth(i)?;
-                        named_children(p).into_iter().find(is_type).map(stated)
+                        let p = parameters(f).into_iter().nth(i)?;
+                        named_children(p).into_iter().find(is_named).map(stated)
                     }
                     Some(_) => None,
                     None => self.member_type(fi, class_of(n)?, name, depth),
@@ -1029,7 +1065,7 @@ impl<'t> Reader<'t> {
 
     /// The events between two places that change the state.
     fn events_in(&self, of: &Of, from: usize, to: usize) -> Vec<&Event<'t>> {
-        if of.itself {
+        if of.value.is_some() {
             return vec![];
         }
         let events = &self.events[of.fi];
@@ -1057,7 +1093,7 @@ impl<'t> Reader<'t> {
             }
             let mut all = States::new();
             for (body, before) in ways {
-                match body.map_or(After::Kept, |b| if exits(b, src) { After::In(States::new()) } else { self.after(of, b) }) {
+                match body.map_or(After::Kept, |b| if self.exits(of.fi, b) { After::In(States::new()) } else { self.after(of, b) }) {
                     After::In(states) => all.extend(states),
                     After::Kept if let Some(before) = before => all.extend(before),
                     _ => return After::Unknown,
@@ -1115,7 +1151,7 @@ impl<'t> Reader<'t> {
         }
         let src = self.src(fi);
         let file = &self.code.files[fi];
-        let of = |fi, held: &Held| Of { fi, domain: d, object: held.object.clone(), itself: false };
+        let of = |fi, held: &Held| Of { fi, domain: d, object: held.object.clone(), value: None, hops: 0, choices: 0 };
         let here = of(fi, &t.held);
         let fresh = t.made.is_some_and(|from| !self.touched(&here, from, t.site.start_byte()));
         // Values given under different prior states are different transitions.
@@ -1124,17 +1160,17 @@ impl<'t> Reader<'t> {
             let mut known = None;
             let mut guards = Vec::new();
             if !fresh {
-                let whole = self.known(&here, t.site, None, &mut known, &mut guards);
+                let whole = self.known(&here, t.site, None, None, &mut known, &mut guards);
                 if l.held.hops == 0 {
                     // Tests around the value count if nothing changed since it was read.
                     let inline = l.node.start_byte() >= t.value.start_byte() && l.node.end_byte() <= t.value.end_byte();
                     if inline || whole && !self.touched(&here, l.node.end_byte(), t.site.start_byte()) {
-                        self.known(&here, l.node, None, &mut known, &mut guards);
+                        self.known(&here, l.node, None, None, &mut known, &mut guards);
                     }
                 } else if whole && l.held.hops == 1 {
                     let (name, owner) = trigger_of(l.node, self.src(l.fi));
                     let caller = owner.map_or_else(|| name.clone(), |o| format!("{o}.{name}"));
-                    self.known(&of(l.fi, &l.held), l.node, Some(caller), &mut known, &mut guards);
+                    self.known(&of(l.fi, &l.held), l.node, None, Some(caller), &mut known, &mut guards);
                 }
             }
             match groups.iter_mut().find(|(k, ..)| *k == known) {
@@ -1208,8 +1244,8 @@ impl<'t> Reader<'t> {
         if n.kind() == "parenthesized_expression" {
             return n.named_child(0).is_some_and(|c| self.reads(of, c, depth + 1));
         }
-        if of.itself {
-            return n.kind() == "this_expression";
+        if let Some(v) = &of.value {
+            return matches!(n.kind(), "this_expression" | "simple_identifier") && self.object(of.fi, n, 0) == *v;
         }
         if n.kind() == "simple_identifier"
             && let Some(Local::Init(v, None)) = self.local(of.fi, n, text(n, self.src(of.fi)))
@@ -1235,11 +1271,11 @@ impl<'t> Reader<'t> {
 
     /// The state `n` names in the domain a write changes.
     fn state(&self, of: &Of, fi: usize, n: Node) -> Option<usize> {
-        self.constant(fi, n).filter(|(d, _)| *d == of.domain).map(|(_, v)| v)
+        self.flag_value(of, fi, n).or_else(|| self.constant(fi, n).filter(|(d, _)| *d == of.domain).map(|(_, v)| v))
     }
 
     fn except(&self, of: &Of, states: &States) -> States {
-        (0..self.domains[of.domain].values.len()).filter(|i| !states.contains(i)).collect()
+        (0..self.size(of)).filter(|i| !states.contains(i)).collect()
     }
 
     /// The states of `setOf(A, B)`, or of a property set to one.
@@ -1275,6 +1311,9 @@ impl<'t> Reader<'t> {
         let src = self.src(of.fi);
         let parts = named_children(cond);
         let holds = |states: States, positive: bool| Some(if positive == truth { states } else { self.except(of, &states) });
+        if self.is_flag(of, cond) {
+            return holds(States::from([1]), true);
+        }
         match cond.kind() {
             "parenthesized_expression" => self.implied(of, *parts.first()?, truth, depth + 1),
             "prefix_expression" if text(cond, src).starts_with('!') => self.implied(of, *parts.first()?, !truth, depth + 1),
@@ -1305,12 +1344,18 @@ impl<'t> Reader<'t> {
             }
             "call_expression" => {
                 let call = Call::of(cond, src)?;
+                let asked = || self.passing(of, cond, Outcome::Answered(truth), depth + 1);
                 if call.args.is_empty() && call.lambda.is_none() {
-                    return self.answered(of, call.receiver, &call.name, cond, truth, depth);
+                    // `if (order.canPay(user).isLeft()) return`
+                    return match call.receiver.filter(|_| call.name == if truth { "isRight" } else { "isLeft" }) {
+                        Some(result) => self.passing(of, result, Outcome::Succeeded, depth + 1),
+                        None => self.answered(of, call.receiver, &call.name, cond, truth, depth).or_else(asked),
+                    };
                 }
-                let ([(_, v)], "contains") = (call.args.as_slice(), call.name.as_str()) else { return None };
+                let ([(_, v)], "contains") = (call.args.as_slice(), call.name.as_str()) else { return asked() };
                 self.reads(of, *v, 0).then(|| self.collection(of, of.fi, call.receiver?, 0)).flatten().and_then(|s| holds(s, true))
             }
+            "if_expression" | "when_expression" => self.chosen(of, cond, truth, depth),
             // Where both sides hold, either may say something; where one may hold, both must.
             "conjunction_expression" | "disjunction_expression" => {
                 let [l, r] = parts[..] else { return None };
@@ -1327,14 +1372,24 @@ impl<'t> Reader<'t> {
     fn answered(&self, of: &Of, on: Option<Node<'t>>, name: &str, at: Node<'t>, truth: bool, depth: usize) -> Option<States> {
         let itself = match on {
             Some(o) if self.reads(of, o, 0) => true,
-            Some(o) if Some(self.object(of.fi, o, 0)) == of.object => of.itself,
-            None if of.itself || Some(self.implicit(of.fi, at)) == of.object => of.itself,
+            Some(o) if Some(self.object(of.fi, o, 0)) == of.object => false,
+            None if Some(self.implicit(of.fi, at)) == of.value => true,
+            None if Some(self.implicit(of.fi, at)) == of.object => false,
             _ => return None,
         };
-        let owners = &self.owners[of.domain];
+        let owners = self.owners.get(of.domain)?;
         let mut all = States::new();
         let mut any = false;
-        for m in self.members.get(name)? {
+        // A property of the class around an inner one is not of the inner one's
+        // object, where that has a state of its own.
+        let own = on.is_none().then(|| match self.receiver(of.fi, at) {
+            Some(r) => self.type_of(of.fi, r, 0),
+            None => self.this_type(of.fi, at),
+        });
+        let holds = |t: &String| self.classes.values().any(|(f, c)| owners.contains_key(&(*f, c.id())) && self.related(t, name_of(*c, self.src(*f))));
+        let own = own.flatten().filter(holds);
+        let theirs = |m: &Member| own.as_ref().is_some_and(|t| !self.related(t, name_of(m.class, self.src(m.fi))));
+        for m in self.members.get(name)?.iter().filter(|m| m.called == (at.kind() == "call_expression") && !theirs(m)) {
             let key = (m.fi, m.class.id());
             let mine = if itself { self.declared[of.domain] == key } else { owners.contains_key(&key) };
             if !mine {
@@ -1352,8 +1407,16 @@ impl<'t> Reader<'t> {
             if m.stored && !itself && owners[&key] {
                 return None;
             }
-            let of = Of { fi: m.fi, domain: of.domain, object: Some("this".into()), itself };
-            all.extend(self.implied(&of, m.expression?, truth, depth + 1)?);
+            let this = Some("this".to_string());
+            let (object, value) = if itself { (None, this) } else { (this, None) };
+            let of = Of { fi: m.fi, domain: of.domain, object, value, hops: of.hops, choices: of.choices };
+            let said = match m.expression {
+                Some(e) => self.implied(&of, e, truth, depth + 1),
+                // A function or getter whose answer is not read may give anything.
+                None if itself && m.stored => self.made_with(m.fi, m.class, name, truth),
+                None => None,
+            };
+            all.extend(said?);
             any = true;
         }
         any.then_some(all)
@@ -1411,13 +1474,21 @@ impl<'t> Reader<'t> {
         both(known, mine)
     }
 
-    /// The states the object can be in at `at`, from the tests around it and
-    /// before it, back to the last change. Says whether it got to the start of
-    /// the function without meeting one.
-    fn known(&self, of: &Of, at: Node<'t>, caller: Option<String>, known: &mut Option<States>, guards: &mut Vec<Guard>) -> bool {
+    /// The states the object can be in at `at`, or at its end if that is a block,
+    /// from the tests around it and before it, back to the last change. Says
+    /// whether it got to the start of the function, or to `until`, without meeting one.
+    fn known(
+        &self,
+        of: &Of,
+        at: Node<'t>,
+        until: Option<Node<'t>>,
+        caller: Option<String>,
+        known: &mut Option<States>,
+        guards: &mut Vec<Guard>,
+    ) -> bool {
         let src = self.src(of.fi);
         let file = &self.code.files[of.fi];
-        let all = self.domains[of.domain].values.len();
+        let all = self.size(of);
         let mut learn = |states: Option<States>, by: Node| {
             let Some(states) = states else { return };
             let next = both(known.clone(), Some(states)).unwrap_or_default();
@@ -1428,8 +1499,29 @@ impl<'t> Reader<'t> {
             *known = Some(next);
             guards.push(Guard { caller: caller.clone(), text: one_line(text(by, src), 80), about_state: true, location: loc(file, by) });
         };
+        // What the statements of a block that end by `to` say; false once one changes the state.
+        let before = |block: Node<'t>, to: usize, learn: &mut dyn FnMut(Option<States>, Node)| {
+            for s in named_children(block).into_iter().filter(|s| s.end_byte() <= to).rev() {
+                // What this function last wrote stands over any test before it.
+                match self.after(of, s) {
+                    After::Kept => self.passed_by(of, s, learn),
+                    After::In(states) => {
+                        learn(Some(states), s);
+                        return false;
+                    }
+                    After::Unknown => return false,
+                }
+            }
+            true
+        };
+        if at.kind() == "statements" && !before(at, at.end_byte(), &mut learn) {
+            return false;
+        }
         let mut cur = at;
         while let Some(p) = cur.parent() {
+            if until.is_some_and(|u| u.id() == cur.id()) {
+                return true;
+            }
             match p.kind() {
                 "when_entry" => {
                     if let Some(when) = p.parent().filter(|w| w.kind() == "when_expression") {
@@ -1451,20 +1543,21 @@ impl<'t> Reader<'t> {
                     }
                 }
                 "statements" => {
-                    for s in named_children(p).into_iter().take_while(|s| s.end_byte() <= cur.start_byte()).collect::<Vec<_>>().into_iter().rev() {
-                        // What this function last wrote stands over any test before it.
-                        match self.after(of, s) {
-                            After::Kept => self.passed_by(of, s, &mut learn),
-                            After::In(states) => {
-                                learn(Some(states), s);
-                                return false;
-                            }
-                            After::Unknown => return false,
-                        }
+                    if !before(p, cur.start_byte(), &mut learn) {
+                        return false;
                     }
                 }
                 "lambda_literal" | "anonymous_function" | "for_statement" | "while_statement" | "do_while_statement" if self.reruns(of, p) => {
                     return false;
+                }
+                // `order.canPay(user).map { order.copy(status = PAID) }`
+                "lambda_literal" => {
+                    if let Some(call) = called(p).and_then(|c| Call::of(c, src))
+                        && matches!(call.name.as_str(), "map" | "flatMap" | "onRight")
+                        && let Some(r) = call.receiver
+                    {
+                        learn(self.passing(of, r, Outcome::Succeeded, 0), r);
+                    }
                 }
                 "catch_block" | "finally_block" => {
                     if p.parent().is_some_and(|t| self.touched(of, t.start_byte(), p.start_byte())) {
@@ -1495,7 +1588,7 @@ impl<'t> Reader<'t> {
 
     /// May the state have changed between `v`, where a local read it, and `at`, where the local is used?
     fn stale(&self, of: &Of, v: Node<'t>, at: Node<'t>) -> bool {
-        if of.itself {
+        if of.value.is_some() {
             return false;
         }
         let mut cur = at.parent();
@@ -1525,24 +1618,28 @@ impl<'t> Reader<'t> {
         match s.kind() {
             "if_expression" => {
                 let Some(cond) = s.child_by_field_name("condition") else { return };
-                if s.child_by_field_name("consequence").is_some_and(|c| exits(c, src)) {
+                if s.child_by_field_name("consequence").is_some_and(|c| self.exits(of.fi, c)) {
                     learn(self.implied(of, cond, false, 0), cond);
-                } else if s.child_by_field_name("alternative").is_some_and(|c| exits(c, src)) {
+                } else if s.child_by_field_name("alternative").is_some_and(|c| self.exits(of.fi, c)) {
                     learn(self.implied(of, cond, true, 0), cond);
                 }
             }
             "call_expression" => {
-                if let Some(call) = Call::of(s, src)
-                    && call.receiver.is_none()
-                    && matches!(call.name.as_str(), "require" | "check")
-                    && let Some((_, cond)) = call.args.first()
-                {
-                    learn(self.implied(of, *cond, true, 0), *cond);
+                let Some(call) = Call::of(s, src) else { return };
+                match (call.name.as_str(), call.receiver, call.args.first()) {
+                    ("require" | "check", None, Some((_, cond))) if self.resolver().runs(of.fi, s).is_none() => {
+                        learn(self.implied(of, *cond, true, 0), *cond);
+                    }
+                    // `order.canPay(user).onLeft { return it.left() }`
+                    ("onLeft" | "getOrElse", Some(r), None) if self.leaves_from(of.fi, &call) => {
+                        learn(self.passing(of, r, Outcome::Succeeded, 0), r);
+                    }
+                    _ => learn(self.passing(of, s, Outcome::Returned, 0), s),
                 }
             }
             "when_expression" => {
                 let ways = self.entries(of, s);
-                let leaves = |body: &Option<Node<'t>>| body.is_some_and(|b| exits(b, src));
+                let leaves = |body: &Option<Node<'t>>| body.is_some_and(|b| self.exits(of.fi, b));
                 if !ways.iter().any(|(b, _)| leaves(b)) {
                     return;
                 }
@@ -1564,12 +1661,17 @@ impl<'t> Reader<'t> {
 type Group<'t> = (Option<States>, Vec<Guard>, Vec<usize>, Node<'t>);
 
 /// The state a guard is asked about: a domain's, on one object.
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Of {
     fi: usize,
     domain: usize,
     object: Option<String>,
-    /// Inside the enum class, where the state is `this`.
-    itself: bool,
+    /// What stands for the state itself, where there is no object: `this` inside
+    /// the enum class, or a parameter that is given the state.
+    value: Option<String>,
+    /// How many functions deep this is asked, and how many `if` or `when` that give an answer.
+    hops: usize,
+    choices: usize,
 }
 
 /// The value a call gives a parameter, by name or by place.
@@ -1630,12 +1732,35 @@ fn both(a: Option<States>, b: Option<States>) -> Option<States> {
     }
 }
 
+/// Is a node in a function that extends a type?
+fn extends(n: Node) -> bool {
+    let mut cur = n.parent();
+    while let Some(p) = cur.filter(|p| !CLASSES.contains(&p.kind())) {
+        if p.kind() == "function_declaration" && child(p, "receiver_type").is_some() {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// The last thing a block does, also in the blocks that end it.
+fn end_of(n: Node) -> Node {
+    let mut end = n;
+    while matches!(end.kind(), "control_structure_body" | "statements")
+        && let Some(last) = final_of(end)
+    {
+        end = last;
+    }
+    end
+}
+
 /// Does running this always leave the block: `throw`, `return`, `error(...)`?
 pub(super) fn exits(n: Node, src: &str) -> bool {
+    let n = end_of(n);
     match n.kind() {
         "jump_expression" => true,
         "call_expression" => n.named_child(0).is_some_and(|c| matches!(text(c, src), "error" | "TODO")),
-        "control_structure_body" | "statements" => final_of(n).is_some_and(|s| exits(s, src)),
         _ => false,
     }
 }
