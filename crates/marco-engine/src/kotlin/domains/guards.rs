@@ -69,7 +69,7 @@ impl<'t> Reader<'t> {
         }
         let runs = self.resolver().runs(of.fi, n).filter(|r| r.sure)?;
         // The object that is `this` in the function, where the call shows which.
-        let implicit = || self.implicit(of.fi, n);
+        let implicit = || self.nearest(of.fi, n, None, 0);
         let this = match runs.whose {
             Whose::Receiver => call.receiver.map(|r| self.object(of.fi, r, 0)),
             Whose::Nearest => Some(implicit()),

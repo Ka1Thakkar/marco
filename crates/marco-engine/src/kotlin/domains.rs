@@ -538,13 +538,13 @@ impl<'t> Reader<'t> {
         }
         match n.kind() {
             "parenthesized_expression" | "postfix_expression" => n.named_child(0).map(|c| self.object(fi, c, depth + 1)).unwrap_or_default(),
-            "this_expression" => match self.receiver(fi, n) {
-                Some(r) if n.named_child_count() == 0 => self.object(fi, r, depth + 1),
+            "this_expression" => match n.named_child(0).map(|l| text(l, src)) {
+                None => self.nearest(fi, n, None, depth + 1),
                 // `this@Order` is the class or function around it, or one further out.
-                _ => match n.named_child(0).map(|l| text(l, src)) {
-                    Some(l) if class_of(n).is_none_or(|c| name_of(c, src) != l) && trigger_of(n, src).0 != l => path(n, src),
-                    _ => "this".into(),
-                },
+                Some(l) if trigger_of(n, src).0 == l => "this".into(),
+                // In `fun Order.ship()`, the class around it is another object.
+                Some(l) if class_of(n).is_some_and(|c| name_of(c, src) == l) && !extends(n) => "this".into(),
+                _ => path(n, src),
             },
             "simple_identifier" => match self.passed(fi, n, text(n, src)) {
                 Some((r, update)) => format!("{}{}", self.object(fi, r, depth + 1), if update { ".value" } else { "" }),
@@ -591,7 +591,31 @@ impl<'t> Reader<'t> {
 
     /// The object an unqualified property belongs to.
     fn implicit(&self, fi: usize, at: Node<'t>) -> String {
-        self.receiver(fi, at).map_or_else(|| "this".into(), |r| self.object(fi, r, 0))
+        let src = self.src(fi);
+        let name = if at.kind() == "call_expression" { Call::of(at, src).map(|c| c.name) } else { Some(text(at, src).to_string()) };
+        self.nearest(fi, at, name.as_deref(), 0)
+    }
+
+    /// The nearest object that is `this` at a node, of those that have the member `name`.
+    fn nearest(&self, fi: usize, at: Node<'t>, name: Option<&str>, depth: usize) -> String {
+        let receiver = self.receiver(fi, at);
+        let mut cur = at.parent();
+        while let Some(p) = cur.filter(|p| p.kind() != "function_declaration" && !CLASSES.contains(&p.kind())) {
+            if p.kind() == "lambda_literal"
+                && let Some(call) = called(p).and_then(|c| Call::of(c, self.src(fi)))
+            {
+                if AS_THIS.contains(&call.name.as_str()) || call.name == "with" {
+                    if receiver.is_some_and(|r| call.receiver == Some(r) || call.args.first().is_some_and(|a| a.1 == r)) {
+                        break;
+                    }
+                } else if self.resolver().has_this(fi, p, name) {
+                    // `order.edit { }`, a function of the project that takes an `Order.() -> Unit`.
+                    return format!("this#{}", p.id());
+                }
+            }
+            cur = p.parent();
+        }
+        receiver.map_or_else(|| "this".into(), |r| self.object(fi, r, depth))
     }
 
     /// Where this object is made, if that is here: a constructor call, or a `val` set to one.
@@ -1356,12 +1380,14 @@ impl<'t> Reader<'t> {
         let owners = self.owners.get(of.domain)?;
         let mut all = States::new();
         let mut any = false;
-        // A property of the class around an inner one is not of the inner one's object.
+        // A property of the class around an inner one is not of the inner one's
+        // object, where that has a state of its own.
         let own = on.is_none().then(|| match self.receiver(of.fi, at) {
             Some(r) => self.type_of(of.fi, r, 0),
             None => self.this_type(of.fi, at),
         });
-        let own = own.flatten();
+        let holds = |t: &String| self.classes.values().any(|(f, c)| owners.contains_key(&(*f, c.id())) && self.related(t, name_of(*c, self.src(*f))));
+        let own = own.flatten().filter(holds);
         let theirs = |m: &Member| own.as_ref().is_some_and(|t| !self.related(t, name_of(m.class, self.src(m.fi))));
         for m in self.members.get(name)?.iter().filter(|m| m.called == (at.kind() == "call_expression") && !theirs(m)) {
             let key = (m.fi, m.class.id());
@@ -1704,6 +1730,18 @@ fn both(a: Option<States>, b: Option<States>) -> Option<States> {
         (Some(a), Some(b)) => Some(&a & &b),
         (a, b) => a.or(b),
     }
+}
+
+/// Is a node in a function that extends a type?
+fn extends(n: Node) -> bool {
+    let mut cur = n.parent();
+    while let Some(p) = cur.filter(|p| !CLASSES.contains(&p.kind())) {
+        if p.kind() == "function_declaration" && child(p, "receiver_type").is_some() {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
 }
 
 /// The last thing a block does, also in the blocks that end it.

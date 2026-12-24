@@ -692,7 +692,7 @@ Updates of lifecycles with a prior state, before and after:
 | navikt/familie-ef-sak | 7 | 2 | 3 |
 | spinnaker/keel | 8 | 0 | 1 |
 
-All changed updates were compared with the source and none was wrong. Two reviews with small made-up files did find wrong prior states, and a crash on functions that ask each other. They are fixed, and the main ones are now tests; the table did not change. As before, the rules were written while reading these repositories. Most of the 33 updates still without a prior state are not checked in the source: they test another property (`resultat`, `confirmation`) or nothing.
+All changed updates were compared with the source and none was wrong. Three reviews with small made-up files did find wrong prior states, and a crash on functions that ask each other. They are fixed, and the main ones are now tests; the table did not change. As before, the rules were written while reading these repositories. Most of the 33 updates still without a prior state are not checked in the source: they test another property (`resultat`, `confirmation`) or nothing.
 
 The other gaps listed on 2026-12-22 were counted in the four backends first. None has a write two or more steps away (`cart.order.status = PAID`) or a Java enum. Their `String` properties named as a state are in classes that carry data and are never assigned. SQL that sets a state to a literal was already read. These gaps are still open, but closing them would change nothing here.
 

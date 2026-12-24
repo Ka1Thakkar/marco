@@ -6581,6 +6581,64 @@ fn kotlin_ktor_routes_each_have_their_own_handler() {
 }
 
 #[test]
+fn kotlin_guards_are_about_the_nearest_this() {
+    let moves = |code: &str| {
+        let of = format!(
+            "fun Order.edit(block: Order.() -> Unit) {{ block() }}
+            fun Order.guard() {{ require(status == St.PAID) }}
+            class Note {{ var text = \"\" }}
+            {code}"
+        );
+        let moves = kotlin_order_moves(&of).into_iter().filter_map(|m| {
+            let (change, function) = m.split_once(" @ ")?;
+            (function.rsplit('.').next() == Some("f")).then(|| format!("{change} @ f"))
+        });
+        moves.collect::<Vec<_>>().join(", ")
+    };
+    let svc = |body: &str| {
+        moves(&format!(
+            "class Svc {{\nvar status: St = St.NEW\nval isPaid get() = status == St.PAID\nfun ready() {{ require(status == St.PAID) }}\n{body}\n}}"
+        ))
+    };
+    let paid = "PAID -> SHIPPED @ f";
+    let any = "* -> SHIPPED @ f";
+
+    // `o.edit { }` has the order as `this`, not the service.
+    for guard in ["guard()", "this.guard()", "if (status != St.PAID) return@edit", "if (this.status != St.PAID) return@edit"] {
+        assert_eq!(svc(&format!("fun f(o: Order) {{ o.edit {{\n{guard}\nthis@Svc.status = St.SHIPPED\n}} }}")), any, "{guard}");
+        assert_eq!(svc(&format!("fun f(o: Order) {{ o.edit {{\n{guard}\nstatus = St.SHIPPED\n}} }}")), paid, "{guard}");
+    }
+    assert_eq!(svc("fun Order.f() {\nguard()\nthis@Svc.status = St.SHIPPED\n}"), any, "the order is not the service");
+    // The object of a builder is not one that is meant.
+    assert_eq!(svc("fun f() { val s = buildString {\nready()\nstatus = St.SHIPPED\n} }"), paid);
+
+    // A getter of the class around is about that class's state, unless the inner one has its own.
+    let inner = |own: &str| svc(&format!("inner class In {{\n{own}\nfun f() {{\nif (!isPaid) return\nstatus = St.SHIPPED\n}}\n}}"));
+    assert_eq!(inner(""), paid);
+    assert_eq!(inner("var status: St = St.NEW"), any);
+    assert_eq!(svc("fun Note.f() {\nif (!isPaid) return\nstatus = St.SHIPPED\n}"), paid);
+
+    // A variable called `error` hides Kotlin's only if it can be called.
+    let error = |set: &str| moves(&format!("fun f(o: Order) {{\n{set}\nif (o.status != St.PAID) error(\"x\")\no.status = St.SHIPPED\n}}"));
+    assert_eq!(error("val error = lookup()"), paid);
+    assert_eq!(error("val error = { s: String -> println(s) }"), any);
+    assert_eq!(error("val error = ::println"), any);
+
+    // Only an entry of the enum the guard is in can replace it.
+    let entry = |m: &str| {
+        moves(&format!(
+            "enum class Mode {{\nALL {{\noverride fun allows(o: Order) = true\n}},\nSOME;\nopen fun allows(o: Order) = o.status == St.PAID\n}}
+            open class Checker {{\nopen fun allows(o: Order) = o.status == St.PAID\n}}
+            fun f(m: {m}, o: Order) {{\nif (!m.allows(o)) return\no.status = St.SHIPPED\n}}"
+        ))
+    };
+    assert_eq!(entry("Mode"), any);
+    assert_eq!(entry("Checker"), paid);
+    // `T : Order` is an order.
+    assert_eq!(moves("fun <T : Order> f(o: T) {\no.guard()\no.status = St.SHIPPED\n}"), paid);
+}
+
+#[test]
 fn kotlin_not_is_a_boolean_only_where_no_class_has_its_own() {
     let source = r#"
         package shop
