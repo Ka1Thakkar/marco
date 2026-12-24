@@ -376,8 +376,8 @@ export function MapInspector({ graph }: { graph: Graph }) {
               </div>
               <p className="reason">
                 Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one service's code
-                that marco matched to an endpoint another service serves, often through the URLs its deployment config sets. A
-                database is a service whose image is one, linked from the services whose settings name its host. Links to
+                that marco matched to an endpoint another service serves, often through the URLs its deployment config sets, or
+                a path that an nginx or Apache configuration forwards to it. A database is a service whose image is one, linked from the services whose settings name its host. Links to
                 config servers, registries, message brokers and monitoring are off until you turn on Infrastructure.
               </p>
             </div>

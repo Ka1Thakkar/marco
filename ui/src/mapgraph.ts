@@ -35,7 +35,8 @@ export interface MapNode {
 
 /**
  * One call behind a link: the code that makes it, what it asks for, and the
- * code that answers. For a database or infrastructure link, a setting that names it.
+ * code that answers. For a database or infrastructure link, a setting that names it;
+ * for a reverse proxy, the rule that forwards to it.
  */
 export interface Call {
   setting?: boolean;
@@ -99,6 +100,8 @@ export function toggled(o: MapOptions, p: Protocol): MapOptions {
 }
 
 const RANK: Record<Confidence, number> = { high: 2, medium: 1, low: 0 };
+/** Links between two services that come from settings, and how each is drawn. */
+const SETTINGS: Record<string, Protocol | undefined> = { persistsTo: "data", uses: "infra", requests: "http" };
 const MESSAGES = new Set(["event", "topic", "queue", "stream", "channel", "message"]);
 
 /** `endpoint:http:svc:GET /x` -> `http`. */
@@ -187,12 +190,14 @@ export function systemMap(graph: Graph): SystemMap {
   };
 
   // A service whose settings name a database keeps data in it, and one whose
-  // settings name infrastructure runs on it: one call per setting.
+  // settings name infrastructure runs on it: one call per setting. A reverse
+  // proxy's configuration forwards requests to a service: one call per rule.
   for (const e of graph.edges) {
-    if ((e.kind !== "persistsTo" && e.kind !== "uses") || !nodes.has(e.from) || !nodes.has(e.to)) continue;
+    const protocol = SETTINGS[e.kind];
+    if (!protocol || !nodes.has(e.from) || !nodes.has(e.to)) continue;
     const config = Array.isArray(e.attrs?.config) ? (e.attrs.config as NonNullable<Call["config"]>) : [];
     for (const c of config)
-      add(e.from, e.to, e.kind === "uses" ? "infra" : "data", {
+      add(e.from, e.to, protocol, {
         setting: true,
         client: { name: c.value, location: { file: c.file, line: c.line } },
         endpoint: { id: e.to, name: c.variable },
@@ -274,7 +279,10 @@ export function mapDiff(base: SystemMap, head: SystemMap): SystemMap {
   const baseLinks = new Map(base.links.map((l) => [l.key, l]));
   const headLinks = new Set(head.links.map((l) => l.key));
   const callKeys = (l: MapLink) =>
-    l.calls.map((c) => `${c.endpoint.id}@${c.client.location?.file}:${c.client.location?.line}:${c.confidence}`).sort().join("|");
+    l.calls
+      // A setting is what it says, so a new value on the same line is a change.
+      .map((c) => `${c.endpoint.id}@${c.client.location?.file}:${c.client.location?.line}:${c.confidence}${c.setting ? `:${c.endpoint.name}=${c.client.name}` : ""}`)
+      .sort().join("|");
   const links: MapLink[] = [
     ...head.links.map((l) => {
       const was = baseLinks.get(l.key);

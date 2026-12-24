@@ -164,7 +164,14 @@ pub fn markdown(g: &Graph, all: bool) -> String {
                 .filter(|s| s.kind == marco_graph::EdgeKind::Serves && s.from == e.to)
                 .map(|s| g.node(&s.to).map(|n| n.name.as_str()).unwrap_or(&s.to))
                 .collect();
-            let handled = if handlers.is_empty() { "(not found)".to_string() } else { handlers.join(", ") };
+            let service = g.node(&e.to).is_some_and(|n| n.kind == marco_graph::NodeKind::Service);
+            let handled = if service {
+                "(any route of the service)".to_string()
+            } else if handlers.is_empty() {
+                "(not found)".to_string()
+            } else {
+                handlers.join(", ")
+            };
             if let Some(l) = e.locations.first() {
                 out.push_str(&format!(
                     "| `{}` | `{}` | `{}` | `{}:{}` | {} |\n",

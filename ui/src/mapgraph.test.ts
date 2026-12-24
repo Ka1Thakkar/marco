@@ -188,6 +188,17 @@ it("links a service to the database its settings name, one call per setting", ()
   expect(filterMap(map, { ...DEFAULT_OPTIONS, hidden: ["data"] }).nodes.some((n) => n.id === "service:postgres")).toBe(false);
 });
 
+it("draws what a reverse proxy forwards as calls, one per rule", () => {
+  const rule = (variable: string, line: number) => ({ variable, value: "http://billing:8080", file: "web/nginx.conf", line });
+  const map = systemMap(graph([edge("requests", "service:web", "service:billing", "high", { via: "proxy", config: [rule("/pay", 4), rule("/bills", 8)] })]));
+  const link = map.links.find((l) => l.from === "service:web" && l.to === "service:billing")!;
+  expect([link.protocol, link.confidence]).toEqual(["http", "high"]);
+  expect(link.calls.map((c) => [c.endpoint.name, c.client.name, c.client.location?.line])).toEqual([
+    ["/pay", "http://billing:8080", 4],
+    ["/bills", "http://billing:8080", 8],
+  ]);
+});
+
 it("draws infrastructure only when asked, apart from the calls between the same services", () => {
   const setting = (variable: string) => ({ config: [{ variable, value: "http://users:9411", file: "docker-compose.yml", line: 12 }] });
   const g = graph([
