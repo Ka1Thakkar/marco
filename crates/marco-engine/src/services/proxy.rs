@@ -43,8 +43,23 @@ impl Product {
     /// Does an image run this server? Every other word of its name has to say
     /// nothing: `nginx-unprivileged` is nginx, `nginx-prometheus-exporter` is not.
     fn image(self, image: &str) -> bool {
-        const PLAIN: [&str; 14] =
-            ["unprivileged", "alpine", "slim", "stable", "mainline", "server", "proxy", "reverse", "ssl", "brotli", "php", "fpm", "php7", "php8"];
+        const PLAIN: [&str; 15] = [
+            "unprivileged",
+            "alpine",
+            "slim",
+            "stable",
+            "mainline",
+            "server",
+            "proxy",
+            "reverse",
+            "ssl",
+            "brotli",
+            "php",
+            "fpm",
+            "php7",
+            "php8",
+            "certbot",
+        ];
         let image = basename(image.split('@').next().unwrap_or(image)).to_ascii_lowercase();
         let (name, tag) = image.split_once(':').unwrap_or((&image, ""));
         let words = |text: &str| text.split(['-', '_', '.']).map(String::from).collect::<Vec<_>>();
@@ -208,13 +223,31 @@ fn apache_directives(text: &str) -> Vec<Directive> {
     out
 }
 
-/// Variables a file sets, by the block they are set in, and their values there.
+/// Variables a file sets, by the block they are set in: their values there, and
+/// whether one of them always holds (is not in an `if`).
 #[derive(Default)]
-struct Variables(BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>);
+struct Variables(BTreeMap<String, BTreeMap<usize, (BTreeSet<String>, bool)>>);
 
 impl Variables {
-    fn set(&mut self, name: &str, block: usize, value: &str) {
-        self.0.entry(name.to_string()).or_default().entry(block).or_default().insert(value.to_string());
+    fn set(&mut self, name: &str, block: usize, value: &str, always: bool) {
+        let known = self.0.entry(name.to_string()).or_default().entry(block).or_default();
+        known.0.insert(value.to_string());
+        known.1 |= always;
+    }
+
+    /// The values a variable may have in `blocks`: those of the innermost block
+    /// that always sets it, and those an `if` further in may set. `None` when
+    /// the file does not set it there.
+    fn values(&self, name: &str, blocks: &[usize]) -> Option<BTreeSet<&String>> {
+        let by = self.0.get(name)?;
+        let mut out = BTreeSet::new();
+        for (values, always) in blocks.iter().rev().filter_map(|b| by.get(b)) {
+            out.extend(values);
+            if *always {
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// `text` with its variables filled in, as code in `blocks` (the outermost
@@ -224,14 +257,16 @@ impl Variables {
     /// address holding one names no service.
     fn fill(&self, text: &str, blocks: &[usize]) -> String {
         // Values may name each other, in circles or many times over.
-        self.expand(text, blocks, &mut 64, 0)
+        let out = self.expand(text, blocks, &mut 64, 0);
+        // No address is this long.
+        if out.len() > 2048 { "$".into() } else { out }
     }
 
     fn expand(&self, text: &str, blocks: &[usize], left: &mut usize, depth: usize) -> String {
         let mut out = String::new();
         let mut rest = text;
         while let Some(i) = rest.find('$') {
-            if *left == 0 {
+            if *left == 0 || out.len() > 2048 {
                 break;
             }
             *left -= 1;
@@ -242,9 +277,8 @@ impl Variables {
                 Some((name, next)) => (name, next),
                 None => after.split_at(after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len())),
             };
-            let set = self.0.get(name).and_then(|by| blocks.iter().rev().find_map(|b| by.get(b)));
             let shell = !name.is_empty() && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-            match set.map(|v| v.iter().collect::<Vec<_>>()).as_deref() {
+            match self.values(name, blocks).map(|v| v.into_iter().collect::<Vec<_>>()).as_deref() {
                 Some([one]) if depth < 4 && one.len() <= 2048 => out.push_str(&self.expand(one, blocks, left, depth + 1)),
                 // The path the client asked for.
                 None if matches!(name, "request_uri" | "uri" | "document_uri") => out.push('/'),
@@ -283,11 +317,14 @@ fn within<'d>(directives: &'d [Directive], mut each: impl FnMut(&'d Directive, &
 fn nginx(text: &str) -> Rules {
     let directives = nginx_directives(text);
     let mut set = Variables::default();
-    within(&directives, |d, ids, _| {
-        if let ([word, name, value], Some(block)) = (d.words.as_slice(), ids.last())
+    within(&directives, |d, _, blocks| {
+        if let [word, name, value] = d.words.as_slice()
             && word == "set"
         {
-            set.set(name.trim_start_matches('$'), *block, value);
+            // What an `if` sets may or may not hold after it, in the block around it.
+            let always = blocks.last().is_none_or(|(_, b)| b[0] != "if");
+            let block = blocks.iter().rev().find(|(_, b)| b[0] != "if").map_or(0, |(id, _)| *id);
+            set.set(name.trim_start_matches('$'), block, value, always);
         }
     });
     let mut out = Rules::default();
@@ -318,7 +355,7 @@ fn apache(text: &str) -> Rules {
         if let [word, name, value] = d.words.as_slice()
             && word.eq_ignore_ascii_case("Define")
         {
-            set.set(name, 0, value);
+            set.set(name, 0, value, true);
         }
     });
     let mut out = Rules::default();
@@ -373,8 +410,29 @@ fn group(url: &str) -> Option<String> {
     url.split_once("://").and_then(|(_, rest)| rest.split('/').next()).map(str::to_ascii_lowercase)
 }
 
+/// The folder a server's configuration starts in, for a file in it or in one of
+/// the folders it usually includes: `nginx` for `nginx/conf.d/site.conf`.
+fn tree(rel: &str) -> &str {
+    let mut folder = config::dir(rel);
+    loop {
+        let name = basename(folder).to_ascii_lowercase();
+        let included = name.ends_with(".d")
+            || ["sites", "conf", "vhosts", "upstreams", "snippets", "includes", "include", "servers", "locations"].contains(&name.as_str())
+            || name.starts_with("sites-")
+            || name.starts_with("conf-");
+        if !included {
+            return folder;
+        }
+        folder = config::dir(folder);
+    }
+}
+
 /// The addresses `url` stands for: those behind its upstream or balancer, else itself.
 fn addresses(url: &str, groups: &Groups) -> Vec<String> {
+    // `proxy_pass ${API_URL};`: the whole address is a setting.
+    if url.starts_with("{env:") {
+        return vec![url.to_string()];
+    }
     let Some(name) = group(url).filter(|_| !url.starts_with("unix:")) else { return Vec::new() };
     let http = |member: &String| if member.contains("://") { member.clone() } else { format!("http://{member}") };
     match groups.get(&name) {
@@ -406,9 +464,9 @@ impl Services {
             }
         }
         // An upstream may be in another file of the same server. Which files a
-        // server set up elsewhere reads is unknown: those of one folder.
+        // server set up elsewhere reads is unknown: those of one configuration folder.
         let server = |f: &ConfigFile, product: Product, by: &Runners| {
-            let folder = if *by == Runners::Outside { config::dir(&f.rel).to_string() } else { String::new() };
+            let folder = if *by == Runners::Outside { tree(&f.rel).to_string() } else { String::new() };
             (product, by.clone(), folder)
         };
         let mut shared: BTreeMap<_, Groups> = BTreeMap::new();
@@ -418,6 +476,8 @@ impl Services {
                 groups.entry(name.clone()).or_default().extend(members.iter().cloned());
             }
         }
+        // Names that are an upstream in some file of a server set up elsewhere.
+        let elsewhere: BTreeSet<&String> = found.iter().filter(|(.., by)| *by == Runners::Outside).flat_map(|(_, _, r, _)| r.groups.keys()).collect();
         let mut forwards = Vec::new();
         let mut outside: BTreeMap<Product, Vec<Forward>> = BTreeMap::new();
         for (f, product, rules, by) in &found {
@@ -428,7 +488,12 @@ impl Services {
             };
             for rule in rules.rules.iter().take(MAX_RULES) {
                 // The file's own upstream before one of the same name elsewhere.
-                let own = group(&rule.url).is_some_and(|g| rules.groups.contains_key(&g));
+                let name = group(&rule.url).unwrap_or_default();
+                let own = rules.groups.contains_key(&name);
+                // An upstream this file may or may not see: it may not be a host.
+                if *by == Runners::Outside && !others.contains_key(&name) && elsewhere.contains(&name) {
+                    continue;
+                }
                 let behind = addresses(&rule.url, if own { &rules.groups } else { others });
                 for from in &runners {
                     let env: Vec<&Service> = from.iter().map(|&i| &self.list[i]).collect();
@@ -813,5 +878,35 @@ server { location /e { proxy_pass http://old; } }
         let conf = "# forward to the upstream API, like proxy_pass\nProxyPass / http://api/\n";
         let compose = "services:\n  web: { image: 'php:8.3-apache', volumes: ['./w.conf:/etc/apache2/w.conf'] }\n  api: { build: ./api }\n";
         assert_eq!(forwards(&[("compose.yml", compose), ("w.conf", conf)]), ["web -> api / http://api/ 2 high"]);
+    }
+
+    #[test]
+    fn what_an_if_sets_leaves_the_address_unknown() {
+        let conf = |set: &str| format!("server {{ location / {{ set $up api; {set} proxy_pass http://$up; }} }}");
+        let run = |set: &str| forwards(&[("compose.yml", COMPOSE), ("deploy/nginx/site.conf", &conf(set))]);
+        assert!(run("if ($http_x_canary) { set $up auth; }").is_empty());
+        assert_eq!(run("if ($http_x_canary) { set $other auth; }"), ["web -> api / http://api 1 high"]);
+        // Nor does it replace what the server sets.
+        let conf = "server { set $up api; location / { if ($arg_v) { set $up auth; } proxy_pass http://$up; } }";
+        assert!(forwards(&[("compose.yml", COMPOSE), ("deploy/nginx/site.conf", conf)]).is_empty());
+    }
+
+    #[test]
+    fn a_server_set_up_elsewhere_includes_its_usual_folders() {
+        let compose = ("compose.yml", "services:\n  api: { build: ./api }\n  api-v2: { build: ./v2 }\n");
+        let (pass, upstream) = ("location / { proxy_pass http://api; }", "upstream api { server api-v2:8000; }");
+        let run = |a, b| forwards(&[compose, (a, pass), (b, upstream)]);
+        let v2 = ["nginx -> api-v2 / http://api-v2:8000 1 medium"];
+        assert_eq!(run("deploy/nginx/conf.d/site.conf", "deploy/nginx/nginx.conf"), v2);
+        assert_eq!(run("deploy/nginx/sites/site.conf", "deploy/nginx/upstreams/api.conf"), v2);
+        // Whether `api` is the upstream or the host is unknown.
+        assert!(run("edge/site.conf", "old/api.conf").is_empty());
+    }
+
+    #[test]
+    fn a_setting_may_hold_the_whole_address() {
+        let compose = COMPOSE.replace("API_HOST: api", "API_URL: 'http://api:8000'");
+        let conf = "location / { proxy_pass ${API_URL}; }\nlocation /x { proxy_pass $OTHER; }";
+        assert_eq!(forwards(&[("compose.yml", &compose), ("deploy/nginx/site.conf", conf)]), ["web -> api / http://api:8000 1 high"]);
     }
 }
