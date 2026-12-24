@@ -33,7 +33,7 @@ pub(super) struct Class<'t> {
     pub name: String,
     pub interface: bool,
     /// Simple names of the superclass and the interfaces.
-    pub supers: Vec<String>,
+    supers: Vec<String>,
     /// Field name → simple type name.
     pub fields: HashMap<String, String>,
     /// Method name → declarations with a body.

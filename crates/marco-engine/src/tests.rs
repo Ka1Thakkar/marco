@@ -4887,6 +4887,111 @@ class Page(private val cards: CardClient) {
     assert_eq!(requests(&kotlin), want);
 }
 
+/// Which interface a Feign client inherits from, whose prefix counts, and which
+/// of several methods a call means: a wrong path is worse than none.
+#[test]
+fn feign_inheritance_follows_imports_prefixes_and_overrides() {
+    // Java and Kotlin: the interfaces, then what `cards.<call>` requests.
+    let check = |lang: &str, types: &[(&str, &str)], call: &str, want: &[&str]| {
+        let kotlin = lang == "kt";
+        let user = if kotlin {
+            format!("package shop\nclass Use(val cards: CardClient) {{ fun go() {{ cards.{call} }} }}")
+        } else {
+            format!("package shop;\nclass Use {{ CardClient cards; void go() {{ cards.{call}; }} }}")
+        };
+        let files: Vec<(String, String)> = types
+            .iter()
+            .map(|(package, body)| {
+                let name = body.split("interface ").nth(1).unwrap().split([' ', '<']).next().unwrap();
+                let end = if kotlin { "" } else { ";" };
+                (format!("{package}/src/main/{lang}/{package}/{name}.{lang}"), format!("package {package}{end}\n{body}"))
+            })
+            .chain([(format!("shop/src/main/{lang}/shop/Use.{lang}"), user)])
+            .collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+        let g = index_sources(&files, &[]).unwrap();
+        let mut got: Vec<&str> =
+            g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.trim_start_matches("endpoint:http:")).collect();
+        got.sort();
+        assert_eq!(got, want, "{lang}: {call} on {types:?}");
+    };
+    let feign = |rest: &str| format!("@FeignClient(name = \"cards\") {rest}");
+    let plain = feign("interface CardClient extends CardApi {}");
+    let get = "interface CardApi { @GetMapping(\"/{id}\") String get(String id); }";
+
+    // A `@RequestMapping` without a path is not a prefix.
+    let api = format!("@RequestMapping(produces = \"application/json\") {get}");
+    let client = feign("@RequestMapping(\"/api\") interface CardClient extends CardApi { @GetMapping(\"/own\") String own(); }");
+    check("java", &[("shop", &api), ("shop", &client)], "get(\"1\")", &["GET http://cards/api/{id}"]);
+    check("java", &[("shop", &api), ("shop", &client)], "own()", &["GET http://cards/api/own"]);
+
+    // The interface that is imported or written in full, not another of its name.
+    let away = feign("interface CardClient extends com.lib.CardApi {}");
+    check("java", &[("shop", get), ("shop", &away)], "get(\"1\")", &[]);
+    let lib = format!("import com.lib.CardApi;\n{plain}");
+    check("java", &[("billing", get), ("shop", &lib)], "get(\"1\")", &[]);
+    check("java", &[("billing", get), ("shop", &plain)], "get(\"1\")", &[]);
+    let star = format!("import billing.*;\n{plain}");
+    check("java", &[("billing", get), ("shop", &star)], "get(\"1\")", &["GET http://cards/{id}"]);
+
+    // One interface's prefix is not another's, and the nearest one counts.
+    let prefixed = format!("@RequestMapping(\"/cards\") {get}");
+    let health = "interface HealthApi { @GetMapping(\"/health\") String health(); }";
+    let both = feign("interface CardClient extends CardApi, HealthApi {}");
+    check("java", &[("shop", &prefixed), ("shop", health), ("shop", &both)], "health()", &["GET http://cards/health"]);
+    check("java", &[("shop", &prefixed), ("shop", health), ("shop", &both)], "get(\"1\")", &["GET http://cards/cards/{id}"]);
+    let base = "@RequestMapping(\"/base\") interface Base { @GetMapping(\"/b\") String b(); }";
+    let middle = prefixed.replace("CardApi {", "CardApi extends Base {");
+    check("java", &[("shop", base), ("shop", &middle), ("shop", &plain)], "get(\"1\")", &["GET http://cards/cards/{id}"]);
+    check("java", &[("shop", base), ("shop", &middle), ("shop", &plain)], "b()", &["GET http://cards/base/b"]);
+
+    // An override replaces a method however its types are written, whatever the
+    // order of the interfaces. One without a mapping keeps the inherited one.
+    let crud = "interface Crud<T> { @PostMapping(\"/old\") void save(T t, java.lang.String by); }";
+    let client = feign("interface CardClient extends Crud<Card> { @PostMapping(\"/new\") void save(Card c, String by); }");
+    check("java", &[("shop", crud), ("shop", &client)], "save(null, \"\")", &["POST http://cards/new"]);
+    let client = client.replace("@PostMapping(\"/new\") ", "");
+    check("java", &[("shop", crud), ("shop", &client)], "save(null, \"\")", &["POST http://cards/old"]);
+    let narrow = "interface Narrow extends CardApi { @GetMapping(\"/narrow\") String get(String id); }";
+    for order in ["CardApi, Narrow", "Narrow, CardApi"] {
+        let client = feign(&format!("interface CardClient extends {order} {{}}"));
+        check("java", &[("shop", get), ("shop", narrow), ("shop", &client)], "get(\"1\")", &["GET http://cards/narrow"]);
+    }
+
+    // Interfaces that extend each other, and a client path that is not known.
+    let a = "interface CardApi extends Base { @GetMapping(\"/a\") String a(); }";
+    let b = "interface Base extends CardApi { @GetMapping(\"/b\") String b(); }";
+    check("java", &[("shop", a), ("shop", b), ("shop", &plain)], "b()", &["GET http://cards/b"]);
+    let client = plain.replace("\"cards\"", "\"cards\", path = Paths.BASE");
+    check("java", &[("shop", get), ("shop", &client)], "get(\"1\")", &["GET http://cards/{**}"]);
+
+    let get = "interface CardApi { @GetMapping(\"/{id}\") fun get(id: String): String }";
+    let plain = feign("interface CardClient : CardApi");
+    let api = format!("@RequestMapping(produces = [\"application/json\"]) {get}");
+    let client = feign("@RequestMapping(\"/api\") interface CardClient : CardApi");
+    check("kt", &[("shop", &api), ("shop", &client)], "get(\"1\")", &["GET http://cards/api/{id}"]);
+    let lib = format!("import com.lib.CardApi\n{plain}");
+    check("kt", &[("billing", get), ("shop", &lib)], "get(\"1\")", &[]);
+    let alias = "import billing.CardApi as Api\n@FeignClient(name = \"cards\") interface CardClient : Api";
+    check("kt", &[("billing", get), ("shop", alias)], "get(\"1\")", &["GET http://cards/{id}"]);
+    let other = get.replace("/{id}", "/other/{id}");
+    let named = format!("import billing.CardApi\n{plain}");
+    check("kt", &[("billing", get), ("orders", &other), ("shop", &named)], "get(\"1\")", &["GET http://cards/{id}"]);
+    let crud = "interface Crud<T> { @PostMapping(\"/old\") fun save(t: T) }";
+    let client = feign("interface CardClient : Crud<Card> { @PostMapping(\"/new\") override fun save(t: Card) }");
+    check("kt", &[("shop", crud), ("shop", &client)], "save(Card())", &["POST http://cards/new"]);
+    let client = plain.replace("\"cards\"", "\"cards\", path = BASE");
+    check("kt", &[("shop", get), ("shop", &client)], "get(\"1\")", &["GET http://cards/{**}"]);
+
+    // Default and named arguments, and any number of them.
+    let client = feign(
+        "interface CardClient { @GetMapping(\"/by-query\") fun search(q: String): String\n @GetMapping(\"/paged\") fun search(page: Int = 0, size: Int = 20): String\n @GetMapping(\"/ids\") fun search(a: Int, vararg ids: String): String }",
+    );
+    check("kt", &[("shop", &client)], "search(size = 5)", &["GET http://cards/paged"]);
+    check("kt", &[("shop", &client)], "search()", &["GET http://cards/paged"]);
+    check("kt", &[("shop", &client)], "search(1, \"a\", \"b\")", &["GET http://cards/ids"]);
+}
+
 /// `http://localhost:8081` + an unknown path: the port still says which service
 /// is called, and the path is unknown, not `/`.
 #[test]
