@@ -679,7 +679,7 @@ All 19 golden reports and the graphs of the 23 checkouts in other languages are 
 A write often has its check in another function. That function is now read, so the write gets its prior state.
 
 * **Which functions.** One that throws (`validate(order)`), one that returns an Arrow error (`order.canPay(user).onLeft { return it.left() }`, `.getOrElse { throw ... }`, `if (...isLeft()) return`), a project's own `require` (`failIf(order.isPaid) { ... }`, also behind another one), and one that answers yes or no, with or without arguments.
-* **How.** The states the object may be in are found at each way out of the function that is not a failure, and put together. One way out that says nothing of the state leaves the prior state unknown. So does a call that may mean two functions of which one says nothing, an error value that is dropped or only logged, and a guard that writes the state itself. Guards are followed three functions deep.
+* **How.** The states the object may be in are found at each way out of the function that is not a failure, and put together. One way out that says nothing of the state leaves the prior state unknown. So does a call that may mean two functions of which one says nothing, one that may not run (`validator?.validate(order)`), an error value that is dropped or only logged, and a guard that writes the state itself. The function is found as for the calls between functions, and only a certain one counts. Guards are followed three functions deep.
 * **Enum flags.** `enum class Status(val open: Boolean) { NEW(true), DONE(false) }`: `status.open` is read from the entries.
 * A property and a function of one name (`failed` and `failed()`) are now two members.
 
@@ -692,9 +692,11 @@ Updates of lifecycles with a prior state, before and after:
 | navikt/familie-ef-sak | 7 | 2 | 3 |
 | spinnaker/keel | 8 | 0 | 1 |
 
-All changed updates were compared with the source and none was wrong. As before, the rules were written while reading these repositories. Most of the 33 updates still without a prior state are not checked in the source: they test another property (`resultat`, `confirmation`) or nothing.
+All changed updates were compared with the source and none was wrong. A review with small made-up files did find wrong prior states, and a crash on functions that ask each other. Those are fixed and are now tests; the table did not change. As before, the rules were written while reading these repositories. Most of the 33 updates still without a prior state are not checked in the source: they test another property (`resultat`, `confirmation`) or nothing.
 
 The other gaps listed on 2026-12-22 were counted in the four backends first. None has a write two or more steps away (`cart.order.status = PAID`) or a Java enum. Their `String` properties named as a state are in classes that carry data and are never assigned. SQL that sets a state to a literal was already read. These gaps are still open, but closing them would change nothing here.
+
+A default body of an interface is still taken as what runs for `class Service(checks: Checks) : Checks by checks`, also when `checks` overrides it.
 
 Not read yet: a guard whose allowed states depend on its arguments (`canUpdate(whenReady = true)`), one that returns the object it checked (`when (val r = validate(id)) { is Success -> r.value; else -> return r }`), Arrow's `either { ensure(...) }`, `Result`, and rows chosen by a query for their state.
 

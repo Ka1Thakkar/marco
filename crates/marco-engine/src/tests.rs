@@ -6189,6 +6189,42 @@ fn kotlin_guards_in_other_functions_give_the_prior_state() {
     // A guard that calls itself ends.
     assert_eq!(moves("fun guard(o: Order) { guard(o) }", "guard(o)"), any);
 
+    // One that may not run at all.
+    let nullable = "class V { fun guard(o: Order) { require(o.status == St.PAID) }\nfun can(o: Order): Either<E, Unit> = if (o.status == St.PAID) Unit.right() else E.Wrong.left() }\nval v: V? = find()";
+    assert_eq!(moves(nullable, "v!!.guard(o)"), paid);
+    assert_eq!(moves(nullable, "v?.guard(o)"), any);
+    assert_eq!(moves(nullable, "v?.can(o)?.onLeft { return it }"), any);
+    // Functions that ask each other.
+    let asks =
+        "fun Order.a(): Boolean = if (other > 1) status == St.PAID else b()\nfun Order.b(): Boolean = when (status) { St.PAID -> a(); else -> b() }";
+    assert_eq!(moves(asks, "if (!o.a()) return 1"), any);
+
+    // A project's own `check` that takes something else, and an `error` that comes back.
+    assert_eq!(moves("fun check(o: Order) { log() }", "check(o.status == St.PAID)"), paid);
+    assert_eq!(moves("fun check(b: Boolean) { log() }", "check(o.status == St.PAID)"), any);
+    let error = "fun error(s: String) { log(s) }\nfun guard(o: Order) { if (o.status != St.PAID) error(\"x\") }";
+    assert_eq!(moves(error, "guard(o)"), any);
+    assert_eq!(moves(&error.replace("(s: String)", "(s: String): Nothing"), "guard(o)"), paid);
+
+    // The function in the nearest scope is meant, also a property that holds one.
+    let scoped = |class: &str, body: &str| {
+        let own = "fun guard(o: Order) { require(o.status == St.PAID) }";
+        kotlin_order_moves(&format!("{own}\n{class} {{\n{body}\n}}")).pop().unwrap()
+    };
+    let ship = "guard(o)\no.status = St.SHIPPED";
+    let quiet = "fun guard(o: Order) { log(o) }";
+    assert_eq!(scoped("class S", &format!("fun f(o: Order) {{ {ship} }}")), "PAID -> SHIPPED @ S.f");
+    assert_eq!(scoped("class S(private val guard: (Order) -> Unit)", &format!("fun f(o: Order) {{ {ship} }}")), "* -> SHIPPED @ S.f");
+    assert_eq!(scoped("class S", &format!("{quiet}\ninner class J {{\nfun f(o: Order) {{ {ship} }}\n}}")), "* -> SHIPPED @ S.J.f");
+    assert_eq!(scoped("class S", &format!("{quiet}\nfun f(o: Order, c: Bag) {{ with(c) {{ {ship} }} }}")), "* -> SHIPPED @ S.f");
+    // A lambda can stand for a `fun interface`.
+    for (kind, from) in [("fun interface", "*"), ("interface", "PAID")] {
+        let rule =
+            format!("{kind} Rule {{\nfun ok(o: Order)\n}}\nclass Strict : Rule {{\noverride fun ok(o: Order) {{ require(o.status == St.PAID) }}\n}}");
+        let given = format!("{rule}\nfun f(r: Rule, o: Order) {{ r.ok(o)\no.status = St.SHIPPED }}");
+        assert_eq!(kotlin_order_moves(&given), [format!("{from} -> SHIPPED @ f")], "{kind}");
+    }
+
     // The answer an enum's entries are made with.
     let flags = r#"
         package shop
@@ -6203,6 +6239,13 @@ fn kotlin_guards_in_other_functions_give_the_prior_state() {
     "#;
     let g = index_sources(&[("src/Door.kt", flags)], &[]).unwrap();
     assert_eq!(kotlin_moves(&g, "Flag"), ["A|B -> C @ Door.shut"]);
+    // Not when it can change, or a function of the name answers in its own way.
+    let can_change = flags.replace("private val open", "var open").replace("fun open() = open\n", "\n").replace("flag.open()", "flag.open");
+    let own_way = flags.replace("fun open() = open\n", "fun open(): Boolean { if (odd()) return true\nreturn open }\n");
+    for source in [can_change, own_way] {
+        let g = index_sources(&[("src/Door.kt", &source)], &[]).unwrap();
+        assert_eq!(kotlin_moves(&g, "Flag"), ["* -> C @ Door.shut"], "{source}");
+    }
 }
 
 #[test]

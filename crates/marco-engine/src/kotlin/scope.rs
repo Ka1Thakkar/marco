@@ -280,6 +280,21 @@ pub(super) fn declared<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(&'s str, Op
     Some((text(child(v, "simple_identifier")?, src), named_children(v).into_iter().find(is_type), declared_value(n)))
 }
 
+/// Has a declaration this modifier?
+pub(super) fn marked(n: Node, word: &str, src: &str) -> bool {
+    child(n, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == word))
+}
+
+pub(super) fn private(n: Node, src: &str) -> bool {
+    marked(n, "private", src)
+}
+
+/// The parameters of a function, without their modifiers and defaults.
+pub(super) fn parameters(f: Node) -> Vec<Node> {
+    let all = child(f, "function_value_parameters").map(named_children).unwrap_or_default();
+    all.into_iter().filter(|p| p.kind() == "parameter").collect()
+}
+
 pub(super) fn class_of(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {

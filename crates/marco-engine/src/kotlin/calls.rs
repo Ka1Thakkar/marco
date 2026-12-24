@@ -21,7 +21,7 @@ use tree_sitter::Node;
 
 use super::domains::exits;
 use super::flow::{CLASSES, Call, caller, child, name_of};
-use super::scope::{Code, Local, called, class_path, declared, dotted, is_type, last, member, reference, trigger_of};
+use super::scope::{Code, Local, called, class_path, declared, dotted, is_type, last, marked, member, private, reference, trigger_of};
 use crate::java::service;
 use crate::lang::{Flow, fn_id};
 use crate::source::SourceFile;
@@ -334,7 +334,7 @@ enum Slot {
     Done(Option<Type>),
 }
 
-struct Calls<'t> {
+pub(super) struct Calls<'t> {
     code: Code<'t>,
     classes: Vec<Class<'t>>,
     /// Class node (file, id) → index.
@@ -424,7 +424,7 @@ fn filled(t: Type, names: &[&str], args: &[Option<Type>]) -> Option<Type> {
 }
 
 impl<'t> Calls<'t> {
-    fn new(files: &'t [SourceFile]) -> Self {
+    pub(super) fn new(files: &'t [SourceFile]) -> Self {
         let mut c = Calls {
             code: Code::new(files),
             classes: Vec::new(),
@@ -949,7 +949,13 @@ impl<'t> Calls<'t> {
             "integer_literal" => Some(Type::holding("Int", vec![])),
             "long_literal" => Some(Type::holding("Long", vec![])),
             "real_literal" => Some(Type::holding(if text(n, src).ends_with(['f', 'F']) { "Float" } else { "Double" }, vec![])),
-            "boolean_literal" => Some(Type::holding("Boolean", vec![])),
+            "boolean_literal"
+            | "equality_expression"
+            | "comparison_expression"
+            | "check_expression"
+            | "conjunction_expression"
+            | "disjunction_expression" => Some(Type::holding("Boolean", vec![])),
+            "prefix_expression" if text(n, src).starts_with('!') => Some(Type::holding("Boolean", vec![])),
             "character_literal" => Some(Type::holding("Char", vec![])),
             "object_literal" => self.this(fi, n).map(|t| Type { exact: true, ..t }),
             "indexing_expression" => self.ty(fi, n.named_child(0)?, depth).and_then(|t| self.element(&t)),
@@ -1778,6 +1784,30 @@ impl<'t> Calls<'t> {
         Vec::new()
     }
 
+    /// The project's functions a call can run, and whether it is certain that
+    /// these are all. `None` when it is not a call of the project's.
+    pub(super) fn runs(&self, fi: usize, n: Node<'t>) -> Option<(Vec<(usize, Node<'t>)>, bool)> {
+        let call = Call::of(n, self.src(fi))?;
+        let f = self.resolve(call.receiver, &call.name, Site { fi, at: n, given: Some(&call), depth: 0, wide: false });
+        // What is written takes another type: more likely a library's function of the name.
+        if f.declared.is_empty() || f.narrow {
+            return None;
+        }
+        // A lambda can stand for a `fun interface`.
+        let lambda = |(fi, f): &(usize, Node<'t>)| {
+            let class = holder(*f).filter(|c| child(*f, "function_body").is_none() && c.kind() == "class_declaration");
+            class.is_some_and(|c| children(c).iter().take_while(|p| p.kind() != "interface").any(|p| text(*p, self.src(*fi)) == "fun"))
+        };
+        let sure = !(f.unsure || f.more || f.functions.is_empty() || f.declared.iter().any(lambda));
+        Some((f.functions, sure))
+    }
+
+    /// Is this a call of a function of the project that comes back? One that
+    /// gives `Nothing` does not.
+    pub(super) fn comes_back(&self, fi: usize, n: Node<'t>) -> bool {
+        self.runs(fi, n).is_some_and(|(all, _)| all.iter().any(|(fi, f)| returns(*f).is_none_or(|t| text(t, self.src(*fi)) != "Nothing")))
+    }
+
     /// The functions a call or a reference runs.
     fn resolve(&self, receiver: Option<Node<'t>>, name: &str, site: Site<'_, 't>) -> Found<'t> {
         let found = self.meant(receiver, name, site);
@@ -2006,15 +2036,6 @@ fn members(class: Node) -> Vec<(Node, bool)> {
         }
     }
     out
-}
-
-/// Has a declaration this modifier?
-fn marked(n: Node, word: &str, src: &str) -> bool {
-    child(n, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == word))
-}
-
-fn private(n: Node, src: &str) -> bool {
-    marked(n, "private", src)
 }
 
 /// A call found in the source, before it goes into the graph.

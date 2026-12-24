@@ -52,43 +52,28 @@ impl<'t> Reader<'t> {
             return if self.stale(of, v, n) { None } else { self.passing(of, v, outcome, depth + 1) };
         }
         let call = Call::of(n, src)?;
+        // `validator?.validate(order)` may not run.
+        if n.named_child(0).and_then(|c| child(c, "navigation_suffix")).is_some_and(|s| text(s, src).starts_with("?.")) {
+            return None;
+        }
         if outcome == Outcome::Succeeded
             && THROUGH.contains(&call.name.as_str())
             && let Some(r) = call.receiver
         {
             return self.passing(of, r, outcome, depth + 1);
         }
-        // Any of the functions the call may mean can have run.
+        let (functions, true) = self.resolver.runs(of.fi, n)? else { return None };
+        // Any of the functions can have run.
         let mut all = States::new();
-        for (fi, f) in self.meanings(of.fi, n, &call) {
-            all.extend(self.learned(of, n, &call, (fi, f), outcome, depth)?);
+        for f in functions {
+            all.extend(self.learned(of, n, &call, f, outcome, depth)?);
         }
-        (!all.is_empty() && all.len() < self.size(of)).then_some(all)
+        self.telling(of, all)
     }
 
-    /// The functions of this project a call may be of.
-    pub(super) fn meanings(&self, fi: usize, n: Node<'t>, call: &Call<'t>) -> Vec<(usize, Node<'t>)> {
-        let Some(all) = self.bodies.get(call.name.as_str()) else { return vec![] };
-        if call.receiver.is_none() && self.local(fi, n, &call.name).is_some() {
-            return vec![];
-        }
-        let given = call.args.len() + usize::from(call.lambda.is_some());
-        let may = |(ffi, f): &&(usize, Node<'t>)| {
-            let src = self.src(*ffi);
-            let near = is_private(*f, src) || function_of(*f).is_some();
-            let member = class_of(*f).is_some();
-            (*ffi == fi || !near)
-                && given <= parameters(*f).len()
-                && (member || self.sees(fi, &self.code.scopes[*ffi].package, &call.name))
-                && self.meant(*ffi, *f, fi, n)
-        };
-        all.iter().filter(may).copied().collect()
-    }
-
-    /// Can a file use a function a package declares outside a class?
-    fn sees(&self, fi: usize, package: &str, name: &str) -> bool {
-        let scope = &self.code.scopes[fi];
-        scope.package == package || scope.stars.iter().any(|s| s == package) || scope.imports.iter().any(|(_, full)| *full == dotted(package, name))
+    /// States that say something: not none, and not all there are.
+    fn telling(&self, of: &Of, states: States) -> Option<States> {
+        (!states.is_empty() && states.len() < self.size(of)).then_some(states)
     }
 
     /// What a call of one function says of the state: by the object or state it
@@ -135,19 +120,22 @@ impl<'t> Reader<'t> {
             return found.clone();
         }
         let of = &key.2;
-        let ends = || {
-            let mut all = States::new();
-            for end in self.ends(fi, f) {
-                let Some(said) = self.given_by(of, end, outcome) else { continue };
-                let mut known = None;
-                self.known(of, end, None, None, &mut known, &mut Vec::new());
-                all.extend(both(known, said)?);
-            }
-            (!all.is_empty() && all.len() < self.size(of)).then_some(all)
-        };
-        let found = ends();
+        let found = self.together(of, self.ends(fi, f), None, outcome, 0).and_then(|all| self.telling(of, all));
         self.asked.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// The states possible at the places that give this outcome, together;
+    /// `None` when one of them says nothing. Tests outside `until` are left out.
+    fn together(&self, of: &Of, places: Vec<Node<'t>>, until: Option<Node<'t>>, outcome: Outcome, depth: usize) -> Option<States> {
+        let mut all = States::new();
+        for place in places {
+            let Some(said) = self.given_by(of, place, outcome, depth) else { continue };
+            let mut known = None;
+            self.known(of, place, until, None, &mut known, &mut Vec::new());
+            all.extend(both(known, said)?);
+        }
+        Some(all)
     }
 
     /// Where a function returns: each value it may give, a bare `return`, and its
@@ -156,13 +144,13 @@ impl<'t> Reader<'t> {
         let src = self.src(fi);
         let Some(body) = child(f, "function_body") else { return vec![] };
         let mut out = Vec::new();
-        returned(body, name_of(f, src), src, &mut out);
+        self.returned(fi, body, name_of(f, src), &mut out);
         if text(body, src).starts_with('=') {
-            out.extend(final_of(body).map(|v| values(v, src)).unwrap_or_default());
+            out.extend(final_of(body).map(|v| self.values(fi, v)).unwrap_or_default());
         } else if named_children(f).iter().find(|c| is_type(c)).is_none_or(|t| text(*t, src) == "Unit") {
             // Any other function has to return a value.
             match child(body, "statements") {
-                Some(s) if exits(s, src) => {}
+                Some(s) if self.exits(fi, s) => {}
                 s => out.push(s.unwrap_or(body)),
             }
         }
@@ -170,7 +158,7 @@ impl<'t> Reader<'t> {
     }
 
     /// What a returned value says of the state if it is of this outcome; `None` when it is not.
-    fn given_by(&self, of: &Of, end: Node<'t>, outcome: Outcome) -> Option<Option<States>> {
+    fn given_by(&self, of: &Of, end: Node<'t>, outcome: Outcome, depth: usize) -> Option<Option<States>> {
         let src = self.src(of.fi);
         match outcome {
             Outcome::Returned => {
@@ -181,26 +169,22 @@ impl<'t> Reader<'t> {
             Outcome::Succeeded => match Call::of(end, src).map(|c| c.name).as_deref() {
                 Some("left" | "Left" | "raise") => None,
                 Some("right" | "Right") => Some(None),
-                _ => Some(self.passing(of, end, outcome, 0)),
+                _ => Some(self.passing(of, end, outcome, depth)),
             },
             Outcome::Answered(truth) if end.kind() == "boolean_literal" => (text(end, src) == truth.to_string()).then_some(None),
-            Outcome::Answered(truth) => Some(self.implied(of, end, truth, 0)),
+            Outcome::Answered(truth) => Some(self.implied(of, end, truth, depth)),
         }
     }
 
-    /// The states in which an `if` or `when` gives `truth`.
-    pub(super) fn chosen(&self, of: &Of, choice: Node<'t>, truth: bool) -> Option<States> {
-        let mut all = States::new();
-        for v in values(choice, self.src(of.fi)) {
-            if v.id() == choice.id() {
-                return None;
-            }
-            let Some(said) = self.given_by(of, v, Outcome::Answered(truth)) else { continue };
-            let mut known = None;
-            self.known(of, v, Some(choice), None, &mut known, &mut Vec::new());
-            all.extend(both(known, said)?);
+    /// The states in which an `if` or `when` gives `truth`. Counts as a function
+    /// deeper: the tests inside may ask for what is being worked out.
+    pub(super) fn chosen(&self, of: &Of, choice: Node<'t>, truth: bool, depth: usize) -> Option<States> {
+        let values = self.values(of.fi, choice);
+        if of.hops >= MAX_GUARDS || values.iter().any(|v| v.id() == choice.id()) {
+            return None;
         }
-        (!all.is_empty()).then_some(all)
+        let of = Of { hops: of.hops + 1, ..of.clone() };
+        self.together(&of, values, Some(choice), Outcome::Answered(truth), depth + 1).filter(|all| !all.is_empty())
     }
 
     /// The entries of an enum class whose Boolean constructor property is `truth`:
@@ -208,7 +192,12 @@ impl<'t> Reader<'t> {
     pub(super) fn made_with(&self, fi: usize, class: Node<'t>, name: &str, truth: bool) -> Option<States> {
         let src = self.src(fi);
         let params = named_children(child(class, "primary_constructor")?).into_iter().filter(|p| p.kind() == "class_parameter");
-        let (at, default) = params.enumerate().find_map(|(i, p)| declared(p, src).filter(|(n, _, _)| *n == name).map(|(_, _, d)| (i, d)))?;
+        let (at, param, default) =
+            params.enumerate().find_map(|(i, p)| declared(p, src).filter(|(n, _, _)| *n == name).map(|(_, _, d)| (i, p, d)))?;
+        // A `var` can have been set since.
+        if child(param, "binding_pattern_kind").is_none_or(|k| text(k, src) != "val") {
+            return None;
+        }
         let entries = named_children(child(class, "enum_class_body")?).into_iter().filter(|e| e.kind() == "enum_entry");
         let mut all = States::new();
         for (state, entry) in entries.enumerate() {
@@ -220,6 +209,57 @@ impl<'t> Reader<'t> {
             }
         }
         Some(all)
+    }
+
+    /// Does running this always leave the block? A project's own `error(...)` that comes back does not.
+    pub(super) fn exits(&self, fi: usize, n: Node<'t>) -> bool {
+        let mut end = n;
+        while matches!(end.kind(), "control_structure_body" | "statements")
+            && let Some(last) = final_of(end)
+        {
+            end = last;
+        }
+        exits(end, self.src(fi)) && !(end.kind() == "call_expression" && self.resolver.comes_back(fi, end))
+    }
+
+    /// Does the lambda given to a call leave the function around it?
+    pub(super) fn leaves_from(&self, fi: usize, call: &Call<'t>) -> bool {
+        let last = call.lambda.and_then(|l| child(l, "statements")).and_then(final_of);
+        last.is_some_and(|s| self.exits(fi, s) && child(s, "label").is_none_or(|l| text(l, self.src(fi)) != call.name))
+    }
+
+    /// The values an expression may give; one that leaves instead gives none.
+    fn values(&self, fi: usize, n: Node<'t>) -> Vec<Node<'t>> {
+        let parts: Vec<Option<Node>> = match n.kind() {
+            "parenthesized_expression" => vec![n.named_child(0)],
+            "control_structure_body" | "statements" => vec![final_of(n)],
+            "if_expression" => vec![n.child_by_field_name("consequence"), n.child_by_field_name("alternative")],
+            "when_expression" => {
+                named_children(n).into_iter().filter(|e| e.kind() == "when_entry").map(|e| child(e, "control_structure_body")).collect()
+            }
+            _ if self.exits(fi, n) => return vec![],
+            _ => return vec![n],
+        };
+        // Something is left out: the whole is all there is to say.
+        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else { return vec![n] };
+        parts.into_iter().flat_map(|p| self.values(fi, p)).collect()
+    }
+
+    /// The values of every `return` of a function, and the bare ones.
+    fn returned(&self, fi: usize, n: Node<'t>, function: &str, out: &mut Vec<Node<'t>>) {
+        let src = self.src(fi);
+        if matches!(n.kind(), "function_declaration" | "anonymous_function" | "object_literal") || CLASSES.contains(&n.kind()) {
+            return;
+        }
+        if n.kind() == "jump_expression" && text(n, src).starts_with("return") && child(n, "label").is_none_or(|l| text(l, src) == function) {
+            match named_children(n).into_iter().rfind(|c| c.kind() != "label" && !c.kind().contains("comment")) {
+                Some(v) => out.extend(self.values(fi, v)),
+                None => out.push(n),
+            }
+        }
+        for c in named_children(n) {
+            self.returned(fi, c, function, out);
+        }
     }
 
     /// The state a Boolean literal is, where a flag is asked about.
@@ -238,50 +278,4 @@ fn within(object: &str, whole: &str) -> Option<String> {
         return (!object.contains(['#', '@'])).then(|| object.to_string());
     }
     object.strip_prefix(whole)?.strip_prefix('.').map(str::to_string)
-}
-
-pub(super) fn parameters(f: Node) -> Vec<Node> {
-    let all = child(f, "function_value_parameters").map(named_children).unwrap_or_default();
-    all.into_iter().filter(|p| p.kind() == "parameter").collect()
-}
-
-pub(super) fn is_private(f: Node, src: &str) -> bool {
-    child(f, "modifiers").is_some_and(|m| text(m, src).split_whitespace().any(|w| w == "private"))
-}
-
-/// Does a lambda given to `call` leave the function around it?
-pub(super) fn leaves_from(call: &Call, src: &str) -> bool {
-    let last = call.lambda.and_then(|l| child(l, "statements")).and_then(final_of);
-    last.is_some_and(|s| exits(s, src) && child(s, "label").is_none_or(|l| text(l, src) != call.name))
-}
-
-/// The values an expression may give; one that leaves instead gives none.
-fn values<'t>(n: Node<'t>, src: &str) -> Vec<Node<'t>> {
-    let parts: Vec<Option<Node>> = match n.kind() {
-        _ if exits(n, src) && !matches!(n.kind(), "control_structure_body" | "statements") => return vec![],
-        "parenthesized_expression" => vec![n.named_child(0)],
-        "control_structure_body" | "statements" => vec![final_of(n)],
-        "if_expression" => vec![n.child_by_field_name("consequence"), n.child_by_field_name("alternative")],
-        "when_expression" => named_children(n).into_iter().filter(|e| e.kind() == "when_entry").map(|e| child(e, "control_structure_body")).collect(),
-        _ => return vec![n],
-    };
-    // Something is left out: the whole is all there is to say.
-    let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else { return vec![n] };
-    parts.into_iter().flat_map(|p| values(p, src)).collect()
-}
-
-/// The values of every `return` of a function, and the bare ones.
-fn returned<'t>(n: Node<'t>, function: &str, src: &str, out: &mut Vec<Node<'t>>) {
-    if matches!(n.kind(), "function_declaration" | "anonymous_function" | "object_literal") || CLASSES.contains(&n.kind()) {
-        return;
-    }
-    if n.kind() == "jump_expression" && text(n, src).starts_with("return") && child(n, "label").is_none_or(|l| text(l, src) == function) {
-        match named_children(n).into_iter().rfind(|c| c.kind() != "label" && !c.kind().contains("comment")) {
-            Some(v) => out.extend(values(v, src)),
-            None => out.push(n),
-        }
-    }
-    for c in named_children(n) {
-        returned(c, function, src, out);
-    }
 }

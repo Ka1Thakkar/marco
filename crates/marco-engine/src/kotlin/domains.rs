@@ -22,9 +22,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use marco_graph::{Confidence, FromSource, WriteKind};
 use tree_sitter::Node;
 
+use super::calls::Calls;
 use super::flow::{CLASSES, Call, annotations, arguments, child, name_of};
 use super::scope::{
-    Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, is_type, last, member, path, referred, trigger_of,
+    Code, Local, bare, called, class_of, declared, declared_value, dotted, function_of, is_type, last, member, parameters, path, private, referred,
+    trigger_of,
 };
 use crate::domains::new_domain;
 use crate::model::{Domain, Guard, Holder, Realm, Transition};
@@ -33,7 +35,7 @@ use crate::syntax::{children, loc, named_children, one_line, text, walk};
 
 mod guards;
 
-use guards::{Asked, Outcome, is_private, leaves_from, parameters};
+use guards::{Asked, Outcome};
 
 /// Observables that hold a value: written through `.value` and the calls below.
 const CELLS: [&str; 5] = ["MutableStateFlow", "MutableLiveData", "MutableState", "MutableSharedFlow", "BehaviorSubject"];
@@ -214,6 +216,8 @@ struct Reader<'t> {
     domains: Vec<Domain>,
     /// What was already read from functions that test a state.
     asked: RefCell<HashMap<Asked, Option<States>>>,
+    /// Which function a call is of.
+    resolver: Calls<'t>,
 }
 
 pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
@@ -234,6 +238,7 @@ pub(super) fn domains(files: &[SourceFile]) -> Vec<Domain> {
         declared: Vec::new(),
         domains: Vec::new(),
         asked: RefCell::default(),
+        resolver: Calls::new(files),
     };
     let ids = r.declare();
     if r.domains.is_empty() {
@@ -733,7 +738,7 @@ impl<'t> Reader<'t> {
             }
             Some(out)
         };
-        if exits(n, src) || n.kind() == "null_literal" {
+        if self.exits(fi, n) || n.kind() == "null_literal" {
             return Some(vec![]);
         }
         match n.kind() {
@@ -779,7 +784,7 @@ impl<'t> Reader<'t> {
     fn given(&self, fi: usize, function: Node<'t>, i: usize, held: &Held) -> Option<Vec<Leaf<'t>>> {
         let src = self.src(fi);
         let name = name_of(function, src);
-        let private = is_private(function, src);
+        let private = private(function, src);
         let seen = |file: &usize| !private || *file == fi;
         if held.hops >= MAX_HOPS || self.bodies.get(name)?.iter().filter(|(f, _)| seen(f)).count() != 1 {
             return None;
@@ -1064,7 +1069,7 @@ impl<'t> Reader<'t> {
             }
             let mut all = States::new();
             for (body, before) in ways {
-                match body.map_or(After::Kept, |b| if exits(b, src) { After::In(States::new()) } else { self.after(of, b) }) {
+                match body.map_or(After::Kept, |b| if self.exits(of.fi, b) { After::In(States::new()) } else { self.after(of, b) }) {
                     After::In(states) => all.extend(states),
                     After::Kept if let Some(before) = before => all.extend(before),
                     _ => return After::Unknown,
@@ -1326,7 +1331,7 @@ impl<'t> Reader<'t> {
                 let ([(_, v)], "contains") = (call.args.as_slice(), call.name.as_str()) else { return asked() };
                 self.reads(of, *v, 0).then(|| self.collection(of, of.fi, call.receiver?, 0)).flatten().and_then(|s| holds(s, true))
             }
-            "if_expression" | "when_expression" => self.chosen(of, cond, truth),
+            "if_expression" | "when_expression" => self.chosen(of, cond, truth, depth),
             // Where both sides hold, either may say something; where one may hold, both must.
             "conjunction_expression" | "disjunction_expression" => {
                 let [l, r] = parts[..] else { return None };
@@ -1374,7 +1379,8 @@ impl<'t> Reader<'t> {
             let of = Of { fi: m.fi, domain: of.domain, object, value, hops: of.hops };
             let said = match m.expression {
                 Some(e) => self.implied(&of, e, truth, depth + 1),
-                None if itself => self.made_with(m.fi, m.class, name, truth),
+                // A function or getter whose answer is not read may give anything.
+                None if itself && m.stored => self.made_with(m.fi, m.class, name, truth),
                 None => None,
             };
             all.extend(said?);
@@ -1579,20 +1585,20 @@ impl<'t> Reader<'t> {
         match s.kind() {
             "if_expression" => {
                 let Some(cond) = s.child_by_field_name("condition") else { return };
-                if s.child_by_field_name("consequence").is_some_and(|c| exits(c, src)) {
+                if s.child_by_field_name("consequence").is_some_and(|c| self.exits(of.fi, c)) {
                     learn(self.implied(of, cond, false, 0), cond);
-                } else if s.child_by_field_name("alternative").is_some_and(|c| exits(c, src)) {
+                } else if s.child_by_field_name("alternative").is_some_and(|c| self.exits(of.fi, c)) {
                     learn(self.implied(of, cond, true, 0), cond);
                 }
             }
             "call_expression" => {
                 let Some(call) = Call::of(s, src) else { return };
                 match (call.name.as_str(), call.receiver, call.args.first()) {
-                    ("require" | "check", None, Some((_, cond))) if self.meanings(of.fi, s, &call).is_empty() => {
+                    ("require" | "check", None, Some((_, cond))) if self.resolver.runs(of.fi, s).is_none() => {
                         learn(self.implied(of, *cond, true, 0), *cond);
                     }
                     // `order.canPay(user).onLeft { return it.left() }`
-                    ("onLeft" | "getOrElse", Some(r), None) if leaves_from(&call, src) => {
+                    ("onLeft" | "getOrElse", Some(r), None) if self.leaves_from(of.fi, &call) => {
                         learn(self.passing(of, r, Outcome::Succeeded, 0), r);
                     }
                     _ => learn(self.passing(of, s, Outcome::Returned, 0), s),
@@ -1600,7 +1606,7 @@ impl<'t> Reader<'t> {
             }
             "when_expression" => {
                 let ways = self.entries(of, s);
-                let leaves = |body: &Option<Node<'t>>| body.is_some_and(|b| exits(b, src));
+                let leaves = |body: &Option<Node<'t>>| body.is_some_and(|b| self.exits(of.fi, b));
                 if !ways.iter().any(|(b, _)| leaves(b)) {
                     return;
                 }
