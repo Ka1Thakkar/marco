@@ -6422,11 +6422,36 @@ fn kotlin_overloads_and_overrides_follow_the_types_that_are_known() {
         ("class R {\n fun pay(e: Refund) { reg.ship() }\n}\nfun f(r: R, e: Ev) {\n (e as Refund).apply { println() }\n r.pay(e)\n}".into(), vec!["f -> R.pay"]),
         // Of two types of a library, the one of that name; with neither known it stays open.
         (format!("{pay}fun f(q: Q, id: BigDecimal) {{ q.load(id) }}"), vec!["f -> P.load"]),
-        (format!("{pay}fun f(q: Q, c: Cli) {{ q.load(c.id()) }}"), vec!["f -> Q.load ?"]),
+        (format!("{pay}fun f(q: Q, c: Cli) {{ q.load(c.id()) }}"), vec!["f -> P.load ?", "f -> Q.load ?"]),
         (format!("{pay}fun f(p: P) {{ p.scale(1.5f) }}"), vec!["f -> P.scale"]),
         // An override does not repeat the default.
         (format!("{repo}fun f(r: Repo) {{ r.save(1) }}"), vec!["f -> Db.save"]),
         (format!("{repo}fun f(d: Db) {{ d.save(1) }}"), vec!["f -> Db.save"]),
+        // The narrower of two overloads, also where the class it extends has it.
+        (
+            "open class P {\n fun pay(e: Refund) { reg.ship() }\n}\nclass Q : P() {\n fun pay(e: Ev) { reg.ship() }\n}\nfun f(q: Q) { q.pay(Refund()) }".into(),
+            vec!["f -> P.pay"],
+        ),
+        // A class nested in the one it extends has its short name in both.
+        (
+            "abstract class Job {\n class Command\n abstract fun run(c: Command)\n}\nclass Pay : Job() {\n override fun run(c: Command) { reg.ship() }\n}\nfun f(j: Job, c: Job.Command) { j.run(c) }".into(),
+            vec!["f -> Pay.run"],
+        ),
+        // A companion's `super` is what the companion extends.
+        (
+            format!("{bases}class S : Other() {{\n companion object : Base1() {{\n override fun put() {{ super.put() }}\n }}\n}}"),
+            vec!["S.put -> Base1.put"],
+        ),
+        // What is added counts too.
+        ("fun f() { listOf(Hd()).plus(Aud()).forEach { it.handle() } }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        ("fun f(i: Int) { listOf(Hd()).getOrElse(i) { Aud() }.handle() }".into(), vec!["f -> Aud.handle ?", "f -> Hd.handle ?"]),
+        // Too many branches: the function of the class they share.
+        (
+            "open class Z {\n open fun go() { reg.ship() }\n}\nclass A : Z() {\n override fun go() { reg.ship() }\n}\nclass B : Z() {\n override fun go() { reg.ship() }\n}\n\
+             class C : Z() {\n override fun go() { reg.ship() }\n}\nclass D : Z() {\n override fun go() { reg.ship() }\n}\n\
+             fun f(x: Int) {\n val z = when (x) {\n 1 -> A()\n 2 -> B()\n 3 -> C()\n else -> D()\n }\n z.go()\n}".into(),
+            vec!["f -> Z.go ?"],
+        ),
         // `super` is about the class around it, not the object of a lambda.
         (
             format!("{bases}class Child : Base1() {{\n override fun put() {{\n Thing().apply {{ super.put() }}\n }}\n}}\nfun f(c: Child) {{ c.put() }}"),
