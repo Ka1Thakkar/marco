@@ -20,7 +20,7 @@ const node = (id: string, kind: string, file: string): N => ({
   locations: [{ file, line: 3 }],
   provenance: high,
 });
-const edge = (kind: string, from: string, to: string, confidence: "high" | "low" = "high", attrs?: Record<string, unknown>, line = 7): E => ({
+const edge = (kind: string, from: string, to: string, confidence: "high" | "medium" | "low" = "high", attrs?: Record<string, unknown>, line = 7): E => ({
   id: `${kind}:${from}->${to}`,
   kind,
   from,
@@ -197,6 +197,14 @@ it("draws what a reverse proxy forwards as calls, one per rule", () => {
     ["/pay", "http://billing:8080", 4],
     ["/bills", "http://billing:8080", 8],
   ]);
+});
+
+it("draws a compose links entry between two services as a setting", () => {
+  const entry = { variable: "links", value: "billing", file: "docker-compose.yml", line: 9 };
+  const map = systemMap(graph([edge("requests", "service:web", "service:billing", "medium", { via: "compose", config: [entry] })]));
+  const link = map.links.find((l) => l.from === "service:web" && l.to === "service:billing")!;
+  expect([link.protocol, link.confidence]).toEqual(["http", "medium"]);
+  expect(link.calls.map((c) => [c.via, c.setting, c.endpoint.name, c.client.name, c.client.location?.line])).toEqual([["compose", true, "links", "billing", 9]]);
 });
 
 it("draws infrastructure only when asked, apart from the calls between the same services", () => {

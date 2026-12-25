@@ -50,6 +50,8 @@ pub(crate) struct Service {
     pub from: Option<String>,
     /// Compose services it `depends_on`, and where.
     pub depends: Vec<(String, Location)>,
+    /// Compose services its older `links` name, and where.
+    pub links: Vec<(String, Location)>,
     /// Workspace files and folders compose mounts, and where in the container.
     pub mounts: Vec<(String, String)>,
     /// The Dockerfiles it is built from.
@@ -72,6 +74,7 @@ impl Service {
             props: BTreeMap::new(),
             from: None,
             depends: Vec::new(),
+            links: Vec::new(),
             mounts: Vec::new(),
             dockerfiles: Vec::new(),
             host_network: false,
@@ -434,10 +437,12 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                         s.depends.push((n.to_ascii_lowercase(), yaml_at(&file.rel, y)));
                     }
                 }
-                // The older `links: ["db:database"]` says the same as `depends_on`.
+                // The older `links: ["db:database"]` says the same as `depends_on`,
+                // and that the service reaches the other by name.
                 for link in svc.get("links").map(Yaml::items).unwrap_or_default() {
                     if let Some(name) = link.str().and_then(|l| l.split(':').next()) {
                         s.depends.push((name.to_ascii_lowercase(), yaml_at(&file.rel, link)));
+                        s.links.push((name.to_ascii_lowercase(), yaml_at(&file.rel, link)));
                     }
                 }
                 // Compose runs in the project's folder.
@@ -985,6 +990,8 @@ impl Services {
         edges.extend(self.persists());
         edges.extend(self.uses());
         edges.extend(self.forwarded());
+        let linked = self.linked(graph, &edges);
+        edges.extend(linked);
         graph.edges.extend(edges);
         graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
         graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1096,6 +1103,41 @@ impl Services {
             }
         }
         found.extend(guessed);
+    }
+
+    /// `requests` edges between application services that compose `links`, when
+    /// nothing else says how they talk. Unlike `depends_on`, which may only order
+    /// their start, a link is there for one container to reach the other.
+    fn linked(&self, graph: &Graph, found: &[Edge]) -> Vec<Edge> {
+        let app = |i: usize| datastore(&self.list[i]).is_none() && !self.infra.contains_key(&i);
+        let files: BTreeMap<&str, &str> = graph.nodes.iter().filter_map(|n| Some((n.id.as_str(), n.locations.first()?.file.as_str()))).collect();
+        let owner = |id: &str| files.get(id).and_then(|f| self.of_file(f)).map(Service::id);
+        // Calls in the code, and a proxy's rules.
+        let mut known: BTreeSet<(String, String)> = found.iter().map(|e| (e.from.clone(), e.to.clone())).collect();
+        for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Requests) {
+            let to = e.attrs.get("service").and_then(|s| s.as_str()).map(String::from).or_else(|| owner(&e.to));
+            known.extend(owner(&e.from).zip(to));
+        }
+        let mut out = Links::new();
+        for (from, s) in self.list.iter().enumerate().filter(|(i, _)| app(*i)) {
+            for (name, at) in &s.links {
+                // A name is one of the same project's; another project may have its own.
+                let called = |d: &Service| d.source == "compose" && d.hosts.contains(name);
+                let here = self.list.iter().position(|d| called(d) && dir(&d.at.file) == dir(&at.file));
+                let Some(to) = here.or_else(|| self.list.iter().position(called)) else { continue };
+                if to == from || !app(to) || out.contains_key(&(from, to)) || known.contains(&(s.id(), self.list[to].id())) {
+                    continue;
+                }
+                out.insert((from, to), (Confidence::Medium, vec![("links".into(), Setting { value: name.clone(), at: at.clone() })]));
+            }
+        }
+        let mut edges = self.edges(out, EdgeKind::Requests, "requests", "services/links", "service");
+        for e in &mut edges {
+            e.attrs.insert("via".into(), json!("compose"));
+            e.attrs.insert("service".into(), json!(e.to));
+            e.provenance.reason = Some("compose links the service to it, but marco found no call between them".into());
+        }
+        edges
     }
 
     fn edges(&self, found: Links, kind: EdgeKind, prefix: &str, rule: &str, what: &str) -> Vec<Edge> {

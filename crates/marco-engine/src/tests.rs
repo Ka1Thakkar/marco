@@ -4887,6 +4887,67 @@ class Page(private val cards: CardClient) {
     assert_eq!(requests(&kotlin), want);
 }
 
+/// Compose `links` between two application services, where nothing else says how
+/// they talk. `depends_on` may only order their start, so it draws nothing.
+#[test]
+fn compose_links_stand_in_for_calls_that_are_not_found() {
+    let compose = r#"
+services:
+  gateway:
+    build: ./gateway
+    links: ["orders:shop", billing, redis, kafka, gateway, gone]
+    depends_on: [users]
+  orders:
+    build: ./orders
+    links:
+      - billing
+  billing:
+    build: ./billing
+  users:
+    build: ./users
+  redis:
+    image: redis:7
+  kafka:
+    image: bitnami/kafka:3
+    links: [orders]
+"#;
+    // Another project with a service of the same name.
+    let other = "services:\n  billing:\n    build: ./own\n  page:\n    build: ./page\n    links: [billing]\n";
+    let call = r#"import express from "express";
+export async function pay() { await fetch("http://billing/pay", { method: "POST" }); }
+"#;
+    let served = r#"import express from "express";
+const app = express();
+app.post("/pay", (req, res) => { res.json({}); });
+"#;
+    let files = [("docker-compose.yml", compose), ("shop/docker-compose.yml", other), ("orders/pay.ts", call), ("billing/server.ts", served)];
+    let g = index_sources(&files, &[]).unwrap();
+    let mut got: Vec<String> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == marco_graph::EdgeKind::Requests)
+        .map(|e| {
+            let via = e.attrs.get("via").and_then(|v| v.as_str()).unwrap_or_default();
+            format!(
+                "{} -> {} {via} {:?} {}",
+                e.from.trim_start_matches("service:"),
+                e.to.trim_start_matches("service:"),
+                e.provenance.confidence,
+                e.locations[0].line
+            )
+        })
+        .collect();
+    got.sort();
+    // The call in the code already links orders to billing.
+    let want = [
+        "fn:orders/pay.ts:pay -> endpoint:http:POST /pay  High 2",
+        "gateway -> billing compose Medium 5",
+        "gateway -> orders compose Medium 5",
+        "page -> shop/billing compose Medium 6",
+    ];
+    assert_eq!(got, want);
+}
+
 /// Which interface a Feign client inherits from, whose prefix counts, and which
 /// of several methods a call means: a wrong path is worse than none.
 #[test]
