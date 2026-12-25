@@ -643,6 +643,25 @@ Five of the 39 missing links between services are found, four by proxy rules and
 
 All 19 goldens and 23 other graphs are identical, so nothing outside the dataset confirms the new links yet. The only other proxy rule in those checkouts, trigger.dev's, forwards to a port that is published in a compose file whose name (`services-compose.yml`) marco does not read, and stays unlinked. Not read: `fastcgi_pass`, `uwsgi_pass` and `grpc_pass`, Apache `RewriteRule ... [P]`, Traefik, Caddy, HAProxy and Kubernetes ingresses.
 
+### Feign clients that inherit their methods, 2026-12-24
+
+`@FeignClient(name = "card-service") interface CardClient extends CardService {}` keeps the mappings in the interface it extends. A call to an inherited method is now a request to the client's own service, with the path the parent gives, in Java and Kotlin.
+
+* **Which parent.** The interface the name means where it is written: by a full name, a named import, the file's own package, then a wildcard import. Of two copies, the client's module sees its own. An interface that is imported from outside the workspace is not looked for under its simple name.
+* **Overrides and prefixes.** A method declared again with a mapping or a body replaces the inherited one, also when the parent's parameter is a type parameter. The path of the nearest `@RequestMapping` counts, the shared interface's before the client's; one interface's prefix is not used for another's methods.
+* **Overloads.** Calls to a Feign or Retrofit method are told apart by their number of arguments, and in Kotlin by named and default ones. Before, a call was linked to the path of every method with that name. Types are not compared: of several methods that fit a call, one that takes exactly its arguments is read as the one meant, before one with default values or varargs.
+* **Unreadable paths.** A mapping or client `path` that is not known (a constant declared outside the workspace) reaches the service but none of its routes. Before, the path was left out, which made the call look like one to the client's base URL.
+* **Constants.** A Java constant used in its own class is read from its own file, also when another module has a class of the same name.
+
+On the dataset above, precision / recall / F1:
+
+| | before | after |
+| --- | --- | --- |
+| Connections | 0.96 / 0.63 / 0.76 | 0.96 / 0.64 / 0.76 |
+| between application services and databases only | 0.98 / 0.52 / 0.68 | 0.98 / 0.54 / 0.70 |
+
+Two more of the missing links between services are found, both in spring-netflix-oss-microservices, and none is wrong. As above, the gap was found by reading this dataset, and none of the other evaluation checkouts uses Feign. Not read: a controller that takes its routes from an interface it implements, which is often the same interface, so such a request reaches the service but no route. All 19 goldens and the 30 other graphs are identical.
+
 ### Kotlin: states, writes and guards, 2026-12-22
 
 Kotlin files gave endpoints and HTTP links only. Their enum classes, and sealed types named as a state (`...State`, `...Status`, `...Stage`, `...Phase`), are now state domains.

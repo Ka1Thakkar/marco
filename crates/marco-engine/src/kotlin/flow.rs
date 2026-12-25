@@ -17,7 +17,8 @@ use marco_graph::Graph;
 use tree_sitter::Node;
 
 use super::calls;
-use super::scope::trigger_of;
+use super::scope::{Scope, class_of, dotted, trigger_of};
+use crate::feign::{self, Declared, Interface, Method, Names, Parameter, UNKNOWN_PATH, overloads};
 use crate::java::{MAPPINGS, REST_TEMPLATE, VERBS, format_spec, join, placeholders, service, spring_path};
 use crate::lang::Flow;
 use crate::source::SourceFile;
@@ -190,8 +191,6 @@ struct Bean<'t> {
     returns: Node<'t>,
 }
 
-type Request = (String, String, &'static str);
-
 struct Cx<'t> {
     files: &'t [SourceFile],
     /// Every class, interface and object: (file, node).
@@ -200,8 +199,9 @@ struct Cx<'t> {
     /// Class → its `@ConfigurationProperties` prefix.
     props: HashMap<usize, String>,
     beans: HashMap<String, Vec<Bean<'t>>>,
-    /// (Feign or Retrofit interface, function) → requests it sends.
-    declared: HashMap<(usize, String), Vec<Request>>,
+    /// (Feign or Retrofit interface, function) → requests it sends, each with
+    /// its function's parameters.
+    declared: Declared,
 }
 
 impl<'t> Cx<'t> {
@@ -650,7 +650,8 @@ impl<'t> Cx<'t> {
         }
     }
 
-    /// Feign interfaces (`@FeignClient`) and Retrofit interfaces (`@GET("users/{id}")`).
+    /// Feign interfaces (`@FeignClient`, whose functions may be those of an
+    /// interface it extends) and Retrofit interfaces (`@GET("users/{id}")`).
     fn declared_clients(&mut self) {
         let mut retrofit = Vec::new();
         for i in 0..self.decls.len() {
@@ -669,40 +670,18 @@ impl<'t> Cx<'t> {
                     (None, Some(n)) => format!("http://{n}"),
                     (None, None) => String::new(),
                 };
-                join(&base, &attr(&["path"]).unwrap_or_default())
+                let path = ann_values(v, &["path"]).first().map(|x| path(*x, src)).unwrap_or_default();
+                if base.is_empty() { base } else { join(&base, &path) }
             });
-            let prefixes: Vec<String> = anns
-                .iter()
-                .find(|(a, _)| a == "RequestMapping")
-                .map(|(_, v)| ann_values(v, &["value", "path"]).iter().filter_map(|x| literal(*x, src)).collect())
-                .filter(|p: &Vec<String>| !p.is_empty())
-                .unwrap_or_else(|| vec![String::new()]);
+            if let Some(base) = feign.filter(|b| !b.is_empty()) {
+                for (name, params, request) in feign::requests(&base, i, |i| self.interface(i)) {
+                    self.declared.entry((i, name)).or_default().push((params, request));
+                }
+                continue;
+            }
             for f in self.members(decl, "function_declaration") {
                 let fname = name_of(f, src).to_string();
                 for (ann, values) in annotations(f, src) {
-                    if let Some(base) = feign.as_deref().filter(|b| !b.is_empty())
-                        && let Some((_, v)) = MAPPINGS.iter().find(|(m, _)| *m == ann)
-                    {
-                        let verbs: Vec<String> = if v.is_empty() {
-                            let given: Vec<String> = ann_values(&values, &["method"]).iter().map(|x| verb(Some(*x), src)).collect();
-                            if given.is_empty() { vec!["GET".into()] } else { given }
-                        } else {
-                            vec![v.to_string()]
-                        };
-                        let mut paths: Vec<String> = ann_values(&values, &["value", "path"]).iter().filter_map(|x| literal(*x, src)).collect();
-                        if paths.is_empty() {
-                            paths.push(String::new());
-                        }
-                        for prefix in &prefixes {
-                            for path in &paths {
-                                for verb in &verbs {
-                                    let url = join(&join(base, &placeholders(prefix)), &placeholders(path));
-                                    self.declared.entry((i, fname.clone())).or_default().push((verb.clone(), url, "feign"));
-                                }
-                            }
-                        }
-                        continue;
-                    }
                     let (verb, path) = match ann.as_str() {
                         a if HTTP_VERBS.contains(&a) => (ann.clone(), ann_values(&values, &["value"]).first().and_then(|x| literal(*x, src))),
                         "HTTP" => (
@@ -713,7 +692,7 @@ impl<'t> Cx<'t> {
                     };
                     let dynamic = text(f, src).contains("@Url");
                     let Some(path) = path.or_else(|| dynamic.then(String::new)) else { continue };
-                    retrofit.push((i, fname.clone(), verb, if dynamic { "{?}".to_string() } else { path }));
+                    retrofit.push((i, fname.clone(), parameters(f, src), verb, if dynamic { "{?}".to_string() } else { path }));
                 }
             }
         }
@@ -733,14 +712,81 @@ impl<'t> Cx<'t> {
                 bases.entry(class).or_default().insert(call.receiver.and_then(|r| self.fluent(fi, r, 0).1));
             });
         }
-        for (class, f, verb, path) in retrofit {
+        for (class, f, params, verb, path) in retrofit {
             let base = match bases.get(&class).map(|b| b.iter().collect::<Vec<_>>()) {
                 Some(b) if b.len() == 1 => b[0].clone(),
                 _ => None,
             };
             let url = if path == "{?}" { path } else { Self::based(format!("/{}", path.trim_start_matches('/')), base) };
-            self.declared.entry((class, f)).or_default().push((verb, url, "retrofit"));
+            self.declared.entry((class, f)).or_default().push((params, (verb, url, "retrofit")));
         }
+    }
+
+    /// An interface as a Feign client inherits it.
+    fn interface(&self, class: usize) -> Interface {
+        let (fi, decl) = self.decls[class];
+        let src = self.src(fi);
+        let paths = |values: &Args<'t>| -> Vec<String> { ann_values(values, &["value", "path"]).iter().map(|x| path(*x, src)).collect() };
+        let prefix = annotations(decl, src).into_iter().find(|(a, _)| a == "RequestMapping").map(|(_, v)| paths(&v)).unwrap_or_default();
+        let methods = self.members(decl, "function_declaration").into_iter().map(|f| {
+            let mut mappings = Vec::new();
+            for (ann, values) in annotations(f, src) {
+                let Some((_, v)) = MAPPINGS.iter().find(|(m, _)| *m == ann) else { continue };
+                let mut verbs = vec![v.to_string()];
+                if v.is_empty() {
+                    verbs = ann_values(&values, &["method"]).iter().map(|x| verb(Some(*x), src)).collect();
+                    if verbs.is_empty() {
+                        verbs.push("GET".into());
+                    }
+                }
+                let mut paths = paths(&values);
+                if paths.is_empty() {
+                    paths.push(String::new());
+                }
+                mappings.push((verbs, paths));
+            }
+            Method {
+                name: name_of(f, src).to_string(),
+                parameters: parameters(f, src),
+                generics: generics(f, src),
+                body: child(f, "function_body").is_some(),
+                mappings,
+            }
+        });
+        Interface { prefix, generics: generics(decl, src), parents: self.parents(class), methods: methods.collect() }
+    }
+
+    /// The interfaces an interface extends.
+    fn parents(&self, class: usize) -> Vec<Option<usize>> {
+        // The classes around a declaration, the outermost first.
+        let around = |i: usize| {
+            let (fi, decl) = self.decls[i];
+            let mut out: Vec<String> =
+                std::iter::successors(class_of(decl), |c| class_of(*c)).map(|c| name_of(c, self.src(fi)).to_string()).collect();
+            out.reverse();
+            out
+        };
+        let (fi, decl) = self.decls[class];
+        let src = self.src(fi);
+        let Scope { package, imports, stars } = Scope::of(&self.files[fi]);
+        let names = Names { package, around: around(class), imports, stars };
+        let module = |i: usize| service(&self.files[self.decls[i].0].rel);
+        let full = |i: usize| {
+            let (fi, decl) = self.decls[i];
+            let outer = around(i).iter().fold(Scope::of(&self.files[fi]).package, |full, c| dotted(&full, c));
+            dotted(&outer, name_of(decl, self.src(fi)))
+        };
+        let supers = named_children(decl).into_iter().filter(|s| s.kind() == "delegation_specifier").filter_map(|s| child(s, "user_type"));
+        supers
+            .map(|t| {
+                let written: String = type_text(t, src).split_whitespace().collect();
+                // An alias (`import shop.CardApi as Api`) stands for another name.
+                let imported = names.imports.iter().find(|(n, _)| *n == written).map_or(written.as_str(), |(_, full)| full);
+                let named = self.by_name.get(last(imported))?.iter().filter(|&&i| i != class && is_interface(self.decls[i].1));
+                let all: Vec<_> = named.map(|&i| (i, full(i), module(i))).collect();
+                feign::meant(&written, &names, module(class), &all)
+            })
+            .collect()
     }
 
     /// Spring routes and Ktor routes.
@@ -918,7 +964,9 @@ impl<'t> Cx<'t> {
                     && let Some(class) = self.class(last(&ty))
                     && let Some(requests) = self.declared.get(&(class, call.name.clone()))
                 {
-                    for (method, url, library) in requests {
+                    let given = call.args.len() + usize::from(call.lambda.is_some());
+                    let named: Vec<&str> = call.args.iter().filter_map(|(k, _)| k.as_deref()).collect();
+                    for (method, url, library) in overloads(requests, given, &named) {
                         found.push((n, method.clone(), url.clone(), library));
                     }
                 }
@@ -945,6 +993,36 @@ impl<'t> Cx<'t> {
         paths.sort_by_key(|p| p.0);
         paths.into_iter().fold(String::new(), |acc, (_, p)| join(&acc, &p))
     }
+}
+
+/// A path given in an annotation.
+fn path(v: Node, src: &str) -> String {
+    literal(v, src).map_or_else(|| UNKNOWN_PATH.into(), |p| placeholders(&p))
+}
+
+/// A function's parameters.
+fn parameters(f: Node, src: &str) -> Vec<Parameter> {
+    let mut out: Vec<Parameter> = Vec::new();
+    let mut rest = false;
+    for c in child(f, "function_value_parameters").map(children).unwrap_or_default() {
+        match c.kind() {
+            "parameter_modifiers" => rest = text(c, src).split_whitespace().any(|w| w == "vararg"),
+            "parameter" => {
+                let ty = named_children(c).last().map(|t| text(*t, src).to_string()).unwrap_or_default();
+                out.push(Parameter { name: name_of(c, src).to_string(), ty, optional: false, rest: std::mem::take(&mut rest) });
+            }
+            // `size: Int = 20`
+            "=" => out.iter_mut().last().into_iter().for_each(|p| p.optional = true),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names of a declaration's type parameters: `T` of `<T : Card>`.
+fn generics(decl: Node, src: &str) -> Vec<String> {
+    let list = child(decl, "type_parameters").map(named_children).unwrap_or_default();
+    list.into_iter().filter_map(|t| child(t, "type_identifier")).map(|t| text(t, src).to_string()).collect()
 }
 
 /// What a function returns: its expression body, or its last `return`.

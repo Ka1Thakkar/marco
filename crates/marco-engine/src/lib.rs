@@ -10,6 +10,7 @@ mod defaults;
 mod domains;
 mod explicit;
 pub mod export;
+mod feign;
 mod flow;
 mod go;
 mod http;
