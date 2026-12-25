@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use super::constants::Constants;
+use super::constants::{Constants, classes_of};
 use super::domains::package_of;
 use super::flow::{Class, DECLS, MAPPINGS, caller, declaration, simple_type, type_of};
 use super::gateway::Forward;
@@ -392,25 +392,37 @@ impl<'a, 't> Http<'a, 't> {
     }
 
     /// The interfaces an interface extends.
-    fn parents(&self, class: usize, decl: Node) -> Vec<usize> {
+    fn parents(&self, class: usize, decl: Node) -> Vec<Option<usize>> {
         let fi = self.classes[class].file;
         let src = self.src(fi);
         let extended =
             named_children(decl).into_iter().filter(|c| c.kind() == "extends_interfaces").flat_map(named_children).flat_map(named_children);
-        let mut names = Names { package: self.packages[fi].clone(), imports: Vec::new(), stars: Vec::new() };
+        let around = classes_of(decl, src).into_iter().map(str::to_string).collect();
+        let mut names = Names { package: self.packages[fi].clone(), around, imports: Vec::new(), stars: Vec::new() };
         for imp in named_children(self.files[fi].tree_root()).into_iter().filter(|n| n.kind() == "import_declaration") {
-            let path = text(imp, src).trim_start_matches("import").trim().trim_end_matches(';').trim();
-            match path.strip_suffix(".*") {
-                Some(package) => names.stars.push(package.to_string()),
-                None => names.imports.push((path.rsplit('.').next().unwrap_or(path).to_string(), path.to_string())),
+            let parts = named_children(imp);
+            let Some(path) = parts.iter().find(|c| matches!(c.kind(), "scoped_identifier" | "identifier")) else { continue };
+            let path: String = text(*path, src).split_whitespace().collect();
+            if parts.iter().any(|c| c.kind() == "asterisk") {
+                names.stars.push(path);
+            } else {
+                names.imports.push((path.rsplit('.').next().unwrap_or(&path).to_string(), path));
             }
         }
         let module = |i: usize| super::flow::service(&self.files[self.classes[i].file].rel);
+        let full = |i: usize| {
+            let c = &self.classes[i];
+            let mut parts = vec![c.package.as_str()];
+            parts.extend(declaration(&self.files[c.file], c).map(|d| classes_of(d, self.src(c.file))).unwrap_or_default());
+            parts.push(&c.name);
+            parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(".")
+        };
         extended
-            .filter_map(|t| {
+            .filter(|t| !t.kind().ends_with("comment"))
+            .map(|t| {
                 let written: String = text(t, src).split('<').next().unwrap_or("").split_whitespace().collect();
                 let named = self.by_name.get(written.rsplit('.').next()?)?.iter().filter(|&&i| i != class && self.classes[i].interface);
-                let all: Vec<_> = named.map(|&i| (i, self.classes[i].package.as_str(), self.classes[i].name.as_str(), module(i))).collect();
+                let all: Vec<_> = named.map(|&i| (i, full(i), module(i))).collect();
                 feign::meant(&written, &names, module(class), &all)
             })
             .collect()

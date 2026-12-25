@@ -17,7 +17,7 @@ use marco_graph::Graph;
 use tree_sitter::Node;
 
 use super::calls;
-use super::scope::{Scope, trigger_of};
+use super::scope::{Scope, class_of, dotted, trigger_of};
 use crate::feign::{self, Declared, Interface, Method, Names, Parameter, UNKNOWN_PATH, overloads};
 use crate::java::{MAPPINGS, REST_TEMPLATE, VERBS, format_spec, join, placeholders, service, spring_path};
 use crate::lang::Flow;
@@ -200,7 +200,7 @@ struct Cx<'t> {
     props: HashMap<usize, String>,
     beans: HashMap<String, Vec<Bean<'t>>>,
     /// (Feign or Retrofit interface, function) → requests it sends, each with
-    /// how many parameters its function takes.
+    /// its function's parameters.
     declared: Declared,
 }
 
@@ -757,21 +757,33 @@ impl<'t> Cx<'t> {
     }
 
     /// The interfaces an interface extends.
-    fn parents(&self, class: usize) -> Vec<usize> {
+    fn parents(&self, class: usize) -> Vec<Option<usize>> {
+        // The classes around a declaration, the outermost first.
+        let around = |i: usize| {
+            let (fi, decl) = self.decls[i];
+            let mut out: Vec<String> =
+                std::iter::successors(class_of(decl), |c| class_of(*c)).map(|c| name_of(c, self.src(fi)).to_string()).collect();
+            out.reverse();
+            out
+        };
         let (fi, decl) = self.decls[class];
         let src = self.src(fi);
         let Scope { package, imports, stars } = Scope::of(&self.files[fi]);
-        let names = Names { package, imports, stars };
+        let names = Names { package, around: around(class), imports, stars };
         let module = |i: usize| service(&self.files[self.decls[i].0].rel);
+        let full = |i: usize| {
+            let (fi, decl) = self.decls[i];
+            let outer = around(i).iter().fold(Scope::of(&self.files[fi]).package, |full, c| dotted(&full, c));
+            dotted(&outer, name_of(decl, self.src(fi)))
+        };
         let supers = named_children(decl).into_iter().filter(|s| s.kind() == "delegation_specifier").filter_map(|s| child(s, "user_type"));
         supers
-            .filter_map(|t| {
+            .map(|t| {
                 let written: String = type_text(t, src).split_whitespace().collect();
                 // An alias (`import shop.CardApi as Api`) stands for another name.
-                let full = names.imports.iter().find(|(n, _)| *n == written).map_or(written.as_str(), |(_, full)| full);
-                let named = self.by_name.get(last(full))?.iter().copied().filter(|&i| i != class && is_interface(self.decls[i].1));
-                let named: Vec<(usize, String)> = named.map(|i| (i, Scope::of(&self.files[self.decls[i].0]).package)).collect();
-                let all: Vec<_> = named.iter().map(|(i, package)| (*i, package.as_str(), last(full), module(*i))).collect();
+                let imported = names.imports.iter().find(|(n, _)| *n == written).map_or(written.as_str(), |(_, full)| full);
+                let named = self.by_name.get(last(imported))?.iter().filter(|&&i| i != class && is_interface(self.decls[i].1));
+                let all: Vec<_> = named.map(|&i| (i, full(i), module(i))).collect();
                 feign::meant(&written, &names, module(class), &all)
             })
             .collect()

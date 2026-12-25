@@ -2,7 +2,7 @@
 //! its interfaces into an `Interface`; which methods a client has, whose prefix
 //! counts and which interface a name means are worked out here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::java::join;
 
@@ -41,23 +41,26 @@ pub(crate) struct Interface {
     /// The paths of its `@RequestMapping`, empty when it gives none.
     pub prefix: Vec<String>,
     pub generics: Vec<String>,
-    pub parents: Vec<usize>,
+    /// What it extends; `None` for one that is not in the workspace.
+    pub parents: Vec<Option<usize>>,
     pub methods: Vec<Method>,
 }
 
 /// The requests a call sends, of those a method name declares: the overloads
 /// that take its number of arguments and the ones it names, else all of them.
-/// As in Java, one that takes any number is only meant when no other fits.
+/// One that takes as many is meant before one that fills in defaults, and that
+/// before one that takes any number.
 pub(crate) fn overloads<'r, R>(requests: &'r [(Vec<Parameter>, R)], given: usize, named: &[&str]) -> impl Iterator<Item = &'r R> {
-    let fits = |ps: &[Parameter], rest: bool| {
+    let level = |ps: &[Parameter]| {
         let least = ps.iter().filter(|p| !p.optional && !p.rest).count();
-        let most = if rest && ps.iter().any(|p| p.rest) { usize::MAX } else { ps.len() };
-        (rest || !ps.iter().any(|p| p.rest)) && (least..=most).contains(&given) && named.iter().all(|n| ps.iter().any(|p| p.name == *n))
+        let rest = ps.iter().any(|p| p.rest);
+        if given < least || (given > ps.len() && !rest) || !named.iter().all(|n| ps.iter().any(|p| p.name == *n)) {
+            return 3;
+        }
+        if rest { 2 } else { u8::from(given < ps.len()) }
     };
-    let exact: Vec<bool> = requests.iter().map(|(ps, _)| fits(ps, false)).collect();
-    let loose: Vec<bool> = requests.iter().map(|(ps, _)| fits(ps, true)).collect();
-    let chosen = [exact, loose].into_iter().find(|c| c.contains(&true)).unwrap_or_else(|| vec![true; requests.len()]);
-    requests.iter().zip(chosen).filter(|(_, c)| *c).map(|((_, r), _)| r)
+    let best = requests.iter().map(|(ps, _)| level(ps)).min();
+    requests.iter().filter(move |(ps, _)| Some(level(ps)) == best).map(|(_, r)| r).collect::<Vec<_>>().into_iter()
 }
 
 /// The requests of each method a client declares or inherits, with the method's
@@ -72,19 +75,19 @@ pub(crate) fn requests(base: &str, client: usize, read: impl Fn(usize) -> Interf
     for i in &order {
         let own = known[i].prefix.as_slice();
         let given = if own.is_empty() { below.get(i).copied().unwrap_or_default() } else { own };
-        for p in &known[i].parents {
+        for p in known[i].parents.iter().flatten().filter(|_| !given.is_empty()) {
             below.entry(*p).or_insert(given);
         }
     }
     let none = [String::new()];
     let mut out = Vec::new();
     // A method declared again replaces the one it inherits.
-    let mut seen: Vec<&Method> = Vec::new();
+    let mut seen: Vec<(usize, &Method)> = Vec::new();
     for i in &order {
         let interface = &known[i];
         // An interface a client shares with the controller says where its routes are.
         let above = match interface.parents.as_slice() {
-            [one] => prefix(*one, &known),
+            [Some(one)] => prefix(*one, &known),
             _ => &[],
         };
         let options = match (*i == client, below.get(i).copied().unwrap_or_default()) {
@@ -94,7 +97,8 @@ pub(crate) fn requests(base: &str, client: usize, read: impl Fn(usize) -> Interf
         let prefixes = options.into_iter().find(|p| !p.is_empty()).unwrap_or(&none);
         for m in &interface.methods {
             // Only a mapping or a body replaces: a method repeated without either keeps its mapping.
-            if seen.iter().any(|s| replaces(s, m, &interface.generics)) || (m.mappings.is_empty() && !m.body) {
+            let replaced = seen.iter().any(|(by, s)| extends(*by, *i, &known) && replaces(s, m, &interface.generics));
+            if replaced || (m.mappings.is_empty() && !m.body) {
                 continue;
             }
             for (verbs, paths) in &m.mappings {
@@ -109,7 +113,7 @@ pub(crate) fn requests(base: &str, client: usize, read: impl Fn(usize) -> Interf
                     }
                 }
             }
-            seen.push(m);
+            seen.push((*i, m));
         }
     }
     out
@@ -123,7 +127,7 @@ fn collect(i: usize, read: &impl Fn(usize) -> Interface, known: &mut HashMap<usi
     let interface = read(i);
     let parents = interface.parents.clone();
     known.insert(i, interface);
-    for p in parents.into_iter().rev() {
+    for p in parents.into_iter().rev().flatten() {
         collect(p, read, known, order);
     }
     order.push(i);
@@ -134,73 +138,94 @@ fn prefix(mut i: usize, known: &HashMap<usize, Interface>) -> &[String] {
     for _ in 0..known.len() {
         let interface = &known[&i];
         match interface.parents.as_slice() {
-            [one] if interface.prefix.is_empty() => i = *one,
+            [Some(one)] if interface.prefix.is_empty() => i = *one,
             _ => return &interface.prefix,
         }
     }
     &[]
 }
 
+/// Does `sub` extend `base`, directly or through others?
+fn extends(sub: usize, base: usize, known: &HashMap<usize, Interface>) -> bool {
+    let mut all = vec![sub];
+    let mut at = 0;
+    while let Some(i) = all.get(at) {
+        let new: Vec<usize> = known[i].parents.iter().flatten().copied().filter(|p| !all.contains(p)).collect();
+        all.extend(new);
+        at += 1;
+    }
+    sub != base && all.contains(&base)
+}
+
 /// Does `by` override `m`, a method of an interface with these type parameters?
 fn replaces(by: &Method, m: &Method, generics: &[String]) -> bool {
+    let generic = |t: &String| generics.contains(t) || m.generics.contains(t);
     let same = |(a, b): (&Parameter, &Parameter)| {
-        let (a, b) = (erased(&a.ty), erased(&b.ty));
-        a == b || generics.iter().chain(&m.generics).any(|g| *g == b)
+        let (a, b) = (words(&a.ty), words(&b.ty));
+        // `java.util.Date` is not `java.sql.Date`, but may be what `Date` means.
+        let word = |(a, b): (&String, &String)| {
+            let last = |t: &str| t.rsplit('.').next().map(str::to_string);
+            a == b || generic(b) || ((!a.contains('.') || !b.contains('.')) && last(a) == last(b))
+        };
+        matches!(b.as_slice(), [one] if generic(one)) || (a.len() == b.len() && a.iter().zip(&b).all(word))
     };
     by.name == m.name && by.parameters.len() == m.parameters.len() && by.parameters.iter().zip(&m.parameters).all(same)
 }
 
-/// A type without its arguments, package and `?`: `java.util.List<Card>` → `List`.
-fn erased(ty: &str) -> String {
+/// The names and signs of a type, without type arguments and `?`:
+/// `(java.util.List<Card>) -> Unit` → `(`, `java.util.List`, `)`, `-`, `>`, `Unit`.
+fn words(ty: &str) -> Vec<String> {
     let mut depth = 0usize;
-    let mut out = String::new();
-    for c in ty.chars().filter(|c| !c.is_whitespace()) {
+    let mut out: Vec<String> = Vec::new();
+    let mut inside = false;
+    for c in ty.chars() {
+        let part = c.is_alphanumeric() || matches!(c, '_' | '.' | '$');
         match c {
             '<' => depth += 1,
             '>' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+            _ if depth > 0 || c == '?' || c.is_whitespace() => {}
+            _ if part && inside => out.iter_mut().last().into_iter().for_each(|w| w.push(c)),
+            _ => out.push(c.to_string()),
         }
+        inside = part && depth == 0;
     }
-    if out.contains('(') { out } else { out.rsplit('.').next().unwrap_or("").trim_end_matches('?').to_string() }
+    out
 }
 
-/// What the names in a file mean: its package, the names its imports give with
-/// what each stands for, and its wildcard imports.
+/// What names mean where an interface is written: the file's package, the
+/// classes around the interface (the outermost first), the names imports give
+/// with what each stands for, and wildcard imports.
 pub(crate) struct Names {
     pub package: String,
+    pub around: Vec<String>,
     pub imports: Vec<(String, String)>,
     pub stars: Vec<String>,
 }
 
-/// The interface a name in a file means, of those with their package and
-/// module. Of two copies of one, each module sees its own.
-pub(crate) fn meant(written: &str, names: &Names, module: Option<&str>, all: &[(usize, &str, &str, Option<&str>)]) -> Option<usize> {
-    // Is `full` the interface `name` of `package`, perhaps inside a class of it?
-    let is = |full: &str, package: &str, name: &str| {
-        let rest = if package.is_empty() { Some(full) } else { full.strip_prefix(package).and_then(|r| r.strip_prefix('.')) };
-        rest.is_some_and(|r| r == name || r.strip_suffix(name).is_some_and(|o| o.ends_with('.') && o.starts_with(char::is_uppercase)))
+/// The interface a name means, of those given with their full name and module.
+/// Of two copies of one, each module sees its own.
+pub(crate) fn meant(written: &str, names: &Names, module: Option<&str>, all: &[(usize, String, Option<&str>)]) -> Option<usize> {
+    let find = |full: &[String]| {
+        let found: Vec<_> = all.iter().filter(|(_, name, _)| full.contains(name)).collect();
+        let near: Vec<_> = found.iter().copied().filter(|(_, _, m)| *m == module).collect();
+        match (near.as_slice(), found.as_slice()) {
+            (_, []) => None,
+            ([one], _) | (_, [one]) => Some(Some(one.0)),
+            _ => Some(None),
+        }
     };
-    let (first, rest) = written.split_once('.').map_or((written, None), |(f, r)| (f, Some(r)));
-    let imported = names.imports.iter().find(|(n, _)| n == first).map(|(_, full)| rest.map_or(full.clone(), |r| format!("{full}.{r}")));
-    let full = imported.or_else(|| first.starts_with(char::is_lowercase).then(|| written.to_string()));
-    // The nearest meaning first: a named import, the file's own package, a wildcard import.
-    let mut levels: BTreeMap<u8, Vec<(usize, Option<&str>)>> = BTreeMap::new();
-    for &(i, package, name, module) in all {
-        let level = match &full {
-            Some(full) if is(full, package, name) => 0,
-            Some(_) => continue,
-            None if written.rsplit('.').next() != Some(name) => continue,
-            None if names.package == package => 1,
-            None if names.stars.iter().any(|s| is(&format!("{s}.{written}"), package, name)) => 2,
-            None => continue,
-        };
-        levels.entry(level).or_default().push((i, module));
+    let own = |around: &[String]| {
+        let parts = std::iter::once(names.package.as_str()).chain(around.iter().map(String::as_str)).chain([written]);
+        [parts.filter(|p| !p.is_empty()).collect::<Vec<_>>().join(".")]
+    };
+    // The nearest meaning counts: the classes around it, then what is imported by name.
+    if let Some(found) = (1..=names.around.len()).rev().find_map(|n| find(&own(&names.around[..n]))) {
+        return found;
     }
-    let found = levels.into_values().next()?;
-    let near: Vec<usize> = found.iter().filter(|(_, m)| *m == module).map(|(i, _)| *i).collect();
-    match (near.as_slice(), found.as_slice()) {
-        ([one], _) | (_, [(one, _)]) => Some(*one),
-        _ => None,
+    let first = written.split('.').next().unwrap_or(written);
+    if let Some((_, full)) = names.imports.iter().find(|(n, _)| n == first) {
+        return find(&[format!("{full}{}", &written[first.len()..])]).flatten();
     }
+    let stars: Vec<String> = names.stars.iter().map(|s| format!("{s}.{written}")).collect();
+    find(&own(&[])).or_else(|| find(&[written.to_string()]).filter(|_| written.contains('.'))).or_else(|| find(&stars)).flatten()
 }

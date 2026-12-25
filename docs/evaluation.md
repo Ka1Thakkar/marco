@@ -649,7 +649,7 @@ All 19 goldens and 23 other graphs are identical, so nothing outside the dataset
 
 * **Which parent.** The interface the name means where it is written: by a full name, a named import, the file's own package, then a wildcard import. Of two copies, the client's module sees its own. An interface that is imported from outside the workspace is not looked for under its simple name.
 * **Overrides and prefixes.** A method declared again with a mapping or a body replaces the inherited one, also when the parent's parameter is a type parameter. The path of the nearest `@RequestMapping` counts, the shared interface's before the client's; one interface's prefix is not used for another's methods.
-* **Overloads.** Calls to a Feign or Retrofit method are told apart by their number of arguments, and in Kotlin by named and default ones. Before, a call was linked to the path of every method with that name. Types are not compared, so a call that fits both a method with varargs and one without is read as the latter.
+* **Overloads.** Calls to a Feign or Retrofit method are told apart by their number of arguments, and in Kotlin by named and default ones. Before, a call was linked to the path of every method with that name. Types are not compared: of several methods that fit a call, one that takes exactly its arguments is read as the one meant, before one with default values or varargs.
 * **Unreadable paths.** A mapping or client `path` that is not known (a constant declared outside the workspace) reaches the service but none of its routes. Before, the path was left out, which made the call look like one to the client's base URL.
 * **Constants.** A Java constant used in its own class is read from its own file, also when another module has a class of the same name.
 

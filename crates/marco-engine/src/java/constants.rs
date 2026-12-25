@@ -20,7 +20,7 @@ pub(super) struct Constants<'t> {
 const DECLS: [&str; 4] = ["class_declaration", "interface_declaration", "enum_declaration", "record_declaration"];
 
 /// The classes a node sits in, outermost first (`["DataDictionary", "Table"]`).
-fn classes_of<'s>(n: Node, src: &'s str) -> Vec<&'s str> {
+pub(super) fn classes_of<'s>(n: Node, src: &'s str) -> Vec<&'s str> {
     let mut out = Vec::new();
     let mut cur = n.parent();
     while let Some(p) = cur {
