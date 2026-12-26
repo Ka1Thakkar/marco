@@ -664,7 +664,7 @@ Two more of the missing links between services are found, both in spring-netflix
 
 ### Compose links between services on the system map, 2026-12-25
 
-A compose `links` entry from one application service to another is now a `requests` edge with medium confidence, when marco finds no call, proxy rule or setting that links the two. `depends_on` between application services still draws nothing: it may only order their start, while a link is there for one container to reach the other. Databases and infrastructure keep the edges they had. A name is a service of the same compose project first.
+A compose `links` entry from one application service to another is now a `requests` edge with medium confidence, when marco matches no call, event or proxy rule from the one to the other. `depends_on` between application services still draws nothing: it may only order their start, while a link is there for one container to reach the other. Databases and infrastructure keep the edges they had. A name only means a service whose compose file is in the same folder.
 
 On the dataset above, precision / recall / F1:
 

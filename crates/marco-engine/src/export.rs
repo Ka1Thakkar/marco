@@ -165,7 +165,9 @@ pub fn markdown(g: &Graph, all: bool) -> String {
                 .map(|s| g.node(&s.to).map(|n| n.name.as_str()).unwrap_or(&s.to))
                 .collect();
             let service = g.node(&e.to).is_some_and(|n| n.kind == marco_graph::NodeKind::Service);
-            let handled = if service {
+            let handled = if e.attrs.get("via").is_some_and(|v| v == "compose") {
+                "(linked in compose, no call found)".to_string()
+            } else if service {
                 "(any route of the service)".to_string()
             } else if handlers.is_empty() {
                 "(not found)".to_string()

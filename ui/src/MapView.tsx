@@ -273,7 +273,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
           <>
             <div className="head">
               <div className="kicker">
-                {{ event: "events", http: "HTTP calls", data: "keeps data in", other: "calls", infra: "runs on" }[link.protocol]}
+                {isCompose(link) ? "linked in compose" : { event: "events", http: "HTTP calls", data: "keeps data in", other: "calls", infra: "runs on" }[link.protocol]}
               </div>
               <h2>
                 <button className="nm" onClick={() => pick(link.from)}>
@@ -405,7 +405,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
 
 /** Why marco drew a link that comes from settings. */
 function settingReason(l: MapLink) {
-  if (isCompose(l)) return "Compose links these two services, but marco found no call between them.";
+  if (isCompose(l)) return "Compose links the first service to the second, but marco matched no call from one to the other.";
   const what = l.protocol === "data" ? "database" : "infrastructure";
   if (l.confidence === "high") return `These settings name the ${what}'s host.`;
   if (l.calls.some((c) => c.endpoint.name === "library"))

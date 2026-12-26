@@ -4920,7 +4920,17 @@ export async function pay() { await fetch("http://billing/pay", { method: "POST"
 const app = express();
 app.post("/pay", (req, res) => { res.json({}); });
 "#;
-    let files = [("docker-compose.yml", compose), ("shop/docker-compose.yml", other), ("orders/pay.ts", call), ("billing/server.ts", served)];
+    let files = [
+        ("docker-compose.yml", compose),
+        ("shop/docker-compose.yml", other),
+        ("orders/pay.ts", call),
+        ("billing/server.ts", served),
+        // `away` is in neither project of that name, and `orders` is another one's here.
+        (
+            "alone/docker-compose.yml",
+            "services:\n  away:\n    build: ./away\n    links: [users]\n  orders:\n    image: acme/orders\n  near:\n    build: ./near\n    links: [orders, \"${PEER:-away}\"]\n",
+        ),
+    ];
     let g = index_sources(&files, &[]).unwrap();
     let mut got: Vec<String> = g
         .edges
@@ -4943,9 +4953,27 @@ app.post("/pay", (req, res) => { res.json({}); });
         "fn:orders/pay.ts:pay -> endpoint:http:POST /pay  High 2",
         "gateway -> billing compose Medium 5",
         "gateway -> orders compose Medium 5",
+        "near -> away compose Medium 9",
         "page -> shop/billing compose Medium 6",
     ];
     assert_eq!(got, want);
+    assert!(crate::export::markdown(&g, true).contains("(linked in compose, no call found)"));
+
+    // An event that several services handle links the publisher to each, and an
+    // unmatched call to a service leaves the link to show where it goes.
+    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
+    let listen = |name: &str| format!("@Service\npublic class {name} {{ @KafkaListener(topics = \"paid\") public void on(String m) {{ }} }}\n");
+    let publish = "@Service\npublic class Orders {\n private KafkaTemplate<String, String> kafka;\n private RestTemplate rest;\n public void pay() { kafka.send(\"paid\", \"x\"); rest.getForObject(\"http://stock/none\", String.class); }\n}\n";
+    let (audit, billing) = (listen("Audit"), listen("Billing"));
+    let files = [
+        ("docker-compose.yml", compose),
+        ("orders/src/main/java/Orders.java", publish),
+        ("audit/src/main/java/Audit.java", audit.as_str()),
+        ("billing/src/main/java/Billing.java", billing.as_str()),
+    ];
+    let g = index_sources(&files, &[]).unwrap();
+    let linked = g.edges.iter().filter(|e| e.attrs.get("via").is_some_and(|v| v == "compose"));
+    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("service:orders", "service:stock")]);
 }
 
 /// Which interface a Feign client inherits from, whose prefix counts, and which
