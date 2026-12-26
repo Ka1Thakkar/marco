@@ -47,6 +47,10 @@ pub(crate) struct Service {
     pub env: BTreeMap<String, Vec<Setting>>,
     /// Spring Boot property → values, the file for every profile first.
     pub props: BTreeMap<String, Vec<Setting>>,
+    /// Spring Boot properties set for every profile, not only some.
+    pub always: BTreeSet<String>,
+    /// Is a Spring property set where it is started (`--zuul.prefix=/x`)?
+    pub started_with: bool,
     /// The image its Dockerfile builds on (`FROM`), for a service built from one.
     pub from: Option<String>,
     /// Compose services it `depends_on`, and where.
@@ -75,6 +79,8 @@ impl Service {
             ports: BTreeSet::new(),
             env: BTreeMap::new(),
             props: BTreeMap::new(),
+            always: BTreeSet::new(),
+            started_with: false,
             from: None,
             depends: Vec::new(),
             projects: BTreeMap::new(),
@@ -118,6 +124,9 @@ pub(crate) struct Services {
     shared: BTreeSet<String>,
     /// Does a config server hand out files of the workspace?
     hands_out: bool,
+    /// Services whose build file has a client library for settings kept elsewhere
+    /// (Spring Cloud Config, Consul, Vault), and those libraries.
+    outside: BTreeMap<usize, Vec<String>>,
     /// Service → the infrastructure it is.
     infra: BTreeMap<usize, Infra>,
     /// Service → the infrastructure its build file has a client library for:
@@ -412,6 +421,9 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 };
                 let s = &mut list[i];
                 *s.projects.entry(base.to_string()).or_default() |= build.is_some();
+                let started = ["command", "entrypoint"].iter().filter_map(|k| svc.get(k));
+                let mut words = started.flat_map(|y| y.str().into_iter().chain(y.items().iter().filter_map(Yaml::str)));
+                s.started_with |= words.any(zuul::passes);
                 s.dockerfiles.extend(own);
                 s.host_network |= svc.get("network_mode").and_then(Yaml::str) == Some("host");
                 if s.root.is_none() {
@@ -652,6 +664,10 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 rest.split_whitespace().find(|w| !w.starts_with("--")).map(str::to_string)
             });
         }
+        services.list[i].started_with |= f.text.lines().any(|l| {
+            let l = l.trim_start().to_ascii_uppercase();
+            (l.starts_with("CMD") || l.starts_with("ENTRYPOINT")) && zuul::passes(&l)
+        });
         for l in config::dockerfile_env(&f.text) {
             services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
         }
@@ -673,6 +689,9 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 "server.port" if s.source != "compose" => s.ports.extend(p.value.parse::<u16>().ok()),
                 _ => {}
             }
+            if p.profile.is_empty() && config::spring_profile(&f.rel).unwrap_or("").is_empty() {
+                s.always.insert(p.key.clone());
+            }
             let values = s.props.entry(p.key).or_default();
             if !values.iter().any(|v| v.value == p.value) {
                 values.push(Setting { value: p.value, at });
@@ -685,6 +704,9 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         for (library, line) in config::libraries(&f.rel, &f.text) {
             if let Some((_, infra)) = SERVER_LIBRARIES.iter().find(|(l, _)| *l == library) {
                 services.infra.entry(i).or_insert(*infra);
+            }
+            if zuul::keeps_settings(&library) {
+                services.outside.entry(i).or_default().push(library.clone());
             }
             if let Some((_, product)) = CLIENT_LIBRARIES.iter().find(|(l, _)| *l == library) {
                 services.clients.entry(i).or_default().push((product, library, location(&f.rel, line, 1)));
@@ -769,7 +791,7 @@ impl Services {
         // Each file goes before the ones read so far: a service's own file wins
         // over the one for every service, and no profile over any profile.
         found.sort_by_key(|(name, profile, _, f)| (*name != "application", profile.is_empty(), std::cmp::Reverse(f.rel.clone())));
-        for (name, _, server, f) in found {
+        for (name, profile, server, f) in found {
             let own = self.list.iter().position(|s| s.root.is_some() && s.hosts.contains(&name.to_ascii_lowercase()));
             let to: Vec<usize> = match own {
                 Some(i) => vec![i],
@@ -782,6 +804,9 @@ impl Services {
             }
             for p in config::spring_properties(&f.rel, &f.text).into_iter().rev() {
                 for &i in &to {
+                    if profile.is_empty() && p.profile.is_empty() {
+                        self.list[i].always.insert(p.key.clone());
+                    }
                     let values = self.list[i].props.entry(p.key.clone()).or_default();
                     values.retain(|v| v.value != p.value);
                     values.insert(0, Setting { value: p.value.clone(), at: location(&f.rel, p.line, 1) });
@@ -944,8 +969,7 @@ impl Services {
     }
 
     /// Service nodes, and `contains` edges to the endpoints each one serves.
-    /// `gateways` are the files and lines that turn on a Zuul gateway.
-    pub fn append(&self, graph: &mut Graph, gateways: &[(String, usize)]) {
+    pub fn append(&self, graph: &mut Graph, gateways: &zuul::Gateways) {
         if self.list.is_empty() {
             return;
         }
@@ -1673,7 +1697,7 @@ services:
             edges: Vec::new(),
             state_machines: Vec::new(),
         };
-        s.append(&mut graph, &[]);
+        s.append(&mut graph, &zuul::Gateways::default());
         let edges: Vec<(&str, &str, Vec<String>)> = graph
             .edges
             .iter()

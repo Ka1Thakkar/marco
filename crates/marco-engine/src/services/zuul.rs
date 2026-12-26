@@ -2,101 +2,215 @@
 //! every service in the registry a route by its name (`/orders/**` for
 //! `orders`), with nothing written about it, unless `zuul.ignored-services`
 //! says not to. One that has routes written under `zuul.routes` still has the
-//! others, but the written ones say what it is for. So a gateway is only read when it writes none and all
-//! its configuration is in the workspace: a setting marco cannot see might turn
-//! those routes off.
-
-use std::collections::BTreeSet;
+//! others, but the written ones say what it is for. So a gateway is only read
+//! when it writes none and nothing marco cannot read might change its routes: a
+//! config server elsewhere, a command-line argument, or code.
 
 use super::*;
+use crate::source::SourceFile;
+
+/// What the code of a workspace says about Zuul.
+#[derive(Default)]
+pub(crate) struct Gateways {
+    /// The file and line of each `@EnableZuulProxy`.
+    on: Vec<(String, usize)>,
+    /// Files that change routes in code.
+    custom: Vec<String>,
+}
+
+impl Gateways {
+    pub fn find<'f>(sources: impl Iterator<Item = &'f SourceFile>) -> Gateways {
+        let mut found = Gateways::default();
+        for f in sources.filter(|f| f.rel.ends_with(".java") || f.rel.ends_with(".kt")) {
+            if ["ServiceRouteMapper", "RouteLocator", "ZuulProperties"].iter().any(|w| f.text.contains(w)) {
+                found.custom.push(f.rel.clone());
+            }
+            found.on.extend(enabled(&f.text).map(|line| (f.rel.clone(), line)));
+        }
+        found
+    }
+}
 
 /// The line that makes the application a Zuul gateway with routes by name.
-pub(crate) fn enabled(text: &str) -> Option<usize> {
-    let mut comment = false;
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
-        comment |= line.starts_with("/*");
-        let at = line.find("@EnableZuulProxy").filter(|&at| !comment && !line[..at].contains("//"));
-        if at.is_some_and(|at| !line[at + "@EnableZuulProxy".len()..].starts_with(char::is_alphanumeric)) {
-            return Some(i + 1);
-        }
-        comment &= !line.contains("*/");
+fn enabled(text: &str) -> Option<usize> {
+    const ON: &str = "@EnableZuulProxy";
+    if !text.contains(ON) {
+        return None;
     }
-    None
+    let on = |line: &str| {
+        let Some(at) = line.find(ON) else { return false };
+        line[..at].matches('"').count().is_multiple_of(2) && !line[at + ON.len()..].starts_with(char::is_alphanumeric)
+    };
+    config::uncommented(text).lines().position(on).map(|i| i + 1)
+}
+
+/// Does a word of a command line set a property of Zuul's, or say where the
+/// configuration is?
+pub(super) fn passes(word: &str) -> bool {
+    let word = word.replace(['-', '_', '.'], "").to_ascii_lowercase();
+    ["zuul", "springconfig", "springcloudconfig", "springapplicationjson"].iter().any(|p| word.contains(p))
+}
+
+/// Is a library a client for settings that are kept outside the application?
+pub(super) fn keeps_settings(library: &str) -> bool {
+    library.starts_with("spring-cloud") && !library.contains("server") && (library.contains("config") || library.ends_with("-consul-all"))
 }
 
 /// A key as relaxed binding reads it: `zuul.ignored-services[0]`,
-/// `zuul.ignoredServices` and `ZUUL_IGNORED_SERVICES` are one.
+/// `zuul.ignoredServices` and `ZUUL_IGNOREDSERVICES_0` are one.
 fn canonical(key: &str) -> String {
-    key.split('[').next().unwrap_or(key).replace(['-', '_', '.'], "").to_ascii_lowercase()
+    let key = key.split('[').next().unwrap_or(key);
+    let key = key.rsplit_once('_').filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).map_or(key, |(k, _)| k);
+    key.replace(['-', '_', '.'], "").to_ascii_lowercase()
 }
 
-/// Does a pattern of `zuul.ignored-services` (`*`, `internal-*`) cover a name?
-fn covers(pattern: &str, name: &str) -> bool {
+/// Does a pattern (`*`, `internal-*`) cover a whole word?
+fn covers(pattern: &str, word: &str) -> bool {
     match pattern.split_once('*') {
         Some((before, after)) => {
-            name.len() >= before.len() + after.len() && name.starts_with(before) && (after.contains('*') || name.ends_with(after))
+            let Some(rest) = word.strip_prefix(before) else { return false };
+            let after = after.trim_start_matches('*');
+            after.is_empty() || rest.char_indices().map(|(i, _)| i).chain([rest.len()]).any(|i| covers(after, &rest[i..]))
         }
-        None => pattern == name,
+        None => pattern == word,
     }
+}
+
+/// Does a path pattern (`/**/users/**`, `/user*/**`) cover everything under a path?
+fn closes(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern, path) {
+        (["**"], _) => true,
+        (["**", rest @ ..], _) => (0..=path.len()).any(|i| closes(rest, &path[i..])),
+        ([p, rest @ ..], [first, under @ ..]) => covers(p, first) && closes(rest, under),
+        _ => false,
+    }
+}
+
+/// Is an address on the machine itself, as in settings for development?
+fn local(url: &str) -> bool {
+    url.contains("localhost") || url.contains("127.0.0.1")
 }
 
 impl Services {
-    /// Every value a service sets for a property, in its files or environment.
-    fn set_for(&self, i: usize, key: &str) -> Vec<&str> {
+    /// Every value a service sets for a property, in its files or environment,
+    /// with placeholders filled in where marco knows them.
+    fn set_for(&self, i: usize, key: &str) -> Vec<(String, &Setting)> {
         let s = &self.list[i];
-        s.env.iter().chain(&s.props).filter(|(k, _)| canonical(k) == key).flat_map(|(_, v)| v).map(|v| v.value.trim()).collect()
+        let mut lookup = |k: &str| s.env.get(k).or_else(|| s.props.get(k)).and_then(|v| v.first()).map(|v| v.value.clone());
+        let set = s.env.iter().chain(&s.props).filter(|(k, _)| canonical(k) == key).flat_map(|(_, v)| v);
+        set.map(|v| (config::spring_interpolate(v.value.trim(), &mut lookup, 0), v)).collect()
+    }
+
+    /// Does any profile, or the environment, set a property to `false`?
+    fn off(&self, i: usize, key: &str) -> bool {
+        self.set_for(i, key).iter().any(|(v, _)| v == "false")
     }
 
     /// Is all of a service's Spring configuration in the workspace? Not when a
-    /// config server hands it settings from somewhere else.
+    /// config server or the like hands it settings from somewhere else.
     fn configured_here(&self, i: usize) -> bool {
-        let asks = self.clients.get(&i).is_some_and(|c| c.iter().any(|(p, ..)| *p == CONFIG.product))
-            || ["springcloudconfiguri", "springcloudconfigdiscoveryenabled", "springconfigimport"].iter().any(|k| !self.set_for(i, k).is_empty());
-        let servers = self.infra.values().filter(|n| n.product == CONFIG.product).count();
-        !asks || self.disabled(i, CONFIG.product) || (self.hands_out && servers == 1)
+        let s = &self.list[i];
+        let none = Vec::new();
+        let libraries = self.outside.get(&i).unwrap_or(&none);
+        let config = |l: &String| l == "spring-cloud-starter-config" || l == "spring-cloud-config-client";
+        let keys: Vec<String> = s.env.keys().chain(s.props.keys()).map(|k| canonical(k)).collect();
+        let options = s.env.iter().any(|(k, v)| canonical(k).ends_with("opts") && v.iter().any(|v| passes(&v.value)));
+        let elsewhere = ["springconfigimport", "springconfiglocation", "springconfigadditionallocation", "springapplicationjson"];
+        if s.started_with || options || libraries.iter().any(|l| !config(l)) || keys.iter().any(|k| elsewhere.contains(&k.as_str())) {
+            return false;
+        }
+        // The library may come from a parent build file, so its settings count too.
+        let about = |k: &String| {
+            k.starts_with("springcloudconfig")
+                && !["springcloudconfigserver", "springcloudconfigenabled", "springcloudconfigdiscoveryenabled"].iter().any(|n| k.starts_with(n))
+        };
+        let asks =
+            !libraries.is_empty() || keys.iter().any(about) || self.set_for(i, "springcloudconfigdiscoveryenabled").iter().any(|(v, _)| v != "false");
+        let enabled = self.set_for(i, "springcloudconfigenabled");
+        let disabled = s.always.iter().any(|k| canonical(k) == "springcloudconfigenabled") && enabled.iter().all(|(v, _)| v == "false");
+        // One server, the one it asks, and all that hands out is in the workspace.
+        let mut servers = self.infra.iter().filter(|(_, n)| n.product == CONFIG.product).map(|(j, _)| &self.list[*j]);
+        let here = self.hands_out
+            && self.set_for(i, "springcloudconfiguri").iter().all(|(v, _)| v.split(',').all(|v| local(v) || self.target(v.trim()).is_some()))
+            && servers.next().is_some_and(|s| {
+                let backends = ["git", "svn", "vault", "jdbc", "aws", "redis", "composite", "credhub"];
+                let from =
+                    |k: &String| canonical(k).strip_prefix("springcloudconfigserver").is_some_and(|k| backends.iter().any(|b| k.starts_with(b)));
+                !s.env.keys().chain(s.props.keys()).any(from)
+            })
+            && servers.next().is_none();
+        !asks || disabled || here
     }
 
-    /// `requests` edges from each Zuul gateway (its file and line) to the
-    /// services it finds in the registry and that serve something. `found` has
-    /// the edges that say who uses which registry and who serves what.
-    pub(super) fn by_registry(&self, gateways: &[(String, usize)], found: &[Edge]) -> Vec<Edge> {
-        // A service that only `depends_on` the registry may not be in it.
-        let sure = |e: &Edge| e.attrs["config"].as_array().is_some_and(|c| c.iter().any(|c| c["variable"] != "depends_on"));
-        let registries = |i: usize| -> BTreeSet<&str> {
-            let id = self.list[i].id();
-            let used = found.iter().filter(|e| e.kind == EdgeKind::Uses && e.from == id && sure(e)).map(|e| e.to.as_str());
-            used.filter(|to| self.infra.iter().any(|(j, n)| n.role == "registry" && self.list[*j].id() == **to)).collect()
-        };
+    /// The registries in the workspace that each service uses, by a setting or a
+    /// client library: one that only `depends_on` a registry may not be in it.
+    fn registered(&self, found: &[Edge]) -> BTreeMap<usize, BTreeSet<usize>> {
+        let ids: BTreeMap<String, usize> = self.list.iter().enumerate().map(|(i, s)| (s.id(), i)).collect();
+        let mut out: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for e in found.iter().filter(|e| e.kind == EdgeKind::Uses) {
+            let (Some(&from), Some(&to)) = (ids.get(&e.from), ids.get(&e.to)) else { continue };
+            // With only a library, a registry it names must not be one somewhere else.
+            let named = self.list[from].env.iter().chain(&self.list[from].props).filter(|(k, _)| canonical(k).starts_with("eurekaclientserviceurl"));
+            let library = e.attrs["config"].as_array().is_some_and(|c| c.iter().any(|c| c["variable"] == "library"));
+            let sure = e.provenance.confidence == Confidence::High || (library && named.flat_map(|(_, v)| v).all(|v| local(&v.value)));
+            if sure && self.infra.get(&to).is_some_and(|n| n.role == "registry") {
+                out.entry(from).or_default().insert(to);
+            }
+        }
+        out.retain(|&i, _| !["eurekaclientenabled", "springclouddiscoveryenabled"].iter().any(|k| self.off(i, k)));
+        out
+    }
+
+    /// `requests` edges from each Zuul gateway to the services it finds in the
+    /// registry and that serve something over HTTP. `found` has the edges that say
+    /// who uses which registry and who serves what.
+    pub(super) fn by_registry(&self, gateways: &Gateways, found: &[Edge]) -> Vec<Edge> {
+        if gateways.on.is_empty() {
+            return Vec::new();
+        }
+        let registered = self.registered(found);
+        let http = |e: &&Edge| e.kind == EdgeKind::Contains && e.to.starts_with("endpoint:http:");
+        let serving: BTreeSet<&str> = found.iter().filter(http).map(|e| e.from.as_str()).collect();
+        let custom: BTreeSet<usize> = gateways.custom.iter().filter_map(|f| self.owner(f)).collect();
         let mut out: BTreeMap<String, Edge> = BTreeMap::new();
-        for (file, line) in gateways {
+        for (file, line) in &gateways.on {
             let Some(from) = self.owner(file) else { continue };
-            let own = registries(from);
-            let s = &self.list[from];
-            let written = s.env.keys().chain(s.props.keys()).any(|k| canonical(k).starts_with("zuulroutes"));
-            if written || own.is_empty() || !self.configured_here(from) || self.set_for(from, "eurekaclientfetchregistry").contains(&"false") {
+            let Some(own) = registered.get(&from) else { continue };
+            let gateway = &self.list[from];
+            let written = gateway.env.keys().chain(gateway.props.keys()).any(|k| canonical(k).starts_with("zuulroutes"));
+            if written || custom.contains(&from) || !self.configured_here(from) || self.off(from, "eurekaclientfetchregistry") {
                 continue;
             }
-            let split = |key: &str| -> Vec<&str> { self.set_for(from, key).iter().flat_map(|v| v.split(',')).map(str::trim).collect() };
-            let ignored = split("zuulignoredservices");
-            let closed = split("zuulignoredpatterns");
-            let prefix = self.set_for(from, "zuulprefix").first().map(|p| p.trim_matches('/').to_string()).filter(|p| !p.is_empty());
-            for (to, s) in self.list.iter().enumerate() {
-                let serves = found.iter().any(|e| e.kind == EdgeKind::Contains && e.from == s.id());
-                if to == from || !serves || self.infra.contains_key(&to) || registries(to).is_disjoint(&own) {
+            let split = |key: &str| -> Vec<String> {
+                self.set_for(from, key).iter().flat_map(|(v, _)| v.split(',')).map(|v| v.trim().to_ascii_lowercase()).collect()
+            };
+            let (ignored, closed, prefixes) = (split("zuulignoredservices"), split("zuulignoredpatterns"), split("zuulprefix"));
+            if ignored.iter().chain(&closed).chain(&prefixes).any(|v| v.contains("${")) {
+                continue;
+            }
+            let prefix = prefixes.first().map(|p| p.trim_matches('/')).unwrap_or("");
+            for (&to, theirs) in &registered {
+                let s = &self.list[to];
+                let left_out = self.off(to, "eurekaclientregisterwitheureka") || self.off(to, "springcloudserviceregistryautoregistrationenabled");
+                if to == from || left_out || !serving.contains(s.id().as_str()) || self.infra.contains_key(&to) || theirs.is_disjoint(own) {
                     continue;
                 }
                 // The registry knows it by its application name, and Zuul in lower case.
-                let Some(named) = s.props.get("spring.application.name").and_then(|v| v.first()) else { continue };
-                let name = named.value.to_ascii_lowercase();
-                let path = format!("{}/{name}", prefix.as_ref().map(|p| format!("/{p}")).unwrap_or_default());
-                let hidden = ignored.iter().any(|p| covers(&p.to_ascii_lowercase(), &name))
-                    || closed.iter().any(|p| matches!(*p, "/**" | "/*/**") || p.strip_suffix("/**") == Some(path.as_str()));
-                if hidden || name.contains("${") || self.set_for(to, "eurekaclientregisterwitheureka").contains(&"false") {
+                // The environment wins over files, and no profile over any profile.
+                let names: Vec<_> = ["eurekainstanceappname", "springapplicationname"].iter().flat_map(|k| self.set_for(to, k)).collect();
+                let Some((name, named)) = names.first() else { continue };
+                let path = |name: &str| [prefix, &name.to_ascii_lowercase()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+                let hidden = |name: &str| {
+                    let (word, path) = (name.to_ascii_lowercase(), path(name));
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let closes = |p: &String| closes(&p.trim_start_matches('/').split('/').collect::<Vec<_>>(), &parts);
+                    name.contains("${") || ignored.iter().any(|p| covers(p, &word)) || closed.iter().any(closes)
+                };
+                if names.iter().any(|(n, _)| hidden(n)) {
                     continue;
                 }
-                let (from, to) = (self.list[from].id(), s.id());
-                let config = json!([{"variable": format!("{path}/**"), "value": named.value, "file": named.at.file, "line": named.at.line}]);
+                let (from, to) = (gateway.id(), s.id());
+                let config = json!([{"variable": format!("/{}/**", path(name)), "value": name, "file": named.at.file, "line": named.at.line}]);
                 out.entry(format!("requests:{from}->{to}")).or_insert_with_key(|id| Edge {
                     id: id.clone(),
                     kind: EdgeKind::Requests,
@@ -107,8 +221,7 @@ impl Services {
                         rule: Some("services/zuul".into()),
                         confidence: Confidence::Medium,
                         reason: Some(
-                            "a Zuul gateway routes to every service in its registry by name, and its configuration does not leave this one out"
-                                .into(),
+                            "a Zuul gateway routes to every service in its registry by name, and nothing in the workspace leaves this one out".into(),
                         ),
                     },
                     from,
@@ -185,6 +298,38 @@ mod tests {
         assert!(links(&[("gateway/Dockerfile", "FROM x\nENV ZUUL_IGNORED_SERVICES=*\n")]).is_empty());
         assert!(links(&[(own, "zuul.routes.orders-api: /shop/**\n")]).is_empty());
         assert!(links(&[(own, "eureka.client.fetch-registry: false\n")]).is_empty());
+        // Other spellings, patterns and places.
+        assert_eq!(links(&[("gateway/Dockerfile", "FROM x\nENV ZUUL_IGNOREDSERVICES_0=users-api\n")]), both[..1]);
+        assert_eq!(links(&[(own, "zuul.ignored-patterns: /**/users-api/**\n")]), both[..1]);
+        assert_eq!(links(&[(own, "zuul.ignored-patterns: /user*/**, /*/admin/**\n")]), both[..1]);
+        assert!(links(&[(own, "zuul.ignored-services: ${IGNORED:*}\n")]).is_empty());
+        assert!(links(&[(own, "zuul.ignored-services: ${IGNORED}\n")]).is_empty());
+        assert_eq!(links(&[(own, "zuul.prefix: ${API_PREFIX:/api}\n")])[0], "gateway -> orders /api/orders-api/**");
+        for start in ["CMD [\"java\", \"-jar\", \"a.jar\", \"--zuul.ignored-services=*\"]", "ENV JAVA_OPTS=\"-Dzuul.ignored-services=*\""] {
+            assert!(links(&[("gateway/Dockerfile", &format!("FROM x\n{start}\n"))]).is_empty());
+        }
+        let compose = "services:\n  gateway:\n    build: ./gateway\n    command: java -jar a.jar --zuul.ignored-services=*\n";
+        assert!(links(&[("docker-compose.yml", compose)]).is_empty());
+        let code = "@Configuration class Routes { @Bean PatternServiceRouteMapper m() { return null; } }";
+        assert!(links(&[("gateway/src/main/java/Routes.java", code)]).is_empty());
+    }
+
+    #[test]
+    fn a_service_is_found_by_the_name_and_registry_it_uses() {
+        let both = ["gateway -> orders /orders-api/**", "gateway -> users /users-api/**"];
+        let users = "users/src/main/resources/application.yml";
+        let named = ["gateway -> orders /orders-api/**", "gateway -> users /people/**"];
+        assert_eq!(links(&[("users/Dockerfile", "FROM x\nENV SPRING_APPLICATION_NAME=people\n")]), named);
+        assert_eq!(links(&[(users, "eureka.instance.appname: people\n")]), named);
+        for off in ["eureka.client.enabled", "spring.cloud.discovery.enabled"] {
+            assert_eq!(links(&[(users, &format!("{off}: false\n"))]), both[..1]);
+        }
+        // A registry somewhere else, though the library alone would mean the one here.
+        assert_eq!(links(&[(users, "eureka.client.serviceUrl.defaultZone: http://eureka.corp:8761/eureka\n")]), both[..1]);
+        assert_eq!(links(&[(users, "eureka.client.serviceUrl.defaultZone: http://localhost:8761/eureka\n")]), both);
+        // Only events reach this one.
+        let listens = "public class W { @KafkaListener(topics = \"jobs\") public void on(String s) {} }";
+        assert_eq!(links(&[("worker/src/main/java/W.java", listens)]), both);
     }
 
     #[test]
@@ -193,6 +338,14 @@ mod tests {
         let uri = "spring.cloud.config.uri: http://config:8888\n";
         assert!(links(&[(own, uri)]).is_empty());
         assert_eq!(links(&[(own, uri), (own, "spring.cloud.config.enabled: false\n")]).len(), 2);
+        // Off in one profile only, or on again in the environment.
+        assert!(links(&[(own, uri), ("gateway/src/main/resources/application-dev.yml", "spring.cloud.config.enabled: false\n")]).is_empty());
+        let on = ("gateway/Dockerfile", "FROM x\nENV SPRING_CLOUD_CONFIG_ENABLED=true\n");
+        assert!(links(&[(own, uri), (own, "spring.cloud.config.enabled: false\n"), on]).is_empty());
+        // The library is in a parent build file; or it is another product's.
+        assert!(links(&[(own, "spring.cloud.config.fail-fast: true\n")]).is_empty());
+        assert_eq!(links(&[(own, "spring.cloud.config.discovery.enabled: false\n")]).len(), 2);
+        assert!(keeps_settings("spring-cloud-starter-consul-config") && !keeps_settings("spring-cloud-config-server"));
         // A config server that hands out files of the workspace.
         let server =
             "<project><dependencies>\n<dependency>\n<artifactId>spring-cloud-config-server</artifactId>\n</dependency>\n</dependencies></project>";
@@ -208,6 +361,10 @@ mod tests {
             (own, uri),
         ];
         assert!(links(&git).is_empty());
+        let other = [&here[..], &[(own, "spring.cloud.config.uri: https://config.corp.example:8888\n")]].concat();
+        assert!(links(&other).is_empty());
+        let and_git = [&here[..], &[("config/src/main/resources/application-git.yml", "spring.cloud.config.server.git.uri: https://x/y\n")]].concat();
+        assert!(links(&and_git).is_empty());
     }
 
     #[test]
@@ -217,5 +374,8 @@ mod tests {
         assert_eq!(enabled("/*\n@EnableZuulProxy\n*/\nclass A {}"), None);
         assert_eq!(enabled("import org.springframework.cloud.netflix.zuul.EnableZuulProxy;"), None);
         assert_eq!(enabled("@EnableZuulProxyThing class A {}"), None);
+        assert_eq!(enabled("@SpringBootApplication /*\n@EnableZuulProxy\n*/\nclass A {}"), None);
+        assert_eq!(enabled("/* gw */ @EnableZuulProxy\nclass A {}"), Some(1));
+        assert_eq!(enabled("class A { String s = \"@EnableZuulProxy\"; }"), None);
     }
 }
