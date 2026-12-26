@@ -4887,6 +4887,95 @@ class Page(private val cards: CardClient) {
     assert_eq!(requests(&kotlin), want);
 }
 
+/// Compose `links` between two application services, where nothing else says how
+/// they talk. `depends_on` may only order their start, so it draws nothing.
+#[test]
+fn compose_links_stand_in_for_calls_that_are_not_found() {
+    let compose = r#"
+services:
+  gateway:
+    build: ./gateway
+    links: ["orders:shop", billing, redis, kafka, gateway, gone]
+    depends_on: [users]
+  orders:
+    build: ./orders
+    links:
+      - billing
+  billing:
+    build: ./billing
+  users:
+    build: ./users
+  redis:
+    image: redis:7
+  kafka:
+    image: bitnami/kafka:3
+    links: [orders]
+"#;
+    // Another project with a service of the same name.
+    let other = "services:\n  billing:\n    build: ./own\n  page:\n    build: ./page\n    links: [billing]\n";
+    let call = r#"import express from "express";
+export async function pay() { await fetch("http://billing/pay", { method: "POST" }); }
+"#;
+    let served = r#"import express from "express";
+const app = express();
+app.post("/pay", (req, res) => { res.json({}); });
+"#;
+    let files = [
+        ("docker-compose.yml", compose),
+        ("shop/docker-compose.yml", other),
+        ("orders/pay.ts", call),
+        ("billing/server.ts", served),
+        // `away` is in neither project of that name, and `orders` is another one's here.
+        (
+            "alone/docker-compose.yml",
+            "services:\n  away:\n    build: ./away\n    links: [users]\n  orders:\n    image: acme/orders\n  near:\n    build: ./near\n    links: [orders, \"${PEER:-away}\"]\n",
+        ),
+    ];
+    let g = index_sources(&files, &[]).unwrap();
+    let mut got: Vec<String> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == marco_graph::EdgeKind::Requests)
+        .map(|e| {
+            let via = e.attrs.get("via").and_then(|v| v.as_str()).unwrap_or_default();
+            format!(
+                "{} -> {} {via} {:?} {}",
+                e.from.trim_start_matches("service:"),
+                e.to.trim_start_matches("service:"),
+                e.provenance.confidence,
+                e.locations[0].line
+            )
+        })
+        .collect();
+    got.sort();
+    // The call in the code already links orders to billing.
+    let want = [
+        "fn:orders/pay.ts:pay -> endpoint:http:POST /pay  High 2",
+        "gateway -> billing compose Medium 5",
+        "gateway -> orders compose Medium 5",
+        "near -> away compose Medium 9",
+        "page -> shop/billing compose Medium 6",
+    ];
+    assert_eq!(got, want);
+    assert!(crate::export::markdown(&g, true).contains("(linked in compose, no call found)"));
+
+    // An event that several services handle links the publisher to each, and an
+    // unmatched call to a service leaves the link to show where it goes.
+    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
+    let listen = |name: &str| format!("@Service\npublic class {name} {{ @KafkaListener(topics = \"paid\") public void on(String m) {{ }} }}\n");
+    let publish = "@Service\npublic class Orders {\n private KafkaTemplate<String, String> kafka;\n private RestTemplate rest;\n public void pay() { kafka.send(\"paid\", \"x\"); rest.getForObject(\"http://stock/none\", String.class); }\n}\n";
+    let (audit, billing) = (listen("Audit"), listen("Billing"));
+    let files = [
+        ("docker-compose.yml", compose),
+        ("orders/src/main/java/Orders.java", publish),
+        ("audit/src/main/java/Audit.java", audit.as_str()),
+        ("billing/src/main/java/Billing.java", billing.as_str()),
+    ];
+    let g = index_sources(&files, &[]).unwrap();
+    let linked = g.edges.iter().filter(|e| e.attrs.get("via").is_some_and(|v| v == "compose"));
+    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("service:orders", "service:stock")]);
+}
+
 /// Which interface a Feign client inherits from, whose prefix counts, and which
 /// of several methods a call means: a wrong path is worse than none.
 #[test]

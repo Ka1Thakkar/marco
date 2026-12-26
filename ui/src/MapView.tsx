@@ -195,7 +195,8 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
   );
 });
 
-const isSetting = (l: MapLink) => l.protocol === "data" || l.protocol === "infra";
+const isCompose = (l: MapLink) => l.calls.every((c) => c.via === "compose");
+const isSetting = (l: MapLink) => l.protocol === "data" || l.protocol === "infra" || isCompose(l);
 function count(n: number, setting = false) {
   return setting ? (n === 1 ? "1 setting" : `${n} settings`) : n === 1 ? "1 call" : `${n} calls`;
 }
@@ -272,7 +273,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
           <>
             <div className="head">
               <div className="kicker">
-                {{ event: "events", http: "HTTP calls", data: "keeps data in", other: "calls", infra: "runs on" }[link.protocol]}
+                {isCompose(link) ? "linked in compose" : { event: "events", http: "HTTP calls", data: "keeps data in", other: "calls", infra: "runs on" }[link.protocol]}
               </div>
               <h2>
                 <button className="nm" onClick={() => pick(link.from)}>
@@ -377,7 +378,8 @@ export function MapInspector({ graph }: { graph: Graph }) {
               <p className="reason">
                 Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one service's code
                 that marco matched to an endpoint another service serves, often through the URLs its deployment config sets, or
-                a path that an nginx or Apache configuration forwards to it. A database is a service whose image is one, linked from the services whose settings name its host. Links to
+                a path that an nginx or Apache configuration forwards to it. Where marco finds neither, a compose links entry between two
+                services stands in. A database is a service whose image is one, linked from the services whose settings name its host. Links to
                 config servers, registries, message brokers and monitoring are off until you turn on Infrastructure.
               </p>
             </div>
@@ -403,6 +405,7 @@ export function MapInspector({ graph }: { graph: Graph }) {
 
 /** Why marco drew a link that comes from settings. */
 function settingReason(l: MapLink) {
+  if (isCompose(l)) return "Compose links the first service to the second, but marco matched no call from one to the other.";
   const what = l.protocol === "data" ? "database" : "infrastructure";
   if (l.confidence === "high") return `These settings name the ${what}'s host.`;
   if (l.calls.some((c) => c.endpoint.name === "library"))

@@ -36,7 +36,7 @@ export interface MapNode {
 /**
  * One call behind a link: the code that makes it, what it asks for, and the
  * code that answers. For a database or infrastructure link, a setting that names it;
- * for a reverse proxy, the rule that forwards to it.
+ * for a reverse proxy, the rule that forwards to it; for a compose `links` entry, the entry.
  */
 export interface Call {
   setting?: boolean;
@@ -192,6 +192,7 @@ export function systemMap(graph: Graph): SystemMap {
   // A service whose settings name a database keeps data in it, and one whose
   // settings name infrastructure runs on it: one call per setting. A reverse
   // proxy's configuration forwards requests to a service: one call per rule.
+  // Compose `links` stand in for calls that marco did not find.
   for (const e of graph.edges) {
     const protocol = SETTINGS[e.kind];
     if (!protocol || !nodes.has(e.from) || !nodes.has(e.to)) continue;
@@ -202,6 +203,7 @@ export function systemMap(graph: Graph): SystemMap {
         client: { name: c.value, location: { file: c.file, line: c.line } },
         endpoint: { id: e.to, name: c.variable },
         confidence: e.provenance.confidence,
+        via: typeof e.attrs?.via === "string" ? e.attrs.via : undefined,
       });
   }
   for (const e of graph.edges) {

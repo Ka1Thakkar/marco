@@ -44,7 +44,8 @@ code did to them.
 - **System map.** Services from docker-compose, Helm, Dockerfiles and package
   manifests, and the calls between them: HTTP requests matched to the endpoint
   another service serves, paths an nginx or Apache configuration forwards, and
-  events through their topic. Pick an arrow to see
+  events through their topic. Where none is found, a compose `links` entry
+  between two services stands in. Pick an arrow to see
   each call's client code, handler and the config that filled in its URL.
   Databases (a compose or Helm service running Postgres, MySQL, Redis, Mongo
   and the like) are drawn too, linked from the services whose settings name

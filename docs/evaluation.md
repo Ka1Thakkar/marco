@@ -662,6 +662,21 @@ On the dataset above, precision / recall / F1:
 
 Two more of the missing links between services are found, both in spring-netflix-oss-microservices, and none is wrong. As above, the gap was found by reading this dataset, and none of the other evaluation checkouts uses Feign. Not read: a controller that takes its routes from an interface it implements, which is often the same interface, so such a request reaches the service but no route. All 19 goldens and the 30 other graphs are identical.
 
+### Compose links between services on the system map, 2026-12-25
+
+A compose `links` entry from one application service to another is now a `requests` edge with medium confidence, when marco matches no call, event or proxy rule from the one to the other. `depends_on` between application services still draws nothing: it may only order their start, while a link is there for one container to reach the other. Databases and infrastructure keep the edges they had. A name only means a service whose compose file is in the same folder.
+
+On the dataset above, precision / recall / F1:
+
+| | before | after |
+| --- | --- | --- |
+| Connections | 0.96 / 0.64 / 0.76 | 0.95 / 0.65 / 0.77 |
+| between application services and databases only | 0.98 / 0.54 / 0.70 | 0.93 / 0.58 / 0.72 |
+
+Six more connections are found: four between services, and two from services to a Hystrix dashboard, which marco does not mark as monitoring. Three more count as wrong, all in spring-boot-microservices, where three web services link to the auth server. They are OAuth resource servers whose comments say they check tokens there (`userInfoUri`), so the links are likely right; the ground truth draws them from the auth server to the services, and a `requests` edge is only counted in its own direction.
+
+All 19 goldens and the 30 other graphs are identical: none of those checkouts has a `links` entry, so nothing outside the dataset confirms these links. `links` is a legacy option that newer compose files seldom use. `external_links` are not read.
+
 ### Kotlin: states, writes and guards, 2026-12-22
 
 Kotlin files gave endpoints and HTTP links only. Their enum classes, and sealed types named as a state (`...State`, `...Status`, `...Stage`, `...Phase`), are now state domains.
