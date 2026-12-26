@@ -47,9 +47,9 @@ pub(crate) struct Service {
     pub env: BTreeMap<String, Vec<Setting>>,
     /// Spring Boot property → values, the file for every profile first.
     pub props: BTreeMap<String, Vec<Setting>>,
-    /// Spring Boot properties set for every profile, not only some.
-    pub always: BTreeSet<String>,
-    /// Is a Spring property set where it is started (`--zuul.prefix=/x`)?
+    /// Is `spring.cloud.config.enabled` set for every profile, not only some?
+    pub config_switch: bool,
+    /// Does its start command set a property that says how it is found or routes?
     pub started_with: bool,
     /// The image its Dockerfile builds on (`FROM`), for a service built from one.
     pub from: Option<String>,
@@ -79,7 +79,7 @@ impl Service {
             ports: BTreeSet::new(),
             env: BTreeMap::new(),
             props: BTreeMap::new(),
-            always: BTreeSet::new(),
+            config_switch: false,
             started_with: false,
             from: None,
             depends: Vec::new(),
@@ -124,7 +124,7 @@ pub(crate) struct Services {
     shared: BTreeSet<String>,
     /// Does a config server hand out files of the workspace?
     hands_out: bool,
-    /// Services whose build file has a client library for settings kept elsewhere
+    /// Services whose build file, or a parent of it, has a client library for settings kept elsewhere
     /// (Spring Cloud Config, Consul, Vault), and those libraries.
     outside: BTreeMap<usize, Vec<String>>,
     /// Service → the infrastructure it is.
@@ -664,9 +664,10 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 rest.split_whitespace().find(|w| !w.starts_with("--")).map(str::to_string)
             });
         }
-        services.list[i].started_with |= f.text.lines().any(|l| {
-            let l = l.trim_start().to_ascii_uppercase();
-            (l.starts_with("CMD") || l.starts_with("ENTRYPOINT")) && zuul::passes(&l)
+        let whole = f.text.replace("\\\r\n", " ").replace("\\\n", " ");
+        services.list[i].started_with |= whole.lines().any(|l| {
+            let word = l.split_whitespace().next().unwrap_or_default().to_ascii_uppercase();
+            (word == "CMD" || word == "ENTRYPOINT") && zuul::passes(l)
         });
         for l in config::dockerfile_env(&f.text) {
             services.list[i].set(&l.key, l.value, location(&f.rel, l.line, 1));
@@ -690,7 +691,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
                 _ => {}
             }
             if p.profile.is_empty() && config::spring_profile(&f.rel).unwrap_or("").is_empty() {
-                s.always.insert(p.key.clone());
+                s.config_switch |= zuul::switches_config(&p.key);
             }
             let values = s.props.entry(p.key).or_default();
             if !values.iter().any(|v| v.value == p.value) {
@@ -700,13 +701,18 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     }
     services.serve(files);
     for f in of_kind(Kind::Manifest) {
+        // Modules inherit the libraries of a parent build file.
+        let folder = dir(&f.rel);
+        let within = |root: &str| folder.is_empty() || root == folder || root.strip_prefix(folder).is_some_and(|r| r.starts_with('/'));
+        for (library, _) in config::libraries(&f.rel, &f.text).into_iter().filter(|(l, _)| zuul::keeps_settings(l)) {
+            for i in (0..services.list.len()).filter(|&i| services.list[i].root.as_deref().is_some_and(within)) {
+                services.outside.entry(i).or_default().push(library.clone());
+            }
+        }
         let Some(i) = services.owner(&f.rel).filter(|&i| services.list[i].root.as_deref() == Some(dir(&f.rel))) else { continue };
         for (library, line) in config::libraries(&f.rel, &f.text) {
             if let Some((_, infra)) = SERVER_LIBRARIES.iter().find(|(l, _)| *l == library) {
                 services.infra.entry(i).or_insert(*infra);
-            }
-            if zuul::keeps_settings(&library) {
-                services.outside.entry(i).or_default().push(library.clone());
             }
             if let Some((_, product)) = CLIENT_LIBRARIES.iter().find(|(l, _)| *l == library) {
                 services.clients.entry(i).or_default().push((product, library, location(&f.rel, line, 1)));
@@ -805,7 +811,7 @@ impl Services {
             for p in config::spring_properties(&f.rel, &f.text).into_iter().rev() {
                 for &i in &to {
                     if profile.is_empty() && p.profile.is_empty() {
-                        self.list[i].always.insert(p.key.clone());
+                        self.list[i].config_switch |= zuul::switches_config(&p.key);
                     }
                     let values = self.list[i].props.entry(p.key.clone()).or_default();
                     values.retain(|v| v.value != p.value);
