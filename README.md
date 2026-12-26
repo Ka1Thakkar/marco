@@ -43,8 +43,8 @@ code did to them.
   it causes, across files and across the client–server boundary.
 - **System map.** Services from docker-compose, Helm, Dockerfiles and package
   manifests, and the calls between them: HTTP requests matched to the endpoint
-  another service serves, paths an nginx or Apache configuration forwards, and
-  events through their topic. Where none is found, a compose `links` entry
+  another service serves, paths an nginx or Apache configuration forwards,
+  services a Zuul gateway finds in its registry, and events through their topic. Where none is found, a compose `links` entry
   between two services stands in. Pick an arrow to see
   each call's client code, handler and the config that filled in its URL.
   Databases (a compose or Helm service running Postgres, MySQL, Redis, Mongo

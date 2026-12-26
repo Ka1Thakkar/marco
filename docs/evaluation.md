@@ -677,6 +677,23 @@ Six more connections are found: four between services, and two from services to 
 
 All 19 goldens and the 30 other graphs are identical: none of those checkouts has a `links` entry, so nothing outside the dataset confirms these links. `links` is a legacy option that newer compose files seldom use. `external_links` are not read.
 
+### Zuul gateways that route by registry on the system map, 2026-12-26
+
+An application with `@EnableZuulProxy` gives every service in its registry a route by name, with nothing written about it. Such a gateway now gets a medium-confidence `requests` edge to each of them, showing the path (`/orders/**`).
+
+* **Which services.** Those that use the same registry as the gateway, by a setting or a client library, have a name to register (`spring.application.name`, or `eureka.instance.appname` before it) and serve at least one HTTP endpoint. Not infrastructure, nor a service that does not register or whose registry client is off, nor one that names only a registry outside the workspace, nor one that sets such things on its command line.
+* **Left out.** What `zuul.ignored-services` or `zuul.ignored-patterns` covers, in any profile or the environment. If a placeholder in them has no known value, the gateway is skipped.
+* **Which gateways.** Only one whose configuration is all in the workspace, as far as marco can tell. A config server that reads a repository elsewhere, or Consul or another store of settings, may turn these routes off, so their clients are skipped. So is a gateway that gets Zuul settings on its command line, or in its Java options, or whose code, or shared code, uses a `RouteLocator`, `ServiceRouteMapper` or `ZuulProperties`. So is a gateway with routes of its own under `zuul.routes`: the registry's routes work there too, but the written ones say what it is for. In spring-cloud-netflix-example that avoids a link the ground truth does not have; this rule was chosen after seeing it.
+
+On the dataset above, precision / recall / F1:
+
+| | before | after |
+| --- | --- | --- |
+| Connections | 0.95 / 0.65 / 0.77 | 0.95 / 0.66 / 0.78 |
+| between application services and databases only | 0.93 / 0.58 / 0.72 | 0.93 / 0.62 / 0.74 |
+
+Three more links between services are found, all in one application (microservice), and none is wrong. The other gateways that rely on the registry get their configuration from a repository outside the workspace. No other evaluation checkout has a Zuul gateway, so nothing outside the dataset confirms this. Spring Cloud Gateway's `discovery.locator.enabled`, which does the same, is not read. Nor are plain Kubernetes manifests, so Zuul settings in one are missed.
+
 ### Kotlin: states, writes and guards, 2026-12-22
 
 Kotlin files gave endpoints and HTTP links only. Their enum classes, and sealed types named as a state (`...State`, `...Status`, `...Stage`, `...Phase`), are now state domains.

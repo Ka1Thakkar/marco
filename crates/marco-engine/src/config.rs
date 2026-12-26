@@ -144,9 +144,9 @@ pub(crate) fn jvm_build(rel: &str) -> bool {
     matches!(rel.rsplit('/').next(), Some("pom.xml" | "build.gradle" | "build.gradle.kts"))
 }
 
-/// Gradle code without its comments, every line kept. Quoted text is no comment
+/// Gradle, Java or Kotlin code without its comments, every line kept. Quoted text is no comment
 /// (`"**/*.java"`).
-fn uncommented(text: &str) -> String {
+pub(crate) fn uncommented(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut quote = None;
     let mut chars = text.chars().peekable();

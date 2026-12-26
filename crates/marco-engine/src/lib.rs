@@ -157,7 +157,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     links::split_shared_routes(&mut graph, &mut routes, &services);
     links::link_http_calls(&mut graph, &routes, &services);
     topics::resolve(&mut graph, &services);
-    services.append(&mut graph);
+    services.append(&mut graph, &services::zuul::Gateways::find(ws.langs.iter().flat_map(|l| &l.sources)));
     links::mirrors(&mut graph, &domains);
     lap("graph");
     flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);
