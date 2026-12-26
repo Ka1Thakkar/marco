@@ -157,7 +157,9 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     links::split_shared_routes(&mut graph, &mut routes, &services);
     links::link_http_calls(&mut graph, &routes, &services);
     topics::resolve(&mut graph, &services);
-    services.append(&mut graph);
+    let sources = ws.langs.iter().flat_map(|l| &l.sources);
+    let gateways: Vec<(String, usize)> = sources.filter_map(|f| Some((f.rel.clone(), services::zuul::enabled(&f.text)?))).collect();
+    services.append(&mut graph, &gateways);
     links::mirrors(&mut graph, &domains);
     lap("graph");
     flow::append(&mut graph, &ws.files, &facts, &domains, &calls, types);

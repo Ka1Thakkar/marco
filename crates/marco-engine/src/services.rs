@@ -14,6 +14,7 @@
 //! guessed beyond what the files say.
 
 mod proxy;
+pub(crate) mod zuul;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,6 +116,8 @@ pub(crate) struct Services {
     served: BTreeMap<String, usize>,
     /// Files a config server hands to every service.
     shared: BTreeSet<String>,
+    /// Does a config server hand out files of the workspace?
+    hands_out: bool,
     /// Service → the infrastructure it is.
     infra: BTreeMap<usize, Infra>,
     /// Service → the infrastructure its build file has a client library for:
@@ -745,6 +748,7 @@ impl Services {
     /// `shared/application.yml` for all of them. They win over a service's own.
     fn serve(&mut self, files: &[ConfigFile]) {
         let served = config::served_folders(files.iter().map(|f| (f.rel.as_str(), f.text.as_str())));
+        self.hands_out = !served.is_empty();
         let hosts: BTreeSet<String> = self.list.iter().filter(|s| s.root.is_some()).flat_map(|s| s.hosts.iter().cloned()).collect();
         let profiles = config::profiles(files.iter().map(|f| f.rel.as_str()));
         // (application, profile, server, file)
@@ -940,7 +944,8 @@ impl Services {
     }
 
     /// Service nodes, and `contains` edges to the endpoints each one serves.
-    pub fn append(&self, graph: &mut Graph) {
+    /// `gateways` are the files and lines that turn on a Zuul gateway.
+    pub fn append(&self, graph: &mut Graph, gateways: &[(String, usize)]) {
         if self.list.is_empty() {
             return;
         }
@@ -995,6 +1000,9 @@ impl Services {
         edges.extend(self.persists());
         edges.extend(self.uses());
         edges.extend(self.forwarded());
+        let routed = self.by_registry(gateways, &edges);
+        // A proxy's own rules say more.
+        edges.extend(routed.into_iter().filter(|r| !edges.iter().any(|e| e.id == r.id)).collect::<Vec<_>>());
         let linked = self.linked(graph, &edges);
         edges.extend(linked);
         graph.edges.extend(edges);
@@ -1665,7 +1673,7 @@ services:
             edges: Vec::new(),
             state_machines: Vec::new(),
         };
-        s.append(&mut graph);
+        s.append(&mut graph, &[]);
         let edges: Vec<(&str, &str, Vec<String>)> = graph
             .edges
             .iter()
