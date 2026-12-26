@@ -692,7 +692,7 @@ On the dataset above, precision / recall / F1:
 | Connections | 0.95 / 0.65 / 0.77 | 0.95 / 0.66 / 0.78 |
 | between application services and databases only | 0.93 / 0.58 / 0.72 | 0.93 / 0.62 / 0.74 |
 
-Three more links between services are found, all in one application (microservice), and none is wrong. The other gateways that rely on the registry get their configuration from a repository outside the workspace. No other evaluation checkout has a Zuul gateway, so nothing outside the dataset confirms this. Spring Cloud Gateway's `discovery.locator.enabled`, which does the same, is not read.
+Three more links between services are found, all in one application (microservice), and none is wrong. The other gateways that rely on the registry get their configuration from a repository outside the workspace. No other evaluation checkout has a Zuul gateway, so nothing outside the dataset confirms this. Spring Cloud Gateway's `discovery.locator.enabled`, which does the same, is not read. Nor are plain Kubernetes manifests, so Zuul settings in one are missed.
 
 ### Kotlin: states, writes and guards, 2026-12-22
 
