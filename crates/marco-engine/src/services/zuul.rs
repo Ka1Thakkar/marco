@@ -111,11 +111,6 @@ fn closes(pattern: &[&str], path: &[&str]) -> bool {
     }
 }
 
-/// Is an address on the machine itself, as in settings for development?
-fn local(url: &str) -> bool {
-    host_port(url).is_some_and(|(host, _)| ["localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"].contains(&host.as_str()))
-}
-
 /// Is a part of a value only known when it is built or started?
 fn unknown(value: &str) -> bool {
     value.contains("${") || value.contains('@')

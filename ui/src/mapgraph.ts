@@ -28,7 +28,7 @@ export interface MapNode {
   ports: number[];
   /** Endpoints the service serves. */
   endpoints: { id: string; name: string; location?: Location }[];
-  /** Calls from this service that marco could not match to any service. */
+  /** Calls from this service that marco could not match to another service. */
   unlinked: Call[];
   diff?: Diff;
 }
@@ -43,6 +43,8 @@ export interface Call {
   client: { name: string; location?: Location };
   endpoint: { id: string; name: string };
   handler?: { name: string; location?: Location };
+  /** Its URL names the service, but no single endpoint found there fits. */
+  unmatched?: boolean;
   confidence: Confidence;
   /** The client library or mechanism: fetch, feign, gateway… */
   via?: string;
@@ -119,7 +121,8 @@ function groupOf(endpointId: string): Protocol | null {
  * Services and how they reach each other, from the code graph. A call belongs
  * to the service that owns its code: the service whose folder holds the file,
  * the deepest one when they nest. Endpoints belong to the service that declares
- * them. A request to an endpoint in another service is a link; a published
+ * them. A request to an endpoint in another service is a link, and so is one
+ * whose URL names a service where no single endpoint fits; a published
  * event goes to its topic, and the topic to every service that handles it.
  * Calls within one service are left out.
  */
@@ -175,8 +178,8 @@ export function systemMap(graph: Graph): SystemMap {
   };
   const add = (from: string, to: string, protocol: Protocol, call: Call) => {
     if (from === to) return;
-    // Kept apart from calls between the same two, so hiding it hides none of them.
-    const key = `${from}${protocol === "infra" ? "=>" : "->"}${to}`;
+    // Settings are kept apart from calls between the same two, so hiding one hides none of the other.
+    const key = `${from}${protocol === "infra" || protocol === "data" ? "=>" : "->"}${to}`;
     let link = links.get(key);
     if (!link) links.set(key, (link = { key, from, to, protocol, calls: [], confidence: call.confidence }));
     const same = (c: Call) =>
@@ -233,7 +236,11 @@ export function systemMap(graph: Graph): SystemMap {
     }
     const to = owner.get(target.id) ?? (served[0] ? serviceOf(served[0]) : undefined);
     if (!to) {
-      if (!served.length) nodes.get(from)?.unlinked.push(call);
+      if (served.length) continue;
+      const named = typeof a.service === "string" && nodes.has(a.service) ? a.service : undefined;
+      if (named && named !== from)
+        add(from, named, protocol, { ...call, unmatched: true, confidence: call.confidence === "high" ? "medium" : call.confidence });
+      else nodes.get(from)?.unlinked.push(call);
       continue;
     }
     add(from, to, protocol, { ...call, handler: served[0] ? handlerOf(served[0]) : undefined });

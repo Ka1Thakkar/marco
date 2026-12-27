@@ -170,7 +170,12 @@ pub fn markdown(g: &Graph, all: bool) -> String {
             } else if service {
                 "(any route of the service)".to_string()
             } else if handlers.is_empty() {
-                "(not found)".to_string()
+                match e.attrs.get("service").and_then(|s| s.as_str()).and_then(|s| g.node(s)) {
+                    // Declared there, though its handler was not found.
+                    _ if g.edges.iter().any(|c| c.kind == marco_graph::EdgeKind::Contains && c.to == e.to) => "(not found)".to_string(),
+                    Some(s) => format!("(no matching endpoint in {})", s.name),
+                    None => "(not found)".to_string(),
+                }
             } else {
                 handlers.join(", ")
             };

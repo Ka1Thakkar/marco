@@ -4959,9 +4959,9 @@ app.post("/pay", (req, res) => { res.json({}); });
     assert_eq!(got, want);
     assert!(crate::export::markdown(&g, true).contains("(linked in compose, no call found)"));
 
-    // An event that several services handle links the publisher to each, and an
-    // unmatched call to a service leaves the link to show where it goes.
-    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
+    // An event that several services handle links the publisher to each, and a call
+    // whose URL names a service goes there, though no endpoint fits.
+    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock, audit]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
     let listen = |name: &str| format!("@Service\npublic class {name} {{ @KafkaListener(topics = \"paid\") public void on(String m) {{ }} }}\n");
     let publish = "@Service\npublic class Orders {\n private KafkaTemplate<String, String> kafka;\n private RestTemplate rest;\n public void pay() { kafka.send(\"paid\", \"x\"); rest.getForObject(\"http://stock/none\", String.class); }\n}\n";
     let (audit, billing) = (listen("Audit"), listen("Billing"));
@@ -4973,7 +4973,44 @@ app.post("/pay", (req, res) => { res.json({}); });
     ];
     let g = index_sources(&files, &[]).unwrap();
     let linked = g.edges.iter().filter(|e| e.attrs.get("via").is_some_and(|v| v == "compose"));
-    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("service:orders", "service:stock")]);
+    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), []);
+    assert!(crate::export::markdown(&g, true).contains("(no matching endpoint in stock)"));
+}
+
+/// A call that fits no route is for a service only when every reading of its URL
+/// names that one.
+#[test]
+fn a_call_that_fits_no_route_is_for_the_service_its_url_names() {
+    let called = |env: &str, url: &str| {
+        let compose = format!(
+            "services:\n  web:\n    build: ./web\n    environment:\n      A: b\n{env}  billing:\n    build: ./billing\n    ports: [\"8080:80\"]\n  stripe:\n    build: ./stripe\n"
+        );
+        let code = format!("export async function pay() {{ await fetch({url}); }}\n");
+        let g = index_sources(&[("docker-compose.yml", &compose), ("web/pay.ts", &code)], &[]).unwrap();
+        let e = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap();
+        e.attrs.get("service").and_then(|s| s.as_str()).map(str::to_string)
+    };
+    let billing = Some("service:billing".to_string());
+    assert_eq!(called("", r#""http://billing/none""#), billing);
+    assert_eq!(called("", r#""http://billing.shop/none""#), billing);
+    assert_eq!(called("", r#""http://localhost:8080/none""#), None);
+    assert_eq!(called("", r#""https://stripe.com/v1/charges""#), None);
+    let by_env = "`${process.env.PAY_URL}/none`";
+    assert_eq!(called("      PAY_URL: http://billing\n", by_env), billing);
+    // Two values: another place, the machine itself, another service's port.
+    let both = |other: &str| {
+        let env = format!("PAY_URL={other}\n");
+        let compose = "services:\n  web:\n    build: ./web\n    environment:\n      PAY_URL: http://billing\n  billing:\n    build: ./billing\n    ports: [\"8080:80\"]\n  stripe:\n    build: ./stripe\n    ports: [\"9000:80\"]\n";
+        let code = format!("export async function pay() {{ await fetch({by_env}); }}\n");
+        let g = index_sources(&[("docker-compose.yml", compose), ("web/.env.example", &env), ("web/pay.ts", &code)], &[]).unwrap();
+        let e = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap();
+        assert!(e.attrs["resolvedUrl"].as_str().unwrap().contains(" | "), "both values are read");
+        e.attrs.get("service").and_then(|s| s.as_str()).map(str::to_string)
+    };
+    assert_eq!(both("https://api.stripe.com"), None);
+    assert_eq!(both("http://localhost:1234"), billing);
+    assert_eq!(both("http://localhost:8080"), billing);
+    assert_eq!(both("http://localhost:9000"), None);
 }
 
 /// Which interface a Feign client inherits from, whose prefix counts, and which

@@ -263,3 +263,24 @@ it("marks links added, removed and changed between refs", () => {
   expect(of("service:orders->topic:endpoint:event:OrderPlaced")).toBe("rem");
   expect(diff.nodes.find((n) => n.id === "topic:endpoint:event:OrderPlaced")?.diff).toBe("rem");
 });
+
+it("links a call whose URL names a service, though no endpoint fits", () => {
+  const to = (name: string, endpoint: string, confidence: "high" | "low" = "high") => ({
+    n: node(`endpoint:http:${endpoint}`, "endpoint", "web/app.ts"),
+    e: edge("requests", "fn:web/app.ts:load", `endpoint:http:${endpoint}`, confidence, { via: "fetch", service: `service:${name}` }),
+  });
+  const calls = [to("billing", "GET /none"), to("users", "GET /low", "low"), to("web", "GET /own"), to("gone", "GET /gone"), to("postgres", "GET /db")];
+  const map = systemMap(graph(calls.map((c) => c.e), calls.map((c) => c.n)));
+  const from = map.links.filter((l) => l.from === "service:web");
+  expect(from.map((l) => [l.to, l.protocol, l.confidence, l.calls.map((c) => [c.endpoint.name, c.unmatched])])).toEqual([
+    ["service:billing", "http", "medium", [["GET /none", true]]],
+    ["service:postgres", "http", "medium", [["GET /db", true]]],
+    ["service:users", "http", "low", [["GET /low", true]]],
+  ]);
+  // A call to itself or to a service that is not there stays with the caller.
+  expect(map.nodes.find((n) => n.id === "service:web")!.unlinked.map((c) => c.endpoint.name)).toEqual(["GET {?}/stats", "GET /gone", "GET /own"]);
+  // A matched call beside it makes the link sure.
+  const both = [...calls, { n: null, e: edge("requests", "fn:web/app.ts:load", "endpoint:http:users:GET /users/:id", "high", undefined, 9) }];
+  const sure = systemMap(graph(both.map((c) => c.e), calls.map((c) => c.n))).links.find((l) => l.from === "service:web" && l.to === "service:users")!;
+  expect([sure.confidence, sure.calls.length]).toEqual(["high", 2]);
+});
