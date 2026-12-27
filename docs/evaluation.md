@@ -807,6 +807,29 @@ Not read yet: a guard whose allowed states depend on its arguments (`canUpdate(w
 
 All 19 golden reports and the graphs of the 23 checkouts in other languages are identical before and after, and repeated runs give the same Kotlin graphs.
 
+### Angular HttpClient calls, 2026-12-27
+
+Calls through Angular's `HttpClient` (`this.http.post(...)`) are now read as requests, next to `fetch` and axios.
+
+* **Which calls.** Those whose receiver is typed `HttpClient` from `@angular/common/http`, or is `inject(HttpClient)`: a constructor parameter, a field, a member of a class that is extended, a parameter or a local. `this.cache.get(...)` on a `Map` is not one. `request("GET", url)`, `new HttpRequest(...)` and `jsonp` count too.
+* **The URL.** Put together from class members and getters, constants, enums, `environment` files and short functions, through imports and re-exports. An import by an alias (`@env/environment`) is matched to the nearest file whose path ends so, and the call is medium at most. A variable that only gets a query added keeps its path; any other change makes it unknown, and so does a class that extends this one and declares the member again. The method of a service that passes on its parameter (`get(path) { return this.http.get(base + path) }`) is read at its callers.
+* **Matching to a route.** This part holds for every language. An unknown value right after the last word is a query (`/books{query}` is `/books`). An unknown base may end with the slash (`{root}api/books`). `/books/{id}` is `/books/:id` sooner than `/books/latest`. An unknown value on a word of the route next to a word on a parameter of it (`/customers/{id}/edges` for `/customers/devices/:name`) is no longer a match, and neither is a part of a word that differs.
+
+| Repository | Requests before | after | Of them Angular | Linked to a declared route |
+| --- | --- | --- | --- | --- |
+| thingsboard/thingsboard 5b2d31e9 | 740 | 1566 | 826 | 771 |
+| jhipster/jhipster-sample-app cd6f935 | 0 | 40 | 40 | 33 |
+| spring-petclinic/spring-petclinic-angular ca185ae | 7 | 45 | 38 | 0, the backend is not in the repository |
+| gothinkster/angular-realworld-example-app a7a19c5 | 0 | 18 | 18 | 0, the backend is not in the repository |
+
+The links where a fixed word met a route parameter, or an unknown value met a fixed word, were listed and checked, as they are the likeliest to be wrong. That found 4 wrong links in thingsboard, which the rules above now prevent. One doubtful link is left, `/api/tenant/edgeInfos` to `/api/tenant/:tenantId`. The other links were only sampled. The rules were written while reading these repositories, so this is not an independent measurement.
+
+The 55 unmatched calls in thingsboard are mostly to other servers, to files under `/assets`, to paths no controller declares (a security filter serves the login), or have a URL that is built in branches. In a few, a whole part of the path is unknown and several routes fit.
+
+In the dataset above one request is new, from the web application of microservices-sample. It asks the gateway for `'http://' + window.location.hostname + ':8080/' + service`, so neither host nor path is known and it is not linked to the gateway: that link of the ground truth is still missed. The other 16 applications are identical, and so are 18 of the 19 goldens. In trigger 3 forms are now linked to the route they post to. In train-ticket 4 calls are now linked to their route instead of only to the service.
+
+Not read: interceptors that add a prefix to the URL, `httpResource`, and a URL chosen by `if` or `switch`.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

@@ -3,6 +3,7 @@
 //! TypeScript compiler symbols (`types`); framework knowledge comes from
 //! recognizers written as ast-grep rules (`recognizers/*.yml`).
 
+mod angular;
 mod build;
 mod callers;
 mod config;

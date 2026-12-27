@@ -5,13 +5,14 @@ use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind
 use serde_json::json;
 use tree_sitter::Node;
 
+use crate::angular::{Names, hidden, reassigned};
 use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
 use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
 
 /// Find the nearest lexical binding, including parameters that shadow constants.
-fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
     let mut scope = at.parent();
     while let Some(s) = scope {
         if matches!(s.kind(), "program" | "statement_block") || is_function(s) {
@@ -114,15 +115,17 @@ pub(crate) fn static_string(n: Node<'_>, src: &str) -> Option<String> {
 
 /// Unknown interpolation names are retained; arbitrary expressions are {?}.
 pub(crate) fn value(n: Node<'_>, src: &str, depth: usize) -> String {
-    value_in(n, src, depth, &HashMap::new())
+    value_in(n, src, depth, &HashMap::new(), None)
 }
 
 /// `value`, with some names bound: a wrapper's parameters to what one caller passes.
-fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>) -> String {
+/// With `names`, class members and what other files declare are followed too.
+pub(crate) fn value_in<'a>(n: Node<'a>, src: &'a str, depth: usize, bound: &HashMap<&'a str, String>, names: Option<(&Names<'a>, usize)>) -> String {
     if depth > 16 {
         return "{?}".into();
     }
     let n = unwrap_expr(n);
+    let elsewhere = || names.and_then(|(names, fi)| names.text_of(fi, n, depth, bound)).unwrap_or_else(|| "{?}".into());
     match n.kind() {
         "string" => {
             let raw = text(n, src);
@@ -132,14 +135,15 @@ fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>)
         "number" => text(n, src).to_string(),
         "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
             Some(v) => v.clone(),
-            None => constant(n, src).map(|v| value(v, src, depth + 1)).unwrap_or_else(|| "{?}".into()),
+            None if names.is_some() && hidden(n, src) => "{?}".into(),
+            None => constant(n, src).map(|v| value_in(v, src, depth + 1, &HashMap::new(), names)).unwrap_or_else(elsewhere),
         },
         "template_string" => {
             let mut out = String::new();
             for c in named_children(n) {
                 if c.kind() == "template_substitution" {
                     let expr = c.named_child(0);
-                    let resolved = expr.map(|e| value_in(e, src, depth + 1, bound)).unwrap_or_else(|| "{?}".into());
+                    let resolved = expr.map(|e| value_in(e, src, depth + 1, bound, names)).unwrap_or_else(|| "{?}".into());
                     if resolved == "{?}" && expr.is_some_and(|e| matches!(e.kind(), "identifier" | "member_expression")) {
                         out.push_str(&format!("{{{}}}", text(expr.unwrap(), src)));
                     } else {
@@ -154,17 +158,18 @@ fn value_in(n: Node<'_>, src: &str, depth: usize, bound: &HashMap<&str, String>)
         "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| text(o, src) == "+") => {
             format!(
                 "{}{}",
-                value_in(n.child_by_field_name("left").unwrap(), src, depth + 1, bound),
-                value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound)
+                value_in(n.child_by_field_name("left").unwrap(), src, depth + 1, bound, names),
+                value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound, names)
             )
         }
         // `import.meta.env.API_URL ?? "http://localhost:8000"`: the variable, with its default.
         "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| matches!(text(o, src), "??" | "||")) => {
             let Some(name) = n.child_by_field_name("left").and_then(|l| env_var(unwrap_expr(l), src)) else { return "{?}".into() };
-            let fallback = value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound);
+            let fallback = value_in(n.child_by_field_name("right").unwrap(), src, depth + 1, bound, names);
             if fallback.contains(['{', '}']) { format!("{{env:{name}}}") } else { format!("{{env:{name}={fallback}}}") }
         }
-        "member_expression" | "subscript_expression" => env_var(n, src).map(|name| format!("{{env:{name}}}")).unwrap_or_else(|| "{?}".into()),
+        "member_expression" | "subscript_expression" => env_var(n, src).map(|name| format!("{{env:{name}}}")).unwrap_or_else(elsewhere),
+        "call_expression" => elsewhere(),
         _ => "{?}".into(),
     }
 }
@@ -241,6 +246,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             names
         })
         .collect();
+    let angular_names = Names::new(files, calls);
     for (fi, range, library) in &facts.http {
         let file = &files[*fi];
         let src = &file.text;
@@ -252,6 +258,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         let arguments = args(call);
         let mut base = None;
         let mut default_method = None;
+        let mut angular = false;
         let (url, method, config) = if library == "fetch" {
             if binding(f, "fetch", src).is_some() {
                 continue;
@@ -264,13 +271,25 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             } else {
                 (f, None)
             };
-            if receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src)) {
+            angular_names.take_guessed();
+            let verb = matches!(method, Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "jsonp" | "request"));
+            angular = verb && angular_names.is_client(*fi, receiver);
+            if !angular && (receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src))) {
                 continue;
             }
-            let Some(defaults) = client(receiver, src) else { continue };
+            let defaults = if angular { None } else { client(receiver, src) };
+            if !angular && defaults.is_none() {
+                continue;
+            }
+            let defaults = defaults.flatten();
             default_method = defaults.and_then(|c| property(c, "method", src));
             base = defaults.and_then(|c| property(c, "baseURL", src));
             match method {
+                Some("request") if angular => {
+                    let Some((method, url)) = angular_names.request(*fi, call) else { continue };
+                    (Some(url), Some(if method.contains('{') { "{?}".into() } else { method }), None)
+                }
+                _ if angular => (arguments.first().copied(), method.map(|m| if m == "jsonp" { "GET".into() } else { m.to_uppercase() }), None),
                 Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options") => {
                     let offset = if matches!(method, Some("post" | "put" | "patch")) { 2 } else { 1 };
                     (arguments.first().copied(), method.map(str::to_uppercase), arguments.get(offset).copied())
@@ -291,6 +310,10 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             }
             default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
         });
+        let library = if angular { "angular" } else { library.as_str() };
+        // Only Angular's names are followed into classes and other files.
+        let within = |fi: usize| angular.then_some((&angular_names, fi));
+        let read = |fi: usize, n| value_in(n, &files[fi].text, 0, &HashMap::new(), within(fi));
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
         if library == "axios" {
             base = config.and_then(|c| property(c, "baseURL", src)).or(base);
@@ -308,29 +331,36 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             });
             for ident in names {
                 let name = text(ident, src);
-                let passed = calls.passed(*fi, ident);
+                if angular && reassigned(ident, src) {
+                    continue;
+                }
+                let mut passed = calls.passed(*fi, ident);
+                if angular {
+                    passed.extend(angular_names.passed(*fi, ident));
+                }
                 if passed.is_empty() {
                     continue;
                 }
                 // Only callers whose value is known; the wrapper keeps its own reading for the rest.
                 let mut unknown = false;
                 for (cf, c, a) in passed {
-                    let v = value(a, &files[cf].text, 0);
+                    let v = read(cf, a);
                     if v.contains("{?}") {
                         unknown = true;
                         continue;
                     }
-                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]))));
+                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]), within(*fi))));
                 }
                 if unknown && !sites.is_empty() {
-                    sites.push((*fi, call, value(u, src, 0)));
+                    sites.push((*fi, call, read(*fi, u)));
                 }
                 break;
             }
         }
         if sites.is_empty() {
-            sites.push((*fi, call, url.map(|n| value(n, src, 0)).unwrap_or_else(|| "{?}".into())));
+            sites.push((*fi, call, url.map(|n| read(*fi, n)).unwrap_or_else(|| "{?}".into())));
         }
+        let guessed = angular_names.take_guessed();
         for (site, at, mut url) in sites {
             if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
                 url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
@@ -338,7 +368,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             let file = &files[site];
             let confidence = if url == "{?}" || method == "{?}" {
                 Confidence::Low
-            } else if url.contains('{') {
+            } else if url.contains('{') || guessed {
                 Confidence::Medium
             } else {
                 Confidence::High
