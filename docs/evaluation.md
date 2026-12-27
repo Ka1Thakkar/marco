@@ -817,14 +817,14 @@ Calls through Angular's `HttpClient` (`this.http.post(...)`) are now read as req
 
 | Repository | Requests before | after | Of them Angular | Linked to a declared route |
 | --- | --- | --- | --- | --- |
-| thingsboard/thingsboard 5b2d31e9 | 740 | 1562 | 822 | 771 |
+| thingsboard/thingsboard 5b2d31e9 | 740 | 1566 | 826 | 771 |
 | jhipster/jhipster-sample-app cd6f935 | 0 | 40 | 40 | 33 |
 | spring-petclinic/spring-petclinic-angular ca185ae | 7 | 45 | 38 | 0, the backend is not in the repository |
 | gothinkster/angular-realworld-example-app a7a19c5 | 0 | 18 | 18 | 0, the backend is not in the repository |
 
 The links where a fixed word met a route parameter, or an unknown value met a fixed word, were listed and checked, as they are the likeliest to be wrong. That found 4 wrong links in thingsboard, which the rules above now prevent. One doubtful link is left, `/api/tenant/edgeInfos` to `/api/tenant/:tenantId`. The other links were only sampled. The rules were written while reading these repositories, so this is not an independent measurement.
 
-The 51 unmatched calls in thingsboard are mostly to other servers, to files under `/assets`, to paths no controller declares (a security filter serves the login), or have a URL that is built in branches. In a few, a whole part of the path is unknown and several routes fit.
+The 55 unmatched calls in thingsboard are mostly to other servers, to files under `/assets`, to paths no controller declares (a security filter serves the login), or have a URL that is built in branches. In a few, a whole part of the path is unknown and several routes fit.
 
 In the dataset above one request is new, from the web application of microservices-sample. It asks the gateway for `'http://' + window.location.hostname + ':8080/' + service`, so neither host nor path is known and it is not linked to the gateway: that link of the ground truth is still missed. The other 16 applications are identical, and so are 18 of the 19 goldens. In trigger 3 forms are now linked to the route they post to. In train-ticket 4 calls are now linked to their route instead of only to the service.
 

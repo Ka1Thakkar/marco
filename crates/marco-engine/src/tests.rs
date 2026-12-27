@@ -7487,3 +7487,56 @@ fn unknown_client_segments_fit_routes_whose_words_are_in_the_same_places() {
     assert_eq!(linked("/api/items/user-${v}"), "/api/items/user-profile");
     assert_eq!(linked("${v}-svc/api/things"), "{v}-svc/api/things");
 }
+
+#[test]
+fn angular_members_keep_their_value_when_something_in_them_is_set() {
+    let auth = r#"
+      import { HttpClient } from '@angular/common/http';
+      export class Auth {
+        url = '/api';
+        other = '/other';
+        constructor(private http: HttpClient) {}
+        get(path: string) { return this.http.get('/api/' + path); }
+        put(p: string) { ({ p } = { p: '/x' }); return this.http.put('/api/' + p, {}); }
+        q() { return this.put('fixed'); }
+      }
+    "#;
+    let code = r#"
+      import { HttpClient } from '@angular/common/http';
+      import { inject } from '@angular/core';
+      import * as base from './auth';
+      import { Auth } from './auth';
+      const key = '/key';
+      class Page {
+        auth = inject(Auth);
+        http = inject(HttpClient);
+        own = '/own';
+        init(u: string) { this.auth.redirectUrl = u; this.http.tag = 1; this.cache[this.own] = u; }
+        b() { return this.auth.get('b'); }
+        c() { return this.http.get(this.own); }
+        d({ page = key }: any) { return this.http.get('/d' + key); }
+      }
+      class Child extends
+        base.Auth { override other = '/child'; e() { return this.http.get(this.url + '/e'); } }
+    "#;
+    // No import of Angular here, still a caller.
+    let store = r#"
+      import { Auth } from './auth';
+      export class Store { constructor(private auth: Auth) {} load() { return this.auth.get('store'); } }
+    "#;
+    let expected = ["get /api/b high", "get /api/e high", "get /api/store high", "get /d/key high", "get /own high", "put /api/{?} medium"];
+    assert_eq!(requested(&[("auth.ts", auth), ("page.ts", code), ("store.ts", store)]), expected);
+}
+
+#[test]
+fn queries_built_from_each_other_end() {
+    let n = 12;
+    let declared: String = (0..n).map(|i| format!("let v{i} = '/api';\n")).collect();
+    let added: String =
+        (0..n).map(|i| format!("v{i} += '?';\n") + &(0..n).filter(|j| *j != i).map(|j| format!("v{i} += v{j};\n")).collect::<String>()).collect();
+    let code = format!(
+        "import {{ HttpClient }} from '@angular/common/http';\nclass A {{ constructor(private http: HttpClient) {{}}\n\
+         a() {{ {declared}{added} return this.http.get(v0); }} }}"
+    );
+    assert_eq!(requested(&[("a.ts", &code)]), ["get /api high"]);
+}

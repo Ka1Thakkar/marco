@@ -51,6 +51,10 @@ pub(crate) struct Names<'a> {
     aliased: RefCell<HashMap<(usize, String, String), Option<usize>>>,
     /// Members that a class extending this one declares again: (file, class, member).
     overridden: OnceCell<HashSet<(usize, usize, &'a str)>>,
+    /// The members given a value in a file, as `environment.url`.
+    written: RefCell<HashMap<usize, HashSet<String>>>,
+    /// Whether only a query is added to a variable: (file, declaration).
+    queried: RefCell<HashMap<(usize, usize), bool>>,
     /// Calls of a method on something, by the method's name.
     called: OnceCell<HashMap<&'a str, Vec<At<'a>>>>,
     /// Those of injected services, found for the names that are asked for.
@@ -70,6 +74,8 @@ impl<'a> Names<'a> {
             classes: RefCell::default(),
             aliased: RefCell::default(),
             overridden: OnceCell::new(),
+            written: RefCell::default(),
+            queried: RefCell::default(),
             called: OnceCell::new(),
             injected: RefCell::default(),
             reading: RefCell::default(),
@@ -179,13 +185,13 @@ impl<'a> Names<'a> {
             let Some(left) = n.child_by_field_name("left") else { return };
             let value = n.child_by_field_name("right").filter(|_| n.kind() == "assignment_expression" && in_constructor(n, src));
             // Also `this["url"] = ...` and `[this.url] = ...`.
-            walk(left, &mut |t| {
+            for t in targets(left) {
                 if t.child_by_field_name("object").is_some_and(|o| o.kind() == "this")
                     && let Some(name) = t.child_by_field_name("property").or_else(|| t.child_by_field_name("index"))
                 {
                     set.entry(text(name, src).trim_matches(['"', '\''])).or_default().push(value.filter(|_| t.id() == left.id()));
                 }
-            });
+            }
         });
         for (name, values) in set {
             let m = members.entry(name).or_default();
@@ -223,7 +229,7 @@ impl<'a> Names<'a> {
         let overridden = self.overridden.get_or_init(|| {
             let before = self.guessed.get();
             let mut out = HashSet::new();
-            for (fi, file) in self.files.iter().enumerate().filter(|(_, f)| f.rel.ends_with(".ts") && f.text.contains(" extends ")) {
+            for (fi, file) in self.files.iter().enumerate().filter(|(_, f)| f.rel.ends_with(".ts") && f.text.contains("extends")) {
                 walk(file.tree_root(), &mut |n| {
                     if !CLASSES.contains(&n.kind()) {
                         return;
@@ -244,6 +250,29 @@ impl<'a> Names<'a> {
         self.member(fi, class, name).filter(|_| !overridden.contains(&(fi, class.id(), name)))
     }
 
+    /// Is something like `environment.url` given a value in a file?
+    fn written(&self, fi: usize, path: &str) -> bool {
+        let mut all = self.written.borrow_mut();
+        let paths = all.entry(fi).or_insert_with(|| {
+            let src = self.src(fi);
+            let mut out = HashSet::new();
+            walk(self.files[fi].tree_root(), &mut |n| {
+                if !matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression") {
+                    return;
+                }
+                for t in n.child_by_field_name("left").map(targets).unwrap_or_default() {
+                    if let Some(object) = t.child_by_field_name("object")
+                        && let Some(name) = t.child_by_field_name("property").or_else(|| t.child_by_field_name("index"))
+                    {
+                        out.insert(format!("{}.{}", text(object, src), text(name, src).trim_matches(['"', '\''])));
+                    }
+                }
+            });
+            out
+        });
+        paths.contains(path)
+    }
+
     /// The path a name is imported from, and what it is called there.
     fn imported(&self, fi: usize, name: Node<'a>) -> Option<(String, &'a str)> {
         let src = self.src(fi);
@@ -258,6 +287,8 @@ impl<'a> Names<'a> {
                     found = Some(text(original, src));
                 } else if s.kind() == "identifier" && s.parent().is_some_and(|p| p.kind() == "import_clause") && text(s, src) == wanted {
                     found = Some("default");
+                } else if s.kind() == "namespace_import" && named_children(s).last().is_some_and(|n| text(*n, src) == wanted) {
+                    found = Some("*");
                 }
             });
             if let Some(original) = found {
@@ -270,6 +301,12 @@ impl<'a> Names<'a> {
     /// What declares a name at a node: a `const`, function, class or enum, in this file or the one it is imported from.
     fn declaration(&self, fi: usize, name: Node<'a>, depth: usize) -> Option<At<'a>> {
         let src = self.src(fi);
+        // `base.Service` for `import * as base from "./base"`
+        if name.kind() == "member_expression" {
+            let (object, name) = (name.child_by_field_name("object")?, text(name.child_by_field_name("property")?, src));
+            let (path, _) = self.imported(fi, object).filter(|(_, original)| *original == "*")?;
+            return self.exported(self.file(fi, &path, name)?, name, depth);
+        }
         if !matches!(name.kind(), "identifier" | "type_identifier" | "shorthand_property_identifier") {
             return None;
         }
@@ -411,8 +448,7 @@ impl<'a> Names<'a> {
                 }
                 let src = self.src(at);
                 // `environment.url = ...` somewhere in its file: the value is not the one it starts with.
-                let set = format!("{}.{name} =", text(unwrap_expr(object), self.src(fi)));
-                if src.match_indices(&set).any(|(i, _)| !src[i + set.len()..].starts_with('=')) {
+                if self.written(at, &format!("{}.{name}", text(unwrap_expr(object), self.src(fi)))) {
                     return None;
                 }
                 let named =
@@ -450,9 +486,13 @@ impl<'a> Names<'a> {
         if self.reading.borrow().contains(&key) {
             return false;
         }
+        if let Some(known) = self.queried.borrow().get(&key) {
+            return *known;
+        }
         self.reading.borrow_mut().push(key);
         let out = self.adds_query(fi, d);
         self.reading.borrow_mut().pop();
+        self.queried.borrow_mut().insert(key, out);
         out
     }
 
@@ -472,7 +512,7 @@ impl<'a> Names<'a> {
         let mut only = true;
         let mut added = Vec::new();
         walk(scope, &mut |n| {
-            let left = |field: &str| n.child_by_field_name(field).is_some_and(|l| text(l, src) == name);
+            let left = |field: &str| n.child_by_field_name(field).is_some_and(|l| targets(l).iter().any(|t| text(*t, src) == name));
             match n.kind() {
                 "assignment_expression" if left("left") => only = false,
                 "augmented_assignment_expression" if left("left") => added.push(n),
@@ -483,9 +523,9 @@ impl<'a> Names<'a> {
         added.sort_by_key(|n| n.start_byte());
         let mut conditions: Vec<usize> = Vec::new();
         only && added.iter().all(|n| {
-            let v = n.child_by_field_name("right").map(|r| self.value(fi, r)).unwrap_or_default();
             let block = n.parent().and_then(|p| p.parent()).map_or(0, |b| b.id());
-            let query = v.starts_with(['?', '&']) || conditions.contains(&block);
+            let adds = || n.child_by_field_name("right").is_some_and(|r| self.value(fi, r).starts_with(['?', '&']));
+            let query = conditions.contains(&block) || adds();
             conditions.push(block);
             query
         })
@@ -591,7 +631,7 @@ impl<'a> Names<'a> {
     fn find_injected(&self, name: &str) -> Vec<((usize, usize), At<'a>, bool)> {
         let called = self.called.get_or_init(|| {
             let mut out: HashMap<&str, Vec<At>> = HashMap::new();
-            for (fi, file) in self.files.iter().enumerate().filter(|(_, f)| f.text.contains("@angular/")) {
+            for (fi, file) in self.files.iter().enumerate().filter(|(_, f)| f.rel.ends_with(".ts")) {
                 walk(file.tree_root(), &mut |n| {
                     if n.kind() == "call_expression"
                         && let Some(f) = callee(n).filter(|f| f.kind() == "member_expression")
@@ -632,16 +672,23 @@ impl<'a> Names<'a> {
     }
 }
 
+/// What a pattern or the left side of an assignment gives a value to:
+/// `a` and `this.b` in `[a, { c: this.b }]`.
+fn targets(left: Node) -> Vec<Node> {
+    match left.kind() {
+        "array_pattern" | "object_pattern" | "rest_pattern" => named_children(left).into_iter().flat_map(targets).collect(),
+        "pair_pattern" => left.child_by_field_name("value").map(targets).unwrap_or_default(),
+        "assignment_pattern" | "object_assignment_pattern" => left.child_by_field_name("left").map(targets).unwrap_or_default(),
+        _ => vec![left],
+    }
+}
+
 /// Is a name taken here by something `http::binding` does not look for: a
 /// pattern (`const { url } = page`, `({ url }) =>`), a `for ... of` or a `catch`?
 pub(crate) fn hidden(n: Node, src: &str) -> bool {
     let name = text(n, src);
     let declared = binding(n, name, src);
-    let names = |pattern: Node| {
-        let mut found = false;
-        walk(pattern, &mut |p| found |= matches!(p.kind(), "identifier" | "shorthand_property_identifier_pattern") && text(p, src) == name);
-        found
-    };
+    let names = |pattern: Node| targets(pattern).iter().any(|t| text(*t, src) == name);
     let patterned = |field: Option<Node>| field.is_some_and(|p| matches!(p.kind(), "object_pattern" | "array_pattern") && names(p));
     fn declarators<'a>(n: Node<'a>, out: &mut Vec<Node<'a>>) {
         for c in named_children(n) {
@@ -692,7 +739,7 @@ pub(crate) fn reassigned(ident: Node, src: &str) -> bool {
     let mut found = false;
     walk(f, &mut |n| {
         found |= matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression")
-            && n.child_by_field_name("left").is_some_and(|l| text(l, src) == name);
+            && n.child_by_field_name("left").is_some_and(|l| targets(l).iter().any(|t| text(*t, src) == name));
     });
     found
 }
