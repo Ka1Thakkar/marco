@@ -106,10 +106,12 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
 }
 
 /// Does a YAML file hold Kubernetes objects? A Helm template does not until it is
-/// rendered.
+/// rendered; an alert with `{{ $labels.pod }}` in its text is none.
 pub(crate) fn kubernetes(text: &str) -> bool {
     let has = |key: &str| text.lines().any(|l| l.trim_start_matches(['-', ' ']).starts_with(key));
-    has("apiVersion:") && has("kind:") && !text.contains("{{")
+    let helm = [".Values", ".Release", ".Chart", "include ", "template ", "define "];
+    let template = text.split("{{").skip(1).any(|t| helm.iter().any(|h| t.split("}}").next().unwrap_or(t).contains(h)));
+    has("apiVersion:") && has("kind:") && !template
 }
 
 /// The folders Spring Cloud Config servers in the workspace serve from their
@@ -881,6 +883,7 @@ mod tests {
         assert_eq!(kind("deploy/orders.yaml"), Some(Kind::Yaml));
         assert!(kubernetes("---\napiVersion: v1\nkind: Service\n") && !kubernetes("openapi: 3.0.0\n"));
         assert!(!kubernetes("apiVersion: v1\nkind: Service\nmetadata:\n  name: {{ .Values.name }}\n"));
+        assert!(kubernetes("apiVersion: v1\nkind: ConfigMap\ndata:\n  alert: \"{{ $labels.pod }} is down\"\n"));
         assert_eq!(kind("orders/src/main/resources/applications.yml"), None);
         assert_eq!(kind("config/src/main/resources/shared/orders.yml"), Some(Kind::Shared));
         assert_eq!(kind("config/src/main/resources/shared/application.yml"), Some(Kind::Spring));

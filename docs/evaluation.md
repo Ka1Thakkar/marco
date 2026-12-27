@@ -707,16 +707,18 @@ Most of the calls are gateway routes for every path of a service (`/orders/**`),
 
 Plain Kubernetes manifests are now read, next to Helm charts. A Deployment, StatefulSet, DaemonSet, ReplicaSet or Pod is joined to the service it deploys, which gets the environment of its main container and the names of the `Service` objects that select it. One that deploys nothing the workspace shows is a service of its own.
 
-* **Which service.** The one called like the workload or its `Service`, also without an ending such as `-svc`, `-app` or `-service`; or one called like its image, when two or more images of that publisher are called like services here. Of several, the one whose files are nearest. A database or broker joins one of its kind only when it is named after it (`ftgo-mysql`, `mysql`).
-* **Settings.** `env` values, `$(OTHER)` in them, and keys of a ConfigMap in the same folder or one beside it. Secrets are not read.
+* **Which service.** The one called like the workload or its `Service`, also without an ending such as `-svc`, `-app` or `-service`; or one called like its image, when two or more images of that publisher are called like services here. Of several, the one whose files are nearest. A database or broker joins one of its kind only when it is named after it (`ftgo-mysql`, `mysql`), and never one of another kind.
+* **Which project.** A name counts only within the project of the manifest: the folder above the first one that is about deploying (`blog/k8s/base` is of `blog`). So `blog/k8s` does not deploy the `api` of `shop`. An image whose publisher builds here counts across projects. One host name in two namespaces is two services.
+* **Which names.** A `Service` object that selects workloads with different names counts only when they are versions of it (`reviews-v1` and `reviews-v2` for `reviews`), and only for workloads in the same folder, or in one beside it when both are named after what they hold (`deployments`, `services`).
+* **Settings.** `env` values, `$(OTHER)` in them, and keys of a ConfigMap, found by the same rule for folders. The last one that sets a variable wins, and one taken from a secret hides the ConfigMap's value. Secrets are not read.
 
 Twelve of the evaluation checkouts and public projects tried have manifests:
 
 | Repository | Workloads that are new services | Effect |
 | --- | --- | --- |
 | ftgo | 2 | the CDC service and DynamoDB, with 5 links to databases and brokers; 18 links also show the manifest's setting |
-| GoogleCloudPlatform/microservices-demo 097f332 | 1 | Redis, linked from the cart service |
-| FudanSELab/train-ticket 313886e | 17 | mostly logging and monitoring, 3 services whose code is not there and a second version of one that is; 1 link |
+| GoogleCloudPlatform/microservices-demo 097f332 | 2 | Redis, linked from the cart service, and a telemetry collector |
+| FudanSELab/train-ticket 313886e | 19 | mostly logging and monitoring, 3 services whose code is not there, a second version of one that is, and 2 that older manifests in `old-docs` repeat; 1 link |
 | piggymetrics, spring-petclinic-microservices | 1, 2 | 2 of these 3 are duplicates: Turbine and Eureka have another name in the manifests |
 | instana/robot-shop 55292e2, piomin/sample-spring-microservices-kubernetes 4678085 | 1, 1 | no link |
 | Springboot-Microservice, microservice, microservices-basics-spring-boot | 0 | only more names for their services |

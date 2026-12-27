@@ -367,10 +367,12 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
         let Some(folder) = list.iter().position(|s| of_folder(s, root)) else { continue };
         let (hosts, env) = (list[folder].hosts.clone(), list[folder].env.clone());
         let dockerfiles = list[folder].dockerfiles.clone();
+        let started_with = list[folder].started_with;
         let s = &mut list[*i];
         s.root = Some(root.clone());
         s.hosts.extend(hosts);
         s.dockerfiles.extend(dockerfiles);
+        s.started_with |= started_with;
         for (key, settings) in env {
             for setting in settings {
                 s.set(&key, setting.value, setting.at);
@@ -630,7 +632,9 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
     join_images(&mut list, &named);
-    let manifests: Vec<&ConfigFile> = of_kind(Kind::Yaml).filter(|f| config::kubernetes(&f.text)).collect();
+    // `compose-post-service.yaml` and `values-api.yaml` may be manifests too.
+    let may_hold = |rel: &str| matches!(config::kind(rel), Some(Kind::Yaml | Kind::Compose | Kind::Values));
+    let manifests: Vec<&ConfigFile> = files.iter().filter(|f| may_hold(&f.rel) && config::kubernetes(&f.text)).collect();
     if !manifests.is_empty() {
         kubernetes::deploy(&mut list, &manifests);
         join_images(&mut list, &named);
