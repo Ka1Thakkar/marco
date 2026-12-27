@@ -443,7 +443,7 @@ fn client_path(url: &str) -> Option<Vec<String>> {
         let after = parts.first().filter(|p| p.starts_with('{')).and_then(|p| p.rsplit_once('}'))?.1.to_string();
         if after.is_empty() {
             parts.remove(0);
-        } else if after.contains(['{', ':', '.']) {
+        } else if after.contains(['{', ':', '.']) || !after.starts_with(char::is_alphanumeric) {
             return None;
         } else {
             parts[0] = after;
@@ -479,8 +479,13 @@ fn may_be(partial: &str, segment: &str) -> bool {
 fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
     let mut exact = 0;
     let mut certain = true;
+    // Since the last word in common: a fixed word on a parameter, an unknown value on a word.
     let (mut fixed_on_param, mut unknown_on_literal) = (false, false);
     for (i, r) in route.iter().enumerate() {
+        // `/customers/{id}/edges` is not `/customers/devices/:name`: the words are in other places.
+        if fixed_on_param && unknown_on_literal {
+            return None;
+        }
         if r.starts_with(':') && r.ends_with('*') {
             // A catch-all fits anything, so it counts only after a literal match.
             return (client.len() > i && exact > 0).then_some((exact, false));
@@ -491,13 +496,16 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
             return None;
         }
         if r.starts_with(':') {
-            fixed_on_param |= !c.contains('{');
+            // `42` is a value, not a word of another route.
+            fixed_on_param |= !c.contains(|x: char| x == '{' || x.is_ascii_digit());
             continue;
         }
         if let Some((known, unknown)) = c.split_once('{') {
             certain = false;
-            // `/books{query}`: an unknown value after the last word is a query, not more of the word.
-            if i + 1 == client.len() && !known.is_empty() && unknown.ends_with('}') {
+            // `/books{query}`: an unknown value after the last word is a query, not more of the
+            // word. In `export.{format}` the word goes on.
+            let only_unknown = unknown.ends_with('}') && unknown.split('}').skip(1).all(|p| p.is_empty() || p.starts_with('{'));
+            if i + 1 == client.len() && known.ends_with(char::is_alphanumeric) && only_unknown {
                 if known != r {
                     return None;
                 }
@@ -507,14 +515,14 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
             if !may_be(c, r) {
                 return None;
             }
-            unknown_on_literal = true;
+            unknown_on_literal |= known.is_empty();
         } else if c == r {
             exact += 1;
+            (fixed_on_param, unknown_on_literal) = (false, false);
         } else {
             return None;
         }
     }
-    // `/customers/{id}/edges` is not `/customers/devices/:name`: the fixed words are in other places.
     if fixed_on_param && unknown_on_literal {
         return None;
     }

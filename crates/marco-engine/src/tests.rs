@@ -7371,3 +7371,119 @@ fn partly_known_client_paths_link_to_the_route_they_can_only_be() {
     assert_eq!(to("e"), "GET /api/report{?}");
     assert_eq!(to("f"), "POST /api/customers/{id}/edges");
 }
+
+#[test]
+fn angular_values_that_may_be_another_are_not_stated() {
+    let code = r#"
+      import { HttpClient } from '@angular/common/http';
+      import { url, env } from './values';
+      class Base {
+        protected resource = '';
+        constructor(protected http: HttpClient) {}
+        path() { return '/base'; }
+        a() { return this.http.get(`/a/${this.resource}`); }
+        b() { return this.http.get('/b' + this.path()); }
+      }
+      class Books extends Base {
+        protected override resource = 'books';
+        override path() { return '/books'; }
+        c() { return this.http.get('/c/' + this.resource); }
+      }
+      class Page {
+        private one = '/one';
+        private two = '/two';
+        constructor(private http: HttpClient) {}
+        set(u: string) { [this.one] = [u]; this['two'] = u; }
+        d(list: string[]) { for (const url of list) { this.http.get('/d' + url); } }
+        e(o: any) { const { url } = o; return this.http.get('/e' + url); }
+        f({ url }: any) { return this.http.get('/f' + url); }
+        g() { try { run(); } catch (url) { this.http.get('/g' + url); } }
+        h() { return this.http.get('/h' + this.one + this.two); }
+        i() { return this.http.get('/i' + env.api); }
+        j() { return this.http.get('/j' + url); }
+        k(path: string) { path = '/k' + path; return this.http.get(path); }
+        l() { return this.k('/fixed'); }
+        m(o: any, http: HttpClient) { { const { http } = o; http.get('/no'); } }
+      }
+    "#;
+    let values = "export const url = '/imported';\nexport const env = { api: '/first' };\nenv.api = '/second';";
+    let found = requested(&[("app.ts", code), ("values.ts", values)]);
+    let expected = [
+        "get /a/{this.resource} medium",
+        "get /b{?} medium",
+        "get /c/books high",
+        "get /d{?} medium",
+        "get /e{?} medium",
+        "get /f{?} medium",
+        "get /g{?} medium",
+        "get /h{?}{?} medium",
+        "get /i{?} medium",
+        "get /j/imported high",
+        "get {?} low",
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn angular_calls_through_an_import_alias_are_medium() {
+    let service = |root: &str| {
+        format!(
+            "import {{ HttpClient }} from '@angular/common/http';\nexport class Api{root} {{\n  constructor(private http: HttpClient) {{}}\n  \
+             get(path: string) {{ return this.http.get('/{root}/' + path); }}\n}}\n"
+        )
+    };
+    let page = r#"
+      import { inject } from '@angular/core';
+      import { HttpClient } from '@angular/common/http';
+      import { ApiA } from '@app/a';
+      import { ApiB } from '@app/b-index';
+      import { Verb } from '@app/verbs';
+      class Page {
+        private a = inject(ApiA);
+        private b = inject(ApiB);
+        private http = inject(HttpClient);
+        one() { return this.a.get('one'); }
+        two() { return this.b.get('two'); }
+        three() { return this.http.request(Verb.Remove, '/three'); }
+      }
+    "#;
+    let (a, b) = (service("A"), service("B"));
+    let files = [("src/a.ts", a.as_str()), ("src/b-index.ts", &b), ("src/verbs.ts", "export enum Verb { Remove = 'DELETE' }"), ("src/page.ts", page)];
+    assert_eq!(requested(&files), ["delete /three medium", "get /a/one medium", "get /b/two medium"]);
+}
+
+#[test]
+fn a_query_built_from_itself_ends() {
+    let added = "url += '&n=' + url.length;\n".repeat(14);
+    let code = format!(
+        "import {{ HttpClient }} from '@angular/common/http';\nclass A {{ constructor(private http: HttpClient) {{}}\n\
+         a() {{ let url = '/a';\n{added} return this.http.get(url); }} }}"
+    );
+    assert_eq!(requested(&[("a.ts", &code)]), ["get /a high"]);
+}
+
+#[test]
+fn unknown_client_segments_fit_routes_whose_words_are_in_the_same_places() {
+    let routes = [
+        "/api/v1/users/:id",
+        "/api/orders/:id/status",
+        "/shop/:sid/items/special",
+        "/files/:name/export.csv",
+        "/api/items/user-profile",
+        "/:tenant/api/things",
+    ];
+    let server: String = routes.iter().map(|r| format!("app.get('{r}', h);\n")).collect();
+    let server = format!("import express from 'express';\nconst app = express();\n{server}");
+    let linked = |url: &str| {
+        let client = format!("export function load(v) {{ return fetch(`{url}`); }}");
+        let g = index_sources(&[("server.ts", &server), ("client.ts", &client)], &[]).unwrap();
+        g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap().to.trim_start_matches("endpoint:http:GET ").to_string()
+    };
+    assert_eq!(linked("/api/${v}/users/42"), "/api/v1/users/:id");
+    assert_eq!(linked("/api/${v}/users/me"), "/api/v1/users/:id");
+    assert_eq!(linked("/api/${v}/7/status"), "/api/orders/:id/status");
+    assert_eq!(linked("/shop/12/${v}/special"), "/shop/:sid/items/special");
+    assert_eq!(linked("/files/abc/export.${v}"), "/files/:name/export.csv");
+    assert_eq!(linked("/api/items/user-${v}"), "/api/items/user-profile");
+    assert_eq!(linked("${v}-svc/api/things"), "{v}-svc/api/things");
+}

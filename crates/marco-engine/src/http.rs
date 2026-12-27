@@ -5,7 +5,7 @@ use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind
 use serde_json::json;
 use tree_sitter::Node;
 
-use crate::angular::Names;
+use crate::angular::{Names, hidden, reassigned};
 use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
@@ -135,6 +135,7 @@ pub(crate) fn value_in<'a>(n: Node<'a>, src: &'a str, depth: usize, bound: &Hash
         "number" => text(n, src).to_string(),
         "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
             Some(v) => v.clone(),
+            None if names.is_some() && hidden(n, src) => "{?}".into(),
             None => constant(n, src).map(|v| value_in(v, src, depth + 1, &HashMap::new(), names)).unwrap_or_else(elsewhere),
         },
         "template_string" => {
@@ -270,6 +271,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             } else {
                 (f, None)
             };
+            angular_names.take_guessed();
             let verb = matches!(method, Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "jsonp" | "request"));
             angular = verb && angular_names.is_client(*fi, receiver);
             if !angular && (receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src))) {
@@ -312,7 +314,6 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         // Only Angular's names are followed into classes and other files.
         let within = |fi: usize| angular.then_some((&angular_names, fi));
         let read = |fi: usize, n| value_in(n, &files[fi].text, 0, &HashMap::new(), within(fi));
-        angular_names.take_guessed();
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
         if library == "axios" {
             base = config.and_then(|c| property(c, "baseURL", src)).or(base);
@@ -330,6 +331,9 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             });
             for ident in names {
                 let name = text(ident, src);
+                if angular && reassigned(ident, src) {
+                    continue;
+                }
                 let mut passed = calls.passed(*fi, ident);
                 if angular {
                     passed.extend(angular_names.passed(*fi, ident));
