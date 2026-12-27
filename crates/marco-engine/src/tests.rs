@@ -7202,3 +7202,172 @@ fn kotlin_functions_of_one_name_are_told_apart() {
     let import = format!("package shop\nimport lib.go\nimport shop.model.*\n{go}fun f() {{ go() }}");
     assert_eq!(kotlin_calls(&[("src/Order.kt", KOTLIN_ORDER), ("src/App.kt", &import)]), Vec::<String>::new());
 }
+
+/// "METHOD url confidence" of each HTTP request of a set of files, sorted.
+fn requested(files: &[(&str, &str)]) -> Vec<String> {
+    let g = index_sources(files, &[]).unwrap();
+    let requests = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests);
+    let mut all: Vec<String> =
+        requests.map(|e| format!("{} {:?}", e.to.trim_start_matches("endpoint:http:"), e.provenance.confidence).to_lowercase()).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn angular_clients_are_known_by_their_type() {
+    let base = r#"
+      import { HttpClient } from '@angular/common/http';
+      export abstract class Base { constructor(protected http: HttpClient) {} }
+    "#;
+    let code = r#"
+      import { HttpClient as Client, HttpRequest } from '@angular/common/http';
+      import { inject } from '@angular/core';
+      import { Base } from './base';
+      import { HttpClient } from './own-client';
+      class A {
+        constructor(private http: Client, private cache: Map<string, string>, plain: Client) {}
+        a() { return this.http.get<Book[]>('/a').pipe(map(x => this.http.post('/a2', x))); }
+        no() { this.cache.get('/no'); this.missing.get('/no'); }
+      }
+      class B {
+        private readonly api = inject(Client);
+        b() { return this.api.delete('/b'); }
+        c() { return this.api.request('PUT', '/c'); }
+        d() { const request = new HttpRequest('POST', '/d', {}); return this.api.request(request); }
+        e() { return this.api.jsonp('/e', 'callback'); }
+      }
+      class C extends Base { f() { return this.http.head('/f'); } }
+      class D { constructor(private http: HttpClient) {} no() { this.http.get('/no'); } }
+      function load(http: Client) { const again = http; return again.patch('/g', {}); }
+      function own() { return { http: new Map(), no() { return this.http.get('/no'); } }; }
+    "#;
+    let found = requested(&[("base.ts", base), ("own-client.ts", "export class HttpClient { get(k: string) {} }"), ("app.ts", code)]);
+    let expected = ["delete /b high", "get /a high", "get /e high", "head /f high", "patch /g high", "post /a2 high", "post /d high", "put /c high"];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn angular_urls_follow_members_imports_and_short_functions() {
+    let files = [
+        ("src/environments/environment.ts", "export const environment = { apiUrl: 'https://api.example.com', nested: { v: 'v2' } };"),
+        (
+            "src/app/constants.ts",
+            "export const ROOT = '/api';\nexport enum Path { Books = '/books' }\nexport class Api { static readonly USERS = ROOT + '/users'; }",
+        ),
+        ("src/app/index.ts", "export * from './constants';\nexport { bookUrl as urlOf } from './urls';"),
+        ("src/app/urls.ts", "export const bookUrl = (id: string) => `/api/books/${id}`;"),
+        (
+            "src/app/book.service.ts",
+            r#"
+      import { HttpClient } from '@angular/common/http';
+      import { environment } from '@env/environment';
+      import { ROOT, Path, Api, urlOf } from './index';
+      export class BookService {
+        private base = `${ROOT}/books`;
+        private late: string;
+        private set: string;
+        private changed = '/changed';
+        loop = this.loop + '/x';
+        constructor(private http: HttpClient) { this.set = this.base + '/set'; }
+        get url() { return this.base + '/getter'; }
+        one(id: string) { return `${this.base}/${id}`; }
+        change() { this.changed = '/other'; }
+        a() { return this.http.get(this.base); }
+        b() { return this.http.get(environment.apiUrl + Path.Books + '/' + environment.nested.v); }
+        c() { return this.http.get(Api.USERS); }
+        d() { return this.http.get(this.set); }
+        e() { return this.http.get(this.url); }
+        f(id: string) { return this.http.put(this.one(id), {}); }
+        g(id: string) { return this.http.delete(urlOf(id)); }
+        h() { return this.http.get([ROOT, 'join'].join('/')); }
+        i() { return this.http.get(this.changed); }
+        j() { return this.http.get(this.loop); }
+        k(all: boolean) { let url = '/api/k'; if (all) { url += '?all=true'; } return this.http.get(url); }
+        l(all: boolean) { let url = '/api/l'; if (all) { url += '/all'; } return this.http.post(url, {}); }
+      }
+    "#,
+        ),
+    ];
+    let expected = [
+        "delete /api/books/{id} medium",
+        "get /api/books high",
+        "get /api/books/getter high",
+        "get /api/books/set high",
+        "get /api/join high",
+        "get /api/k high",
+        "get /api/users high",
+        // The file behind `@env` is found by the end of its path.
+        "get https://api.example.com/books/v2 medium",
+        "get {?} low",
+        "get {?}/x/x medium",
+        "post {?} low",
+        "put /api/books/{id} medium",
+    ];
+    assert_eq!(requested(&files), expected);
+}
+
+#[test]
+fn angular_wrappers_are_read_at_their_callers() {
+    let api = r#"
+      import { HttpClient } from '@angular/common/http';
+      export class ApiService {
+        constructor(private http: HttpClient) {}
+        get(path: string) { return this.http.get('/api' + path); }
+      }
+    "#;
+    let page = r#"
+      import { Component, inject } from '@angular/core';
+      import { ApiService } from './api.service';
+      export class Page {
+        private api = inject(ApiService);
+        books() { return this.api.get('/books'); }
+        users() { return this.api.get('/users'); }
+      }
+    "#;
+    let g = index_sources(&[("api.service.ts", api), ("page.ts", page)], &[]).unwrap();
+    let mut found: Vec<_> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| (e.from.as_str(), e.to.as_str())).collect();
+    found.sort();
+    assert_eq!(found, [("fn:page.ts:Page.books", "endpoint:http:GET /api/books"), ("fn:page.ts:Page.users", "endpoint:http:GET /api/users")]);
+}
+
+#[test]
+fn partly_known_client_paths_link_to_the_route_they_can_only_be() {
+    let server = r#"
+      import express from 'express';
+      const app = express();
+      app.get('/api/books', a);
+      app.get('/api/books/latest', b);
+      app.get('/api/books/:id', c);
+      app.get('/api/reports', d);
+      app.post('/api/customers/devices/:name', e);
+    "#;
+    let client = r#"
+      import { HttpClient } from '@angular/common/http';
+      declare const ROOT: string;
+      export class Client {
+        constructor(private http: HttpClient) {}
+        a(page: Page) { return this.http.get(`/api/books${page.toQuery()}`); }
+        b(page: Page, sort: string) { return this.http.get(`/api/books${page.toQuery()}&sort=${sort}`); }
+        c(id: string) { return this.http.get(`/api/books/${id}`); }
+        d() { return this.http.get(`${ROOT}api/reports`); }
+        e(rest: Rest) { return this.http.get(`/api/report${rest.toPath()}`); }
+        f(id: string) { return this.http.post(`/api/customers/${id}/edges`, {}); }
+      }
+    "#;
+    let g = index_sources(&[("server.ts", server), ("client.ts", client)], &[]).unwrap();
+    let to = |name: &str| {
+        let from = format!("fn:client.ts:Client.{name}");
+        g.edges
+            .iter()
+            .find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from == from)
+            .map(|e| e.to.trim_start_matches("endpoint:http:"))
+            .unwrap()
+    };
+    assert_eq!(to("a"), "GET /api/books");
+    assert_eq!(to("b"), "GET /api/books");
+    assert_eq!(to("c"), "GET /api/books/:id");
+    assert_eq!(to("d"), "GET /api/reports");
+    // `report` is not the start of `reports`, and `edges` is not the name of a device.
+    assert_eq!(to("e"), "GET /api/report{?}");
+    assert_eq!(to("f"), "POST /api/customers/{id}/edges");
+}

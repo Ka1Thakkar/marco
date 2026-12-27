@@ -439,12 +439,39 @@ fn client_path(url: &str) -> Option<Vec<String>> {
     let mut parts = segments(rest);
     if !rest.starts_with('/') {
         // `{base}/books`: only an unresolved base may come before the first slash.
-        if !parts.first().is_some_and(|p| p.starts_with('{') && p.ends_with('}')) {
+        // `{base}api/books`: a base that ends with its own slash.
+        let after = parts.first().filter(|p| p.starts_with('{')).and_then(|p| p.rsplit_once('}'))?.1.to_string();
+        if after.is_empty() {
+            parts.remove(0);
+        } else if after.contains(['{', ':', '.']) {
             return None;
+        } else {
+            parts[0] = after;
         }
-        parts.remove(0);
+    }
+    // `/books{query}&sort=name`: what follows the unknown value shows that it is a query.
+    if let Some(last) = parts.last_mut()
+        && let Some(i) = last.find("}&")
+    {
+        last.truncate(i + 1);
     }
     Some(parts)
+}
+
+/// Can a segment with unknown parts (`report-{id}.pdf`) be this one?
+fn may_be(partial: &str, segment: &str) -> bool {
+    let mut rest = segment;
+    let mut from = partial;
+    let mut first = true;
+    while let Some(open) = from.find('{') {
+        let known = &from[..open];
+        let Some(at) = (if first { rest.starts_with(known).then_some(0) } else { rest.find(known) }) else { return false };
+        rest = &rest[at + known.len()..];
+        first = false;
+        let Some(close) = from[open..].find('}') else { return true };
+        from = &from[open + close + 1..];
+    }
+    rest.ends_with(from)
 }
 
 /// How well a client path fits a route: the number of literal segments that
@@ -452,6 +479,7 @@ fn client_path(url: &str) -> Option<Vec<String>> {
 fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
     let mut exact = 0;
     let mut certain = true;
+    let (mut fixed_on_param, mut unknown_on_literal) = (false, false);
     for (i, r) in route.iter().enumerate() {
         if r.starts_with(':') && r.ends_with('*') {
             // A catch-all fits anything, so it counts only after a literal match.
@@ -463,15 +491,32 @@ fn fit(route: &[String], client: &[String]) -> Option<(usize, bool)> {
             return None;
         }
         if r.starts_with(':') {
+            fixed_on_param |= !c.contains('{');
             continue;
         }
-        if c.contains('{') {
+        if let Some((known, unknown)) = c.split_once('{') {
             certain = false;
+            // `/books{query}`: an unknown value after the last word is a query, not more of the word.
+            if i + 1 == client.len() && !known.is_empty() && unknown.ends_with('}') {
+                if known != r {
+                    return None;
+                }
+                exact += 1;
+                continue;
+            }
+            if !may_be(c, r) {
+                return None;
+            }
+            unknown_on_literal = true;
         } else if c == r {
             exact += 1;
         } else {
             return None;
         }
+    }
+    // `/customers/{id}/edges` is not `/customers/devices/:name`: the fixed words are in other places.
+    if fixed_on_param && unknown_on_literal {
+        return None;
     }
     // Only unknowns lined up against the route's literals: nothing says it is this route.
     if exact == 0 && !certain {
@@ -1260,6 +1305,10 @@ fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &s
                 _ => best = vec![(exact, certain, r)],
             }
         }
+    }
+    // `/books/{id}` is `/books/:id` sooner than `/books/latest`, which it only might be.
+    if best.iter().any(|b| b.1) {
+        best.retain(|b| b.1);
     }
     // The same route declared twice (two files, or nested layouts) is still one match.
     let first = best.first()?;
