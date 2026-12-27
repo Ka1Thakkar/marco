@@ -155,6 +155,8 @@ pub(crate) struct Infra {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Expanded {
     pub url: String,
+    /// The same with its secrets hidden.
+    pub shown: String,
     pub via: Vec<(String, Setting)>,
 }
 
@@ -909,9 +911,9 @@ impl Services {
     fn expand_in(&self, services: &[&Service], url: &str) -> Vec<Expanded> {
         let found = markers(url);
         if found.is_empty() {
-            return vec![Expanded { url: url.into(), via: Vec::new() }];
+            return vec![Expanded { url: url.into(), shown: crate::secrets::hide_in(url).into_owned(), via: Vec::new() }];
         }
-        let mut out = vec![Expanded { url: String::new(), via: Vec::new() }];
+        let mut out = vec![Expanded { url: String::new(), shown: String::new(), via: Vec::new() }];
         let mut last = 0;
         for (start, end, name, default) in found {
             let literal = &url[last..start];
@@ -923,7 +925,8 @@ impl Services {
                 for (value, used) in &choices {
                     let mut via = e.via.clone();
                     via.extend(used.iter().cloned());
-                    next.push(Expanded { url: format!("{}{literal}{value}", e.url), via });
+                    let shown = crate::secrets::filled(name, value, used);
+                    next.push(Expanded { url: format!("{}{literal}{value}", e.url), shown: format!("{}{literal}{shown}", e.shown), via });
                 }
             }
             // A variable set many ways multiplies the choices; a few are enough.
@@ -933,6 +936,7 @@ impl Services {
         }
         for e in &mut out {
             e.url.push_str(&url[last..]);
+            e.shown = crate::secrets::hide_in(&format!("{}{}", e.shown, &url[last..])).into_owned();
         }
         out
     }

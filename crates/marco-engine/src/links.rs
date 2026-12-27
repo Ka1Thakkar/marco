@@ -1322,6 +1322,8 @@ pub(crate) fn split_shared_routes(graph: &mut Graph, routes: &mut Routes, servic
 /// What one way of reading a client URL leads to.
 struct Reading<'r> {
     url: String,
+    /// The URL with its secrets hidden.
+    shown: String,
     via: Vec<(String, crate::services::Setting)>,
     /// The service the host names, and whether by name (not just a localhost port).
     target: Option<(String, bool)>,
@@ -1394,10 +1396,16 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
                     let index = services.list.iter().position(|s| std::ptr::eq(s, t.service));
                     let own = routes.iter().filter(callable).filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);
                     let route = best_route(own, method, &x.url, true).map(|(r, certain)| (r, certain && t.by_name));
-                    Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, via: x.via }
+                    Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, shown: x.shown, via: x.via }
                 }
                 // A gateway route never forwards to itself.
-                None => Reading { target: None, route: best_route(routes.iter().filter(callable), method, &x.url, false), url: x.url, via: x.via },
+                None => Reading {
+                    target: None,
+                    route: best_route(routes.iter().filter(callable), method, &x.url, false),
+                    url: x.url,
+                    shown: x.shown,
+                    via: x.via,
+                },
             })
             .collect();
         // Every reading that fits a route must fit the same one.
@@ -1427,11 +1435,7 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
         }
         if !settings.is_empty() {
             e.attrs.insert("config".into(), json!(settings));
-            let hidden = |r: &Reading| {
-                let secret = r.via.iter().filter(|(name, s)| !s.value.is_empty() && crate::secrets::shown(name, &s.value) == "***");
-                crate::services::redact(&secret.fold(r.url.clone(), |url, (_, s)| url.replace(&s.value, "***")))
-            };
-            let urls: BTreeSet<String> = readings.iter().map(hidden).collect();
+            let urls: BTreeSet<&str> = readings.iter().map(|r| r.shown.as_str()).collect();
             e.attrs.insert("resolvedUrl".into(), json!(urls.into_iter().collect::<Vec<_>>().join(" | ")));
         }
         let targets: BTreeSet<&(String, bool)> = readings.iter().filter_map(|r| r.target.as_ref()).collect();

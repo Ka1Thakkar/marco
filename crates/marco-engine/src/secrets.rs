@@ -4,17 +4,23 @@
 //! say where it comes from.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use marco_graph::{Graph, NodeKind};
+use marco_graph::{Graph, Location, Node, NodeKind};
 use serde_json::Value;
+
+use crate::services::Setting;
 
 /// Does the name of a variable or parameter say that its value is a secret, however
 /// it is written: `API_KEY`, `api.key`, `apiKey`? Text before the name does not matter.
 pub(crate) fn names_secret(name: &str) -> bool {
     const SECRET: [&str; 10] = ["password", "passwd", "pwd", "pass", "secret", "token", "apikey", "accesskey", "secretkey", "privatekey"];
-    let end: Vec<char> = name.chars().rev().filter(|c| !matches!(c, '.' | '-' | '_')).take(10).map(|c| c.to_ascii_lowercase()).collect();
-    SECRET.iter().any(|w| w.len() <= end.len() && w.chars().rev().eq(end[..w.len()].iter().copied()))
+    // Where a list goes on, and words that only end in one.
+    const OTHER: [&str; 7] = ["pagetoken", "nexttoken", "cursortoken", "continuationtoken", "synctoken", "bypass", "compass"];
+    let end: Vec<char> = name.chars().rev().filter(|c| !matches!(c, '.' | '-' | '_')).take(17).map(|c| c.to_ascii_lowercase()).collect();
+    let ends = |w: &&str| w.len() <= end.len() && w.chars().rev().eq(end[..w.len()].iter().copied());
+    SECRET.iter().any(ends) && !OTHER.iter().any(ends)
 }
 
 /// A value of the variable `name` as it may be shown.
@@ -22,16 +28,36 @@ pub(crate) fn shown(name: &str, value: &str) -> String {
     if names_secret(name) && !filled_in(value) { "***".into() } else { crate::services::redact(value) }
 }
 
-/// Is a value only filled in when the code runs: `{PASS}`, `${pass}`, `%s`?
+/// What a URL shows for the variable `name` in it, whose value comes from these settings.
+pub(crate) fn filled(name: &str, value: &str, used: &[(String, Setting)]) -> String {
+    let secret = |name: &str, value: &str| names_secret(name) && !filled_in(value);
+    if secret(name, value) || used.first().is_some_and(|(k, _)| secret(k, value)) {
+        return "***".into();
+    }
+    // A property may be made of others.
+    let inner = used.iter().skip(1).filter(|(k, s)| !s.value.is_empty() && secret(k, &s.value));
+    inner.fold(value.to_string(), |v, (_, s)| v.replace(&s.value, "***"))
+}
+
+/// Is a value only filled in when the code runs (`{PASS}`, `${pass}`, `%s`), with
+/// no default that is written there?
 fn filled_in(value: &str) -> bool {
-    let mut depth = 0;
+    let (mut depth, mut start) = (0, 0);
     let mut rest = String::new();
-    for c in value.chars() {
+    for (i, c) in value.char_indices() {
         match c {
-            '{' => depth += 1,
-            '}' if depth > 0 => depth -= 1,
-            // `{env:PASS=secret}` has a default.
-            '=' if depth > 0 => return false,
+            '{' => {
+                depth += 1;
+                if depth == 1 {
+                    start = i + 1;
+                }
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && !names_only(&value[start..i]) {
+                    return false;
+                }
+            }
             _ if depth == 0 && c != '$' => rest.push(c),
             _ => {}
         }
@@ -39,18 +65,42 @@ fn filled_in(value: &str) -> bool {
     depth == 0 && matches!(rest.as_str(), "" | "%s" | "%v" | "***")
 }
 
+/// Does what is in a placeholder only name a value? `X:x`, `env.X || "x"` and
+/// `getenv("X", "x")` also give one.
+fn names_only(inside: &str) -> bool {
+    let inside = inside.strip_prefix("env:").unwrap_or(inside);
+    // Kotlin's and Java's `A::b` is a name.
+    let gives = inside.replace("::", "").contains([':', '=', '|', '{']) || ["??", "?:", " or ", " if ", " ? "].iter().any(|w| inside.contains(w));
+    let texts = inside.matches(['"', '\'', '`']).count();
+    // The name of a variable is a text too: `env["X"]`.
+    !gives && (texts == 0 || (texts == 2 && inside.to_ascii_lowercase().contains("env")))
+}
+
 /// Where the secret of an address that starts at `from`, after its scheme, is.
 fn userinfo(text: &str, from: usize, web: bool) -> Option<Range<usize>> {
-    let (mut depth, mut colon, mut at) = (0, None, None);
+    let (mut depth, mut colon, mut at, mut path) = (0, None, None, false);
     for (i, c) in text[from..].char_indices().map(|(i, c)| (from + i, c)) {
         match c {
             '\n' => break,
             '{' => depth += 1,
             '}' if depth > 0 => depth -= 1,
             _ if depth > 0 => {}
-            '/' | '?' | '#' | '"' | '\'' | '`' | '\\' | '}' => break,
+            '"' | '\'' | '`' | '\\' | '}' => break,
             _ if c.is_whitespace() => break,
+            '/' | '?' | '#' if !path => {
+                // `host:80/`, or a password with a slash in it.
+                let port = |p: &str| p.chars().all(|c| c.is_ascii_digit()) || filled_in(p);
+                if at.is_some() || colon.is_none_or(|c: usize| port(&text[c..i])) {
+                    break;
+                }
+                path = true;
+            }
             ':' if colon.is_none() => colon = Some(i + 1),
+            // A path may have another one.
+            '@' if path => {
+                at = Some(i);
+                break;
+            }
             '@' => at = Some(i),
             _ => {}
         }
@@ -69,6 +119,9 @@ fn userinfo(text: &str, from: usize, web: bool) -> Option<Range<usize>> {
 
 /// Hide the secrets of the URLs in a text.
 pub(crate) fn hide_in(text: &str) -> Cow<'_, str> {
+    if !text.contains("://") && !text.contains(['?', '&']) && !text.contains("{env:") {
+        return Cow::Borrowed(text);
+    }
     let mut found: Vec<Range<usize>> = Vec::new();
     for (i, _) in text.match_indices("://") {
         let scheme = text[..i].rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
@@ -76,28 +129,41 @@ pub(crate) fn hide_in(text: &str) -> Cow<'_, str> {
         found.extend(userinfo(text, i + 3, web));
     }
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-    // `?token=x`, and the default in code of a variable: `{env:TOKEN=x}`.
-    for (i, sign) in text.match_indices(['?', '&']).chain(text.match_indices("{env:")) {
-        let start = i + sign.len();
-        let rest = &text[start..];
-        let end = rest.find(|c| !name(c)).unwrap_or(rest.len());
-        if !rest[end..].starts_with('=') || rest[end..].starts_with("==") || !names_secret(&rest[..end]) {
-            continue;
-        }
-        let value = start + end + 1;
-        let mut depth = 0;
-        let stop = text[value..].find(|c: char| {
-            match c {
-                '{' => depth += 1,
-                '}' if depth > 0 => {
-                    depth -= 1;
-                    return false;
-                }
-                _ => {}
+    // `jdbc:sqlserver://db;password=x`, but no code after a semicolon.
+    let in_url = |i: usize| {
+        let word = text[..i].char_indices().rev().take(2048).take_while(|(_, c)| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`'));
+        word.last().is_some_and(|(start, _)| text[start..i].contains("://"))
+    };
+    // The default in code of a variable: `{env:TOKEN=x}`, and `?token=x`.
+    let defaults: Vec<(usize, &str)> = text.match_indices("{env:").collect();
+    let parameters: Vec<(usize, &str)> = text.match_indices(['?', '&', ';']).collect();
+    for signs in [defaults, parameters] {
+        // A value is read once, whatever is in it.
+        let mut done = 0;
+        for (i, sign) in signs {
+            let start = i + sign.len();
+            let rest = &text[start..];
+            let end = rest.find(|c| !name(c)).unwrap_or(rest.len());
+            let sets = rest[end..].starts_with('=') && !rest[end..].starts_with("==");
+            if i < done || !sets || !names_secret(&rest[..end]) || (sign == ";" && !in_url(i)) {
+                continue;
             }
-            depth == 0 && (c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | '`' | '\\' | '}' | '|'))
-        });
-        found.push(value..stop.map_or(text.len(), |s| value + s));
+            let value = start + end + 1;
+            let mut depth = 0;
+            let stop = text[value..].find(|c: char| {
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth > 0 => {
+                        depth -= 1;
+                        return false;
+                    }
+                    _ => {}
+                }
+                depth == 0 && (c.is_whitespace() || matches!(c, '&' | ';' | '#' | '"' | '\'' | '`' | '\\' | '}' | '|'))
+            });
+            done = stop.map_or(text.len(), |s| value + s);
+            found.push(value..done);
+        }
     }
     found.retain(|r| !r.is_empty() && !filled_in(&text[r.clone()]));
     if found.is_empty() {
@@ -144,29 +210,60 @@ pub(crate) fn hide(graph: &mut Graph) {
         e.attrs.values_mut().for_each(clean_value);
         e.provenance.reason.iter_mut().for_each(clean);
     }
-    for t in graph.state_machines.iter_mut().flat_map(|m| &mut m.transitions) {
-        [&mut t.id, &mut t.trigger, &mut t.function, &mut t.code].into_iter().for_each(clean);
-        t.event.iter_mut().for_each(clean);
-        t.provenance.reason.iter_mut().for_each(clean);
-        for g in &mut t.guards {
-            clean(&mut g.text);
-            g.caller.iter_mut().for_each(clean);
+    for m in &mut graph.state_machines {
+        // A state is a text of the code, and transitions name it.
+        m.states.iter_mut().for_each(|s| clean(&mut s.value));
+        let mut seen = HashSet::new();
+        m.states.retain(|s| seen.insert(s.value.clone()));
+        for t in &mut m.transitions {
+            [&mut t.id, &mut t.trigger, &mut t.function, &mut t.code].into_iter().for_each(clean);
+            t.from.iter_mut().chain(&mut t.to).chain(&mut t.event).chain(&mut t.provenance.reason).for_each(clean);
+            for g in &mut t.guards {
+                clean(&mut g.text);
+                g.caller.iter_mut().for_each(clean);
+            }
+        }
+        for s in &mut m.shapes {
+            clean_value(&mut s.schema);
+            s.examples = std::mem::take(&mut s.examples)
+                .into_iter()
+                .map(|(state, mut example)| {
+                    clean_value(&mut example);
+                    (hide_in(&state).into_owned(), example)
+                })
+                .collect();
+            for v in s.alternatives.iter_mut().flat_map(|a| &mut a.variants) {
+                clean(&mut v.label);
+                clean_value(&mut v.example);
+            }
         }
     }
     // URLs that differ in the secret only are one endpoint now.
-    let mut first = std::collections::HashMap::new();
-    let mut again = Vec::new();
-    for (i, n) in graph.nodes.iter().enumerate().filter(|(_, n)| n.kind == NodeKind::Endpoint && n.id.contains("***")) {
-        if let Some(&one) = first.get(&n.id) {
-            again.push((one, i));
-        } else {
-            first.insert(n.id.clone(), i);
+    let mut places: HashMap<String, Vec<Location>> = HashMap::new();
+    let hidden = |n: &Node| n.kind == NodeKind::Endpoint && n.id.contains("***");
+    graph.nodes.retain_mut(|n| match places.get_mut(&n.id).filter(|_| hidden(n)) {
+        Some(more) => {
+            more.append(&mut n.locations);
+            false
         }
+        None => {
+            if hidden(n) {
+                places.insert(n.id.clone(), Vec::new());
+            }
+            true
+        }
+    });
+    for n in graph.nodes.iter_mut().filter(|n| hidden(n)) {
+        n.locations.append(&mut places.remove(&n.id).unwrap_or_default());
     }
-    for (one, i) in again.into_iter().rev() {
-        let gone = graph.nodes.remove(i);
-        let kept: &mut marco_graph::Node = &mut graph.nodes[one];
-        kept.locations.extend(gone.locations);
+    // An edge may be called after them.
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    for e in graph.edges.iter_mut().filter(|e| e.id.contains("***")) {
+        let n = taken.entry(e.id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            e.id = format!("{}#{n}", e.id);
+        }
     }
 }
 
@@ -186,6 +283,16 @@ mod tests {
             ("http://u:é@h/?Password=ü", "http://u:***@h/?Password=***"),
             ("{env:API_TOKEN=abc}/x {env:URL=http://u:pw@h}/y", "{env:API_TOKEN=***}/x {env:URL=http://u:***@h}/y"),
             ("http://{env:USER}:{env:PASS=pw}@h", "http://{env:USER}:***@h"),
+            // A default is written down.
+            ("`http://u:${process.env.P || \"pw\"}@h`", "`http://u:***@h`"),
+            ("`/x?token=${process.env.T ?? \"t\"}`", "`/x?token=***`"),
+            ("f\"http://u:{os.getenv('P', 'pw')}@h\"", "f\"http://u:***@h\""),
+            ("f\"http://u:{os.environ.get('P') or 'pw'}@h\"", "f\"http://u:***@h\""),
+            ("\"http://u:${System.getenv(\"P\") ?: \"pw\"}@h\"", "\"http://u:***@h\""),
+            ("http://u:${P:pw}@h", "http://u:***@h"),
+            // Not a port.
+            ("http://app:Ab3/pw@api:3000/pay?x=me@home", "http://app:***@api:3000/pay?x=me@home"),
+            ("jdbc:sqlserver://db:1433;user=a;password=pw;x=1", "jdbc:sqlserver://db:1433;user=a;password=***;x=1"),
         ] {
             assert_eq!(hide_in(text), want);
             assert_eq!(hide_in(want), want);
@@ -199,6 +306,10 @@ mod tests {
             "https://medium.com/@me:x",
             "a ? token==b : c",
             "http://a:80 me@home",
+            "http://a:${port}/x@y http://a:80/x@y",
+            "f\"http://u:{os.environ['P']}@h\" `http://u:${process.env[\"P\"]}@h`",
+            "/x?page_token=abc&bypass=true&nextToken=b",
+            "let a = b;token=c;",
             "?page=2&next=token",
             "://",
             "http://{a",
@@ -239,5 +350,48 @@ export async function g() { await fetch("https://other.example.com/z?api_key=LEA
         assert_eq!((node.len(), node[0].locations.len()), (1, 2));
         let call = g.edges.iter().find(|e| e.attrs.contains_key("resolvedUrl")).unwrap();
         assert_eq!(call.attrs["resolvedUrl"], "http://api:3000/pay?token=***");
+    }
+
+    #[test]
+    fn snippets_states_and_edges_are_clean() {
+        let long = "x".repeat(140);
+        let code = format!(
+            "export async function a() {{ if (await ping(\"https://deploy:LEAK{long}@h.example.com/x\")) {{ await fetch(\"https://deploy:LEAK{long}@h.example.com/x\"); }} }}\n"
+        );
+        let state = "type Hook = \"https://u:LEAK@h.example.com/x\" | \"none\";\ninterface Job { status: Hook; name: string }\nexport function start(job: Job) { job.status = \"https://u:LEAK@h.example.com/x\"; }\nexport function stop(job: Job) { if (job.status === \"https://u:LEAK@h.example.com/x\") { job.status = \"none\"; } }\n";
+        let g = index_sources(&[("a.ts", &code), ("b.ts", state)], &[]).unwrap();
+        let text = serde_json::to_string(&g).unwrap();
+        assert!(!text.contains("LEAK"), "{text}");
+        let m = &g.state_machines[0];
+        let states: Vec<&str> = m.states.iter().map(|s| s.value.as_str()).collect();
+        assert!(states.contains(&"https://u:***@h.example.com/x"));
+        assert!(m.transitions.iter().all(|t| t.to.iter().all(|s| states.contains(&s.as_str()))));
+
+        // Two routes of a gateway keep an id each.
+        let route =
+            |n: u8| format!("        - id: r{n}\n          uri: http://u:LEAK{n}@api:3000\n          predicates:\n            - Path=/r{n}/**\n");
+        let yml = format!("spring:\n  cloud:\n    gateway:\n      routes:\n{}{}", route(1), route(2));
+        let g = index_sources(&[("gw/pom.xml", "<project/>"), ("gw/src/main/resources/application.yml", &yml)], &[]).unwrap();
+        let ids: Vec<&str> = g.edges.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len(), "{ids:?}");
+        assert!(!serde_json::to_string(&g).unwrap().contains("LEAK"));
+    }
+
+    #[test]
+    fn a_resolved_url_hides_only_the_secret() {
+        let compose = "services:\n  web:\n    build: ./web\n    environment:\n      API_URL: http://api:3000\n      OTHER_TOKEN: api\n  api:\n    build: ./api\n";
+        let web = "export async function a() { await fetch(`${process.env.API_URL}/bot/${process.env.OTHER_TOKEN}/api?token=${process.env.TK}`); }\n";
+        let g = index_sources(&[("docker-compose.yml", compose), ("web/a.ts", web)], &[]).unwrap();
+        let call = g.edges.iter().find(|e| e.attrs.contains_key("resolvedUrl")).unwrap();
+        assert_eq!(call.attrs["resolvedUrl"], "http://api:3000/bot/***/api?token={TK}");
+    }
+
+    #[test]
+    fn long_texts_take_no_longer_than_they_are() {
+        for part in ["?token=a", "&token={", ";password=a", "http://a:b", "://{", "{env:TOKEN="] {
+            let start = std::time::Instant::now();
+            hide_in(&part.repeat(20_000));
+            assert!(start.elapsed().as_secs() < 5, "{part} {:?}", start.elapsed());
+        }
     }
 }
