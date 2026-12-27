@@ -41,14 +41,14 @@ code did to them.
   Selecting something lights its path and fades the rest; nothing is hidden.
 - **Flow.** Follow a button, route, job or event through its calls to the writes
   it causes, across files and across the client–server boundary.
-- **System map.** Services from docker-compose, Helm, Dockerfiles and package
-  manifests, and the calls between them: HTTP requests matched to the endpoint
+- **System map.** Services from docker-compose, Helm, Kubernetes manifests,
+  Dockerfiles and package manifests, and the calls between them: HTTP requests matched to the endpoint
   another service serves, or whose URL at least names that service, paths an
   nginx or Apache configuration forwards, services a Zuul gateway finds in its
   registry, and events through their topic. Where none is found, a compose
   `links` entry between two services stands in. Pick an arrow to see each
   call's client code, handler and the config that filled in its URL.
-  Databases (a compose or Helm service running Postgres, MySQL, Redis, Mongo
+  Databases (a compose, Helm or Kubernetes service running Postgres, MySQL, Redis, Mongo
   and the like) are drawn too, linked from the services whose settings name
   their host, with passwords masked. Turn on Infrastructure to add the config
   servers, service registries, message brokers and monitoring services run on. A
@@ -145,14 +145,15 @@ is one module implementing the `Language` trait in
 4. **Link triggers.** Routes, handlers, jobs and UI events are linked to the
    writes through resolved calls, including client HTTP calls to server
    routes.
-5. **Link services.** docker-compose files, Helm charts, Dockerfiles and package
-   manifests say what the services are and which folder each one's code is in.
-   A compose service that only names an image joins the folder the image is
-   built from.
+5. **Link services.** docker-compose files, Helm charts, Kubernetes manifests, Dockerfiles
+   and package manifests say what the services are and which folder each one's
+   code is in. A compose service that only names an image joins the folder the
+   image is built from, and a Kubernetes workload the service it deploys.
    A client URL read from the environment (`process.env.API_URL`,
    `os.getenv("API_URL")`, a pydantic settings field, a Spring
    `@Value("${orders.url}")` or `@ConfigurationProperties` getter) takes the
-   value the calling service's compose `environment`, Helm values, `.env` file
+   value the calling service's compose `environment`, Helm values, Kubernetes
+   `env` or ConfigMap, `.env` file
    or Spring `application.yml` sets (its own, or the one a Spring Cloud Config
    server in the repository hands it), and its host says which service is
    called. Spring properties follow Spring's own rules: an environment

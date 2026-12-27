@@ -692,7 +692,7 @@ On the dataset above, precision / recall / F1:
 | Connections | 0.95 / 0.65 / 0.77 | 0.95 / 0.66 / 0.78 |
 | between application services and databases only | 0.93 / 0.58 / 0.72 | 0.93 / 0.62 / 0.74 |
 
-Three more links between services are found, all in one application (microservice), and none is wrong. The other gateways that rely on the registry get their configuration from a repository outside the workspace. No other evaluation checkout has a Zuul gateway, so nothing outside the dataset confirms this. Spring Cloud Gateway's `discovery.locator.enabled`, which does the same, is not read. Nor are plain Kubernetes manifests, so Zuul settings in one are missed.
+Three more links between services are found, all in one application (microservice), and none is wrong. The other gateways that rely on the registry get their configuration from a repository outside the workspace. No other evaluation checkout has a Zuul gateway, so nothing outside the dataset confirms this. Spring Cloud Gateway's `discovery.locator.enabled`, which does the same, is not read. Zuul settings in plain Kubernetes manifests are read since 2026-12-27, see below.
 
 ### Calls that name a service on the system map, 2026-12-27
 
@@ -702,6 +702,31 @@ A call whose URL names a service (`http://auth-service/uaa/users`, `lb://vets-se
 * **Elsewhere**, in customers-orders, ftgo, multi-framework-microservices, terrakube, leaflogue and libredex, no arrow is new. Four gateway routes in ftgo join arrows that were there.
 
 Most of the calls are gateway routes for every path of a service (`/orders/**`), which no single endpoint fits. In others the endpoint is missing or its path is read differently, so such an arrow may also point at an endpoint marco missed.
+
+### Kubernetes manifests on the system map, 2026-12-27
+
+Plain Kubernetes manifests are now read, next to Helm charts. A Deployment, StatefulSet, DaemonSet, ReplicaSet or Pod is joined to the service it deploys, which gets the environment of its main container and the names of the `Service` objects that select it. One that deploys nothing the workspace shows is a service of its own.
+
+* **Which service.** The one called like the workload or its `Service`, also without an ending such as `-svc`, `-app` or `-service`; or one called like its image, when two or more images of that publisher are called like services here. Of several, the one whose files are nearest. A database or broker joins one of its kind only when it is named after it (`ftgo-mysql`, `mysql`), and never one of another kind or an application with its name.
+* **Which project.** A name counts only within the project of the manifest: the folder above the first one that is about deploying (`blog/k8s/base` is of `blog`). So `blog/k8s` does not deploy the `api` of `shop`. An image whose publisher builds here counts across projects. A folder is about deploying when it is called so and nothing else (`ops`, `kubernetes-manifests`, not `infra-api`); under another name, such as `platform/k8s` beside `services/orders`, a workload whose image is called differently stays a service of its own. A host name in a manifest is first one of the same project. One host name in two namespaces is two services.
+* **Which names.** A `Service` object that selects workloads with different names counts only when they are versions of it (`reviews-v1` and `reviews-v2` for `reviews`, not `shop-cart` and `shop-users` for `shop`), and only for workloads in the same folder, or in one beside it when both are named after what they hold (`deployments`, `services`).
+* **Settings.** `env` values, `$(OTHER)` in them, and keys of a ConfigMap, found by the same rule for folders. The last one that sets a variable wins, and one taken from a secret hides the ConfigMap's value. Secrets are not read.
+
+Twelve of the evaluation checkouts and public projects tried have manifests:
+
+| Repository | Workloads that are new services | Effect |
+| --- | --- | --- |
+| ftgo | 2 | the CDC service and DynamoDB, with 5 links to databases and brokers; 18 links also show the manifest's setting |
+| GoogleCloudPlatform/microservices-demo 097f332 | 2 | Redis, linked from the cart service, and a telemetry collector |
+| FudanSELab/train-ticket 313886e | 19 | mostly logging and monitoring, 3 services whose code is not there, a second version of one that is, and 2 that older manifests in `old-docs` repeat; 1 link |
+| piggymetrics, spring-petclinic-microservices | 1, 2 | 2 of these 3 are duplicates: Turbine and Eureka have another name in the manifests |
+| instana/robot-shop 55292e2, piomin/sample-spring-microservices-kubernetes 4678085 | 1, 1 | no link |
+| Springboot-Microservice, microservice, microservices-basics-spring-boot | 0 | only more names for their services |
+| Azure-Samples/aks-store-demo 1d61b20, dockersamples/example-voting-app 63e9150 | 0 | no change: compose says the same |
+
+Every name added to a service that was there was checked by hand, and none is wrong. The rules were written while reading these projects, so this is not an independent measurement. No link is lost. The golden reports of ftgo, customers-orders, terrakube and multi-framework-microservices are identical; the other goldens were not rerun. The dataset above gains no link and three services, of which two are the duplicates.
+
+Not read: Helm templates, Ingress and Gateway routes, Jobs and CronJobs, settings that Kustomize generates, and a ConfigMap that holds a whole file such as `application.properties`.
 
 ### Kotlin: states, writes and guards, 2026-12-22
 
