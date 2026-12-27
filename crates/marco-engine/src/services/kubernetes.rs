@@ -64,9 +64,9 @@ fn expand(value: &str, env: &[(String, String, Location)]) -> String {
 /// that is only about deploying (`blog/k8s/base` -> `blog`, `deploy/api` -> the
 /// workspace root), else the folder itself.
 fn project(folder: &str) -> &str {
-    const CLUSTER: [&str; 8] = ["k8s", "kube", "kubernetes", "kustomize", "kustomization", "gitops", "helm", "openshift"];
+    const CLUSTER: [&str; 10] = ["minikube", "k3s", "k8s", "kube", "kubernetes", "kustomize", "kustomization", "gitops", "helm", "openshift"];
     // These say it only when nothing else is in the name: `infra-api` is an application.
-    const DEPLOYS: [&str; 26] = [
+    const DEPLOYS: [&str; 27] = [
         "deploy",
         "deploys",
         "deployment",
@@ -84,6 +84,7 @@ fn project(folder: &str) -> &str {
         "argocd",
         "yaml",
         "yamls",
+        "yml",
         "docker",
         "environment",
         "environments",
@@ -94,10 +95,13 @@ fn project(folder: &str) -> &str {
         "staging",
         "dev",
     ];
+    // What may stand beside them: `deploy-aws`, `manifests-local`.
+    const WHERE: [&str; 8] = ["aws", "gcp", "azure", "cloud", "local", "remote", "files", "config"];
     let deploys = |part: &str| {
         let part = part.to_ascii_lowercase();
-        let mut words = part.split(['-', '_', '.', ' ']).filter(|w| !w.is_empty()).peekable();
-        words.peek().is_some() && (words.clone().any(|w| CLUSTER.contains(&w)) || words.all(|w| DEPLOYS.contains(&w)))
+        let words: Vec<&str> = part.split(['-', '_', '.', ' ']).filter(|w| !w.is_empty()).collect();
+        let about = |w: &&str| DEPLOYS.contains(w);
+        words.iter().any(|w| CLUSTER.contains(w)) || (words.iter().any(about) && words.iter().all(|w| about(w) || WHERE.contains(w)))
     };
     let mut end = 0;
     for part in folder.split('/') {
@@ -115,8 +119,7 @@ fn within(inner: &str, outer: &str) -> bool {
 
 /// Is code in the folder `root` of the project that the manifests in `folder` deploy?
 pub(super) fn near(folder: &str, root: &str) -> bool {
-    let home = project(folder);
-    within(root, home) || within(home, root)
+    around(root, project(folder))
 }
 
 /// The project a manifest is of, as `Service::clusters` has it.
@@ -133,14 +136,20 @@ pub(crate) struct Scope<'s> {
 }
 
 impl Scope<'_> {
-    /// Which of the services with one name may be meant. None when two of them run
-    /// in the same project, such as one in each namespace.
-    pub(super) fn narrow<'s>(&self, found: Vec<&'s Service>) -> Vec<&'s Service> {
+    /// Which of the services that answer to `host` may be meant. None when two of them
+    /// are called so in the same project, such as one in each namespace.
+    pub(super) fn narrow<'s>(&self, found: Vec<&'s Service>, host: &str) -> Vec<&'s Service> {
         let deployed = |s: &Service, fits: &dyn Fn(&str, &str) -> bool| s.clusters.iter().any(|c| self.projects.iter().any(|p| fits(c, p)));
-        let around = |a: &str, b: &str| within(a, b) || within(b, a);
         let of = |fits: &dyn Fn(&Service) -> bool| found.iter().copied().filter(|s| fits(s)).collect::<Vec<_>>();
         let (here, near) = (of(&|s| deployed(s, &|c, p| c == p)), of(&|s| deployed(s, &around)));
-        let one = |found: Vec<&'s Service>| if found.len() > 1 { Vec::new() } else { found };
+        // Those of one name are numbered, or named after their folder. One that has the
+        // name from somewhere else (a copied `spring.application.name`) does not count.
+        let called = |s: &Service| {
+            let numbered = s.name.rsplit_once('-').filter(|(_, n)| s.root.is_none() && n.chars().all(|c| c.is_ascii_digit()));
+            let own = s.root.as_deref().map(basename).filter(|f| !f.is_empty()).or(numbered.map(|(n, _)| n));
+            [Some(s.name.as_str()), own].into_iter().flatten().any(|n| n.eq_ignore_ascii_case(host))
+        };
+        let one = |found: Vec<&'s Service>| if found.iter().filter(|s| called(s)).count() > 1 { Vec::new() } else { found };
         if self.manifest && !here.is_empty() {
             return one(here);
         }
@@ -151,7 +160,7 @@ impl Scope<'_> {
         let own = of(&|s| deployed(s, &around) || self.projects.iter().any(|p| around(place(s), p)));
         match own.len() {
             0 => found,
-            n if n > 1 && n == here.len() => Vec::new(),
+            n if n > 1 && n == here.len() => one(own),
             _ => own,
         }
     }
@@ -172,17 +181,15 @@ fn version(name: &str, host: &str) -> bool {
         !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
     };
     let host = bare(host);
-    [host, host.strip_suffix("-service").unwrap_or(host)].iter().any(|h| {
-        let rest = bare(name).strip_prefix(h);
+    [host, host.strip_suffix("-service").unwrap_or(host), &format!("{host}-service")].iter().any(|h| {
+        let rest = bare(name).strip_prefix(*h);
         rest.is_some_and(|r| r.is_empty() || (r.starts_with('-') && r[1..].split(['-', '.']).all(|w| numbered(w) || TRACKS.contains(&w))))
     })
 }
 
-/// An image without its tag, and without what Docker Hub's own images may be written with.
-fn repository(image: &str) -> String {
-    let image = super::repository(image);
-    let hub = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"].iter().find_map(|h| image.strip_prefix(h)).unwrap_or(&image);
-    hub.strip_prefix("library/").unwrap_or(hub).to_string()
+/// Is one of two folders the other, or around it?
+fn around(a: &str, b: &str) -> bool {
+    within(a, b) || within(b, a)
 }
 
 /// Do two folders hold files of one deployment: the same folder, or two beside
@@ -406,7 +413,7 @@ impl Known<'_> {
         let fits = |i: usize| {
             let s = &list[i];
             let place = place(s);
-            let near = within(place, home) || within(home, place);
+            let near = around(place, home);
             // `nginx` run as `web` is not built from `web/`.
             let foreign = image.as_deref().is_some_and(|i| publisher(i).is_empty() && s.root.is_some() && runs == (None, None))
                 && !image.as_deref().is_some_and(|image| {
@@ -414,7 +421,12 @@ impl Known<'_> {
                     self.names[i].contains(&image) || image == plain(&w.name) || image == plain(bare(&w.name))
                 });
             // Code is no database, unless its image builds on one or its folder is called like one.
-            let database = || runs.0.is_none() || self.runs[i].0 == runs.0 || self.names[i].iter().any(|n| Some(n.as_str()) == runs.0);
+            // The same goes for a broker.
+            let engine = runs.0.or(runs.1.filter(|b| b.role == "broker").map(|b| b.product));
+            let database = || {
+                let word = |n: &String| engine == Some(n.as_str()) || ENGINES.iter().any(|(w, e)| w == n && engine == Some(*e));
+                engine.is_none() || self.runs[i] == runs || self.names[i].iter().any(word)
+            };
             let same = image.is_none() || if s.image.is_none() { database() } else { self.runs[i] == runs };
             (near || (own && s.root.is_some())) && !foreign && same
         };
@@ -819,5 +831,46 @@ mod tests {
         let pod: Yaml = config::yaml("- {name: proxy, image: envoyproxy/envoy}\n- {name: app, image: acme/hotel-booking}\n").remove(0);
         let main = main_container("reservations", pod.items()).unwrap();
         assert_eq!(main.get("name").and_then(Yaml::str), Some("app"));
+    }
+
+    #[test]
+    fn a_copied_name_does_not_hide_the_service_it_is_of() {
+        let docker = "FROM openjdk\n";
+        let all = [
+            deployment("orders", "x/orders", ""),
+            deployment("orders-worker", "x/orders-worker", ""),
+            deployment("web", "x/web", &var("REDIS_HOST", "cache")),
+            deployment("cache", "redis:7", ""),
+        ]
+        .concat();
+        let name = "spring.application.name=orders\n";
+        let call = "export async function f() { await fetch(`http://${process.env.ORDERS_HOST}/items`); }\n";
+        let web = all.replace(
+            "              value: \"cache\"\n",
+            "              value: \"cache\"\n            - name: ORDERS_HOST\n              value: orders\n",
+        );
+        let files = [
+            ("orders/Dockerfile", docker),
+            ("orders-worker/Dockerfile", docker),
+            ("orders-worker/src/main/resources/application.properties", name),
+            ("web/Dockerfile", docker),
+            ("web/a.ts", call),
+            ("k8s/a.yaml", web.as_str()),
+        ];
+        let g = index_sources(&files, &[]).unwrap();
+        let e = g.edges.iter().find(|e| e.kind == EdgeKind::Requests).unwrap();
+        assert_eq!(e.attrs["service"], "service:orders");
+    }
+
+    #[test]
+    fn a_broker_is_no_application_either() {
+        let web = deployment("web", "rabbitmq:3", "");
+        let want = ["web (dockerfile): web", "web-2 (kubernetes): "];
+        assert_eq!(found(&[("web/Dockerfile", "FROM node\n"), ("k8s/a.yaml", &web)]), want);
+        // A folder called like the database it builds, on some other image.
+        let mongo = deployment("mongo", "mongo:7", "");
+        assert_eq!(found(&[("mongo/Dockerfile", "FROM debian\n"), ("k8s/a.yaml", &mongo)]), ["mongo (dockerfile): mongo"]);
+        assert!(version("orders-service-v1", "orders") && !version("orders-service-api", "orders"));
+        assert_eq!((project("deploy-aws/x"), project("minikube"), project("aws")), ("", "", "aws"));
     }
 }

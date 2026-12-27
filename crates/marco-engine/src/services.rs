@@ -259,7 +259,10 @@ fn repository(image: &str) -> String {
     let image = image.split('@').next().unwrap_or(image);
     let last = image.rsplit('/').next().unwrap_or(image);
     let cut = image.len() - last.len() + last.find(':').unwrap_or(last.len());
-    image[..cut].to_ascii_lowercase()
+    let image = image[..cut].to_ascii_lowercase();
+    // Docker Hub's own images may be written in full: `docker.io/library/nginx`.
+    let hub = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"].iter().find_map(|h| image.strip_prefix(h)).unwrap_or(&image);
+    hub.strip_prefix("library/").unwrap_or(hub).to_string()
 }
 
 /// A name with its case and separators dropped: `OrderService`, `order-service`.
@@ -1015,7 +1018,7 @@ impl Services {
             || host.ends_with(".svc.cluster.local")
             || (host.split('.').count() == 2 && !PUBLIC.iter().any(|d| host.ends_with(d)));
         let found: Vec<&Service> = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first))).collect();
-        let found = if found.len() > 1 && !scope.projects.is_empty() { scope.narrow(found) } else { found };
+        let found = if found.len() > 1 && !scope.projects.is_empty() { scope.narrow(found, first) } else { found };
         // Two services answering to one name (a copied `spring.application.name`):
         // the one the name is the service's own wins.
         let one = match found.as_slice() {
