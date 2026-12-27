@@ -769,6 +769,15 @@ fn host_port(url: &str) -> Option<(String, Option<u16>)> {
     (!host.is_empty() && !host.contains('{')).then(|| (host.to_ascii_lowercase(), port))
 }
 
+/// Domains that `stripe.com` is on: a site outside, not the service `stripe` in the
+/// Kubernetes namespace `com`.
+const PUBLIC: [&str; 8] = [".com", ".org", ".net", ".io", ".ai", ".co", ".edu", ".gov"];
+
+/// Is an address on the machine itself, as in settings for development?
+pub(crate) fn local(url: &str) -> bool {
+    host_port(url).is_some_and(|(host, _)| ["localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal"].contains(&host.as_str()))
+}
+
 impl Services {
     /// Give each service the properties a Spring Cloud Config server in the
     /// workspace hands it: with `search-locations: classpath:/shared`,
@@ -948,7 +957,7 @@ impl Services {
     /// to, or a port a service publishes on localhost.
     pub fn target(&self, url: &str) -> Option<Target<'_>> {
         let (host, port) = host_port(url)?;
-        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "host.docker.internal") {
+        if local(url) {
             let port = port?;
             let mut found = self.list.iter().filter(|s| s.ports.contains(&port));
             let one = found.next()?;
@@ -957,7 +966,9 @@ impl Services {
         // Kubernetes names: `orders`, `orders.shop`, `orders.shop.svc.cluster.local`.
         let first = host.split('.').next().unwrap_or(&host);
         let dotted = host.contains('.');
-        let k8s = host.ends_with(".svc") || host.ends_with(".svc.cluster.local") || host.split('.').count() == 2;
+        let k8s = host.ends_with(".svc")
+            || host.ends_with(".svc.cluster.local")
+            || (host.split('.').count() == 2 && !PUBLIC.iter().any(|d| host.ends_with(d)));
         let found: Vec<&Service> = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first))).collect();
         // Two services answering to one name (a copied `spring.application.name`):
         // the one the name is the service's own wins.

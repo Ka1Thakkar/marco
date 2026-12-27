@@ -696,7 +696,7 @@ Three more links between services are found, all in one application (microservic
 
 ### Calls that name a service on the system map, 2026-12-27
 
-A call whose URL names a service (`http://auth-service/uaa/users`, `lb://vets-service/**`) but fits none of the endpoints found there was only listed under its caller. It is now an arrow to that service, at medium confidence or lower, and the call says that no endpoint fits. A matched call beside it still makes the arrow sure. A compose `links` entry gives way to such a call as it does to a matched one.
+A call whose URL names a service (`http://auth-service/uaa/users`, `lb://vets-service/**`) but fits none of the endpoints found there was only listed under its caller. It is now an arrow to that service, at medium confidence or lower, and the call says that no endpoint fits. Every value its URL can have must lead to that service, by name or by a localhost port that a setting gives: a port written in the code alone is not enough, and `stripe.com` is a site, not a service called `stripe`. A matched call beside it still makes the arrow sure. A compose `links` entry gives way to such a call as it does to a matched one.
 
 * **On the dataset above**, the map draws 55 HTTP arrows instead of 41. The 14 new ones are in 5 of the 17 applications, and a compose link in a sixth is now the call itself. The ground truth has all 15. In piggymetrics none of the calls between services was drawn before, and now 7 are. The scores above do not change, as they already counted these calls.
 * **Elsewhere**, in customers-orders, ftgo, multi-framework-microservices, terrakube, leaflogue and libredex, no arrow is new. Four gateway routes in ftgo join arrows that were there.

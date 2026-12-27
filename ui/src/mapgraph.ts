@@ -43,7 +43,7 @@ export interface Call {
   client: { name: string; location?: Location };
   endpoint: { id: string; name: string };
   handler?: { name: string; location?: Location };
-  /** Its URL names the service, but no endpoint found there fits. */
+  /** Its URL names the service, but no single endpoint found there fits. */
   unmatched?: boolean;
   confidence: Confidence;
   /** The client library or mechanism: fetch, feign, gateway… */
@@ -122,7 +122,7 @@ function groupOf(endpointId: string): Protocol | null {
  * to the service that owns its code: the service whose folder holds the file,
  * the deepest one when they nest. Endpoints belong to the service that declares
  * them. A request to an endpoint in another service is a link, and so is one
- * whose URL names a service where no endpoint fits; a published
+ * whose URL names a service where no single endpoint fits; a published
  * event goes to its topic, and the topic to every service that handles it.
  * Calls within one service are left out.
  */
@@ -178,8 +178,8 @@ export function systemMap(graph: Graph): SystemMap {
   };
   const add = (from: string, to: string, protocol: Protocol, call: Call) => {
     if (from === to) return;
-    // Kept apart from calls between the same two, so hiding it hides none of them.
-    const key = `${from}${protocol === "infra" ? "=>" : "->"}${to}`;
+    // Settings are kept apart from calls between the same two, so hiding one hides none of the other.
+    const key = `${from}${protocol === "infra" || protocol === "data" ? "=>" : "->"}${to}`;
     let link = links.get(key);
     if (!link) links.set(key, (link = { key, from, to, protocol, calls: [], confidence: call.confidence }));
     const same = (c: Call) =>

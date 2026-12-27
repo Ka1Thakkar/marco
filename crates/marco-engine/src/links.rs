@@ -1328,13 +1328,33 @@ struct Reading<'r> {
     route: Option<(&'r Route, bool)>,
 }
 
+/// The service a call that fits no route is for: the one that every reading of
+/// its URL leads to, by name or by a port on the machine itself that a setting
+/// gives. Such a port in the code alone says too little.
+fn all_name<'a>(readings: &'a [Reading]) -> Option<&'a (String, bool)> {
+    let mut found: Option<&(String, bool)> = None;
+    let mut sure = false;
+    for r in readings {
+        match (&r.target, found) {
+            (None, _) if crate::services::local(&r.url) => {}
+            (None, _) => return None,
+            (Some(t), Some(f)) if t.0 != f.0 => return None,
+            (Some(t), f) => {
+                sure |= t.1 || !r.via.is_empty();
+                found = f.filter(|f| f.1).or(Some(t));
+            }
+        }
+    }
+    found.filter(|_| sure)
+}
+
 /// Point each client HTTP call at the declared route it fits. When the URL's
 /// host is set in configuration (`{env:PRODUCT_URL}` is
 /// `http://product_service:8008` for the caller's service), only routes of the
 /// service that host names are candidates; otherwise every route is, and the
 /// one with the most literal segments in common wins. Ties are left alone. A
-/// call whose host names a service but fits none of its routes keeps its URL
-/// and records the service it calls.
+/// call that fits no route keeps its URL, and records the service it calls when
+/// every reading of the URL names that one.
 pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &crate::services::Services) {
     let routes = &routes.0;
     let route_ids: BTreeSet<&str> = routes.iter().map(|r| r.endpoint.as_str()).collect();
@@ -1410,7 +1430,12 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
             e.attrs.insert("resolvedUrl".into(), json!(urls.into_iter().collect::<Vec<_>>().join(" | ")));
         }
         let targets: BTreeSet<&(String, bool)> = readings.iter().filter_map(|r| r.target.as_ref()).collect();
-        if let [(service, by_name)] = targets.into_iter().collect::<Vec<_>>().as_slice() {
+        let target = match (&to, targets.into_iter().collect::<Vec<_>>().as_slice()) {
+            (Some(_), [one]) => Some(*one),
+            (Some(_), _) => None,
+            (None, _) => all_name(&readings),
+        };
+        if let Some((service, by_name)) = target {
             e.attrs.insert("service".into(), json!(service));
             if !by_name {
                 reasons.push(format!("the port is the one {} publishes", service.trim_start_matches("service:")));

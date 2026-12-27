@@ -110,7 +110,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
           {!services
             ? "No services were found. marco finds them in docker-compose files, Helm charts, Dockerfiles and package manifests."
             : !all.links.length
-              ? `${services} services were found, but no calls between them. Calls show here once marco links a client call to another service's endpoint.`
+              ? `${services} services were found, but no calls between them. Calls show here once marco finds a client call that another service answers.`
               : !options.infra && all.links.every((l) => l.protocol === "infra")
                 ? "The only links found are to infrastructure. Turn on Infrastructure to see them."
                 : "Nothing matches the filters."}
@@ -134,7 +134,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
             const a = L.placed.get(l.from),
               b = L.placed.get(l.to);
             if (!a || !b) return null;
-            const twin = l.protocol === "infra" && map.links.some((o) => o !== l && o.from === l.from && o.to === l.to);
+            const twin = (l.protocol === "infra" || l.protocol === "data") && map.links.some((o) => o !== l && o.from === l.from && o.to === l.to);
             const p = mapPath(a, b, twin ? 10 : 0);
             const isOn = on?.links.has(l.key) ?? false;
             const dim = on ? !isOn : fade && !l.diff;
@@ -196,7 +196,7 @@ export const SystemMapView = forwardRef<CanvasAPI, { graph: Graph; mapOnly?: boo
 });
 
 const isCompose = (l: MapLink) => l.calls.every((c) => c.via === "compose");
-const isSetting = (l: MapLink) => ((l.protocol === "data" || l.protocol === "infra") && l.calls.every((c) => c.setting)) || isCompose(l);
+const isSetting = (l: MapLink) => l.protocol === "data" || l.protocol === "infra" || isCompose(l);
 function count(n: number, setting = false) {
   return setting ? (n === 1 ? "1 setting" : `${n} settings`) : n === 1 ? "1 call" : `${n} calls`;
 }
@@ -378,11 +378,11 @@ export function MapInspector({ graph }: { graph: Graph }) {
               <p className="reason">
                 Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one
                 service's code that marco matched to an endpoint another service serves, often through the URLs its
-                deployment config sets, or whose URL names a service where no endpoint fits, or a path that an nginx
-                or Apache configuration, or a Zuul gateway's service registry, forwards to it. Where marco finds
-                none, a compose links entry between two services stands in. A database is a service whose image is
-                one, linked from the services whose settings name its host. Links to config servers, registries,
-                message brokers and monitoring are off until you turn on Infrastructure.
+                deployment config sets, or whose URL names a service where no single endpoint fits, or a path that
+                an nginx or Apache configuration, or a Zuul gateway's service registry, forwards to it. Where marco
+                finds none, a compose links entry between two services stands in. A database is a service whose
+                image is one, linked from the services whose settings name its host. Links from settings to config
+                servers, registries, message brokers and monitoring are off until you turn on Infrastructure.
               </p>
             </div>
             <h4>
@@ -462,7 +462,7 @@ function CallItem({ call, open, topic = false }: { call: Call; open: (at?: Locat
       </div>
       {!topic && end(call.via ? `client (${call.via})` : "client", call.client)}
       {end("handler", call.handler)}
-      {call.unmatched && <div className="why">The URL names this service, but no endpoint marco found there fits.</div>}
+      {call.unmatched && <div className="why">The URL names this service, but marco matched no single endpoint there.</div>}
       {call.code && call.code !== call.endpoint.name && <div className="g">{call.code}</div>}
       {call.config?.map((c) => (
         <div key={c.variable + c.file} className="why">
