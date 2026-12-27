@@ -1322,6 +1322,8 @@ pub(crate) fn split_shared_routes(graph: &mut Graph, routes: &mut Routes, servic
 /// What one way of reading a client URL leads to.
 struct Reading<'r> {
     url: String,
+    /// The URL with its secrets hidden.
+    shown: String,
     via: Vec<(String, crate::services::Setting)>,
     /// The service the host names, and whether by name (not just a localhost port).
     target: Option<(String, bool)>,
@@ -1394,10 +1396,16 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
                     let index = services.list.iter().position(|s| std::ptr::eq(s, t.service));
                     let own = routes.iter().filter(callable).filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);
                     let route = best_route(own, method, &x.url, true).map(|(r, certain)| (r, certain && t.by_name));
-                    Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, via: x.via }
+                    Reading { target: Some((t.service.id(), t.by_name)), route, url: x.url, shown: x.shown, via: x.via }
                 }
                 // A gateway route never forwards to itself.
-                None => Reading { target: None, route: best_route(routes.iter().filter(callable), method, &x.url, false), url: x.url, via: x.via },
+                None => Reading {
+                    target: None,
+                    route: best_route(routes.iter().filter(callable), method, &x.url, false),
+                    url: x.url,
+                    shown: x.shown,
+                    via: x.via,
+                },
             })
             .collect();
         // Every reading that fits a route must fit the same one.
@@ -1417,16 +1425,17 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
         let mut settings = Vec::new();
         for r in &readings {
             for (name, s) in &r.via {
-                let shown = format!("{name} is {} in {}:{}", s.value, s.at.file, s.at.line);
+                let value = crate::secrets::shown(name, &s.value);
+                let shown = format!("{name} is {value} in {}:{}", s.at.file, s.at.line);
                 if !reasons.contains(&shown) {
                     reasons.push(shown);
-                    settings.push(json!({"variable": name, "value": s.value, "file": s.at.file, "line": s.at.line}));
+                    settings.push(json!({"variable": name, "value": value, "file": s.at.file, "line": s.at.line}));
                 }
             }
         }
         if !settings.is_empty() {
             e.attrs.insert("config".into(), json!(settings));
-            let urls: BTreeSet<&str> = readings.iter().map(|r| r.url.as_str()).collect();
+            let urls: BTreeSet<&str> = readings.iter().map(|r| r.shown.as_str()).collect();
             e.attrs.insert("resolvedUrl".into(), json!(urls.into_iter().collect::<Vec<_>>().join(" | ")));
         }
         let targets: BTreeSet<&(String, bool)> = readings.iter().filter_map(|r| r.target.as_ref()).collect();

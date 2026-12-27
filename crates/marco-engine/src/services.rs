@@ -155,6 +155,8 @@ pub(crate) struct Infra {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Expanded {
     pub url: String,
+    /// The same with its secrets hidden.
+    pub shown: String,
     pub via: Vec<(String, Setting)>,
 }
 
@@ -909,9 +911,9 @@ impl Services {
     fn expand_in(&self, services: &[&Service], url: &str) -> Vec<Expanded> {
         let found = markers(url);
         if found.is_empty() {
-            return vec![Expanded { url: url.into(), via: Vec::new() }];
+            return vec![Expanded { url: url.into(), shown: crate::secrets::hide_in(url).into_owned(), via: Vec::new() }];
         }
-        let mut out = vec![Expanded { url: String::new(), via: Vec::new() }];
+        let mut out = vec![Expanded { url: String::new(), shown: String::new(), via: Vec::new() }];
         let mut last = 0;
         for (start, end, name, default) in found {
             let literal = &url[last..start];
@@ -923,7 +925,8 @@ impl Services {
                 for (value, used) in &choices {
                     let mut via = e.via.clone();
                     via.extend(used.iter().cloned());
-                    next.push(Expanded { url: format!("{}{literal}{value}", e.url), via });
+                    let shown = crate::secrets::filled(name, value, used);
+                    next.push(Expanded { url: format!("{}{literal}{value}", e.url), shown: format!("{}{literal}{shown}", e.shown), via });
                 }
             }
             // A variable set many ways multiplies the choices; a few are enough.
@@ -933,6 +936,7 @@ impl Services {
         }
         for e in &mut out {
             e.url.push_str(&url[last..]);
+            e.shown = crate::secrets::hide_in(&format!("{}{}", e.shown, &url[last..])).into_owned();
         }
         out
     }
@@ -1549,7 +1553,7 @@ fn hosts_in(key: &str, value: &str) -> Hosts {
 /// the values of `password=`, `token=` and the like. In doubt it hides too much.
 /// Only secrets a URL may not hold unescaped can show in part: `/`, `?`, `;` or a
 /// space right after digits (`user:1/x@host`), or any of these or a `,` after an `@`.
-fn redact(value: &str) -> String {
+pub(crate) fn redact(value: &str) -> String {
     // No address is this long, and reading one takes time that grows with its square.
     if value.len() > 8192 {
         return "***".into();
@@ -1612,7 +1616,6 @@ fn hide_userinfo(mut rest: &str, mut url: bool, out: &mut String) {
 /// Hide the values of secret parameters: `password=x`, `sasl.token = "x"`, and
 /// in JSON `"password": "x"`.
 fn hide_parameters(text: &str) -> String {
-    const SECRET: [&str; 10] = ["password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key", "api-key", "accesskey"];
     // ASCII only, so the indices are the same in both.
     let lower = text.to_ascii_lowercase();
     let mut out = String::new();
@@ -1624,7 +1627,7 @@ fn hide_parameters(text: &str) -> String {
         let before = lower[..i].trim_end();
         let quoted = before.ends_with(['"', '\'']);
         let name = before.trim_end_matches(['"', '\'']);
-        if (sign == ":" && !quoted) || !SECRET.iter().any(|w| name.ends_with(w)) {
+        if (sign == ":" && !quoted) || !crate::secrets::names_secret(name) {
             continue;
         }
         let rest = &text[i + 1..];

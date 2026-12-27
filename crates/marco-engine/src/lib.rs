@@ -22,6 +22,7 @@ mod prisma;
 mod python;
 mod recognize;
 mod rust;
+mod secrets;
 mod services;
 mod shape;
 pub mod snippet;
@@ -164,6 +165,8 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("flow");
     ui::append(&mut graph, &ws.files, &facts, &calls, &domains);
     lap("ui");
+    secrets::hide(&mut graph);
+    lap("secrets");
     flow::fingerprint(&mut graph, ws.files.iter().chain(ws.langs.iter().flat_map(|l| &l.sources)));
     Ok(graph)
 }

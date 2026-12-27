@@ -59,6 +59,8 @@ pub(crate) fn property_name(key: Node, src: &str) -> String {
 
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Before it is cut: half of a URL does not show that it has a secret.
+    let collapsed = crate::secrets::hide_in(&collapsed).into_owned();
     if collapsed.chars().count() > max { format!("{}…", collapsed.chars().take(max).collect::<String>()) } else { collapsed }
 }
 
