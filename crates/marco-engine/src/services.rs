@@ -1549,7 +1549,7 @@ fn hosts_in(key: &str, value: &str) -> Hosts {
 /// the values of `password=`, `token=` and the like. In doubt it hides too much.
 /// Only secrets a URL may not hold unescaped can show in part: `/`, `?`, `;` or a
 /// space right after digits (`user:1/x@host`), or any of these or a `,` after an `@`.
-fn redact(value: &str) -> String {
+pub(crate) fn redact(value: &str) -> String {
     // No address is this long, and reading one takes time that grows with its square.
     if value.len() > 8192 {
         return "***".into();
@@ -1612,7 +1612,6 @@ fn hide_userinfo(mut rest: &str, mut url: bool, out: &mut String) {
 /// Hide the values of secret parameters: `password=x`, `sasl.token = "x"`, and
 /// in JSON `"password": "x"`.
 fn hide_parameters(text: &str) -> String {
-    const SECRET: [&str; 10] = ["password", "passwd", "pwd", "pass", "secret", "token", "apikey", "api_key", "api-key", "accesskey"];
     // ASCII only, so the indices are the same in both.
     let lower = text.to_ascii_lowercase();
     let mut out = String::new();
@@ -1624,7 +1623,7 @@ fn hide_parameters(text: &str) -> String {
         let before = lower[..i].trim_end();
         let quoted = before.ends_with(['"', '\'']);
         let name = before.trim_end_matches(['"', '\'']);
-        if (sign == ":" && !quoted) || !SECRET.iter().any(|w| name.ends_with(w)) {
+        if (sign == ":" && !quoted) || !crate::secrets::names_secret(name) {
             continue;
         }
         let rest = &text[i + 1..];

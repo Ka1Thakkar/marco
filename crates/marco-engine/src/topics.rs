@@ -102,9 +102,12 @@ pub(crate) fn resolve(graph: &mut Graph, services: &Services) {
         }
         let mut reasons = Vec::new();
         if !x.via.is_empty() {
-            let settings: Vec<Value> =
-                x.via.iter().map(|(k, s)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line})).collect();
-            reasons.extend(x.via.iter().map(|(k, s)| format!("{k} is {} in {}:{}", s.value, s.at.file, s.at.line)));
+            let settings: Vec<Value> = x
+                .via
+                .iter()
+                .map(|(k, s)| json!({"variable": k, "value": crate::secrets::shown(k, &s.value), "file": s.at.file, "line": s.at.line}))
+                .collect();
+            reasons.extend(x.via.iter().map(|(k, s)| format!("{k} is {} in {}:{}", crate::secrets::shown(k, &s.value), s.at.file, s.at.line)));
             e.attrs.insert("config".into(), json!(settings));
             if agreed {
                 reasons.push("the code is shared, and every service that sets the name agrees on it".to_string());
