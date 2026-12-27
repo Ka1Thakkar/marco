@@ -176,6 +176,7 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
         } else {
             std::fs::read_to_string(path).ok().filter(|t| t.len() <= 1_000_000)
         };
+        let text = text.filter(|t| kind != crate::config::Kind::Yaml || crate::config::kubernetes(t));
         if let Some(text) = text {
             out.push(Loaded::Config(crate::config::ConfigFile { rel: rel.clone(), text }));
         }

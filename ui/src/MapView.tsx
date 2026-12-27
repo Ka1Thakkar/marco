@@ -376,13 +376,14 @@ export function MapInspector({ graph }: { graph: Graph }) {
                 {all.nodes.some((n) => n.kind === "topic") && <span>{all.nodes.filter((n) => n.kind === "topic").length} topics</span>}
               </div>
               <p className="reason">
-                Services come from docker-compose, Helm, Dockerfiles and package manifests. A link is a call in one
-                service's code that marco matched to an endpoint another service serves, often through the URLs its
-                deployment config sets, or whose URL names a service where no single endpoint fits, or a path that
-                an nginx or Apache configuration, or a Zuul gateway's service registry, forwards to it. Where marco
-                finds none, a compose links entry between two services stands in. A database is a service whose
-                image is one, linked from the services whose settings name its host. Links from settings to config
-                servers, registries, message brokers and monitoring are off until you turn on Infrastructure.
+                Services come from docker-compose, Helm, Kubernetes manifests, Dockerfiles and package manifests. A
+                link is a call in one service's code that marco matched to an endpoint another service serves, often
+                through the URLs its deployment config sets, or whose URL names a service where no single endpoint
+                fits, or a path that an nginx or Apache configuration, or a Zuul gateway's service registry,
+                forwards to it. Where marco finds none, a compose links entry between two services stands in. A
+                database is a service whose image is one, linked from the services whose settings name its host.
+                Links from settings to config servers, registries, message brokers and monitoring are off until you
+                turn on Infrastructure.
               </p>
             </div>
             <h4>

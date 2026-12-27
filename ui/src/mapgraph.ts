@@ -22,7 +22,7 @@ export interface MapNode {
   /** The infrastructure product: kafka, eureka… */
   product?: string;
   location?: Location;
-  /** How the service was found: compose, package, helm or dockerfile. */
+  /** How the service was found: compose, package, helm, kubernetes or dockerfile. */
   source?: string;
   hosts: string[];
   ports: number[];

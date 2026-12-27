@@ -1,5 +1,5 @@
 //! Configuration a codebase deploys with: docker-compose files, `.env` files,
-//! Helm charts, Dockerfiles, and the package manifests that mark where a
+//! Helm charts, Kubernetes manifests, Dockerfiles, and the package manifests that mark where a
 //! service's code starts. Read as text and never run. Every value keeps the
 //! line it was set on, so a link resolved through it can show where a URL came
 //! from.
@@ -37,6 +37,9 @@ pub(crate) enum Kind {
     Shared,
     /// A `*.conf`, which may be a proxy's (nginx, Apache): its text says.
     Proxy,
+    /// Any other YAML file, which may hold Kubernetes objects: its text says
+    /// (`kubernetes`).
+    Yaml,
 }
 
 const MANIFESTS: [&str; 11] = [
@@ -98,7 +101,15 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     {
         return Some(Kind::Shared);
     }
-    None
+    let test = rel.split('/').any(|p| p == "test" || p == "testdata");
+    (yaml && !test && !rel.contains("src/main/resources/") && lower != "pnpm-lock.yaml").then_some(Kind::Yaml)
+}
+
+/// Does a YAML file hold Kubernetes objects? A Helm template does not until it is
+/// rendered.
+pub(crate) fn kubernetes(text: &str) -> bool {
+    let has = |key: &str| text.lines().any(|l| l.trim_start_matches(['-', ' ']).starts_with(key));
+    has("apiVersion:") && has("kind:") && !text.contains("{{")
 }
 
 /// The folders Spring Cloud Config servers in the workspace serve from their
@@ -867,6 +878,9 @@ mod tests {
         assert_eq!(kind("orders/src/main/resources/application-docker.properties"), Some(Kind::Spring));
         assert_eq!(kind("orders/src/main/resources/bootstrap.yaml"), Some(Kind::Spring));
         assert_eq!(kind("orders/src/test/resources/application.yml"), None);
+        assert_eq!(kind("deploy/orders.yaml"), Some(Kind::Yaml));
+        assert!(kubernetes("---\napiVersion: v1\nkind: Service\n") && !kubernetes("openapi: 3.0.0\n"));
+        assert!(!kubernetes("apiVersion: v1\nkind: Service\nmetadata:\n  name: {{ .Values.name }}\n"));
         assert_eq!(kind("orders/src/main/resources/applications.yml"), None);
         assert_eq!(kind("config/src/main/resources/shared/orders.yml"), Some(Kind::Shared));
         assert_eq!(kind("config/src/main/resources/shared/application.yml"), Some(Kind::Spring));

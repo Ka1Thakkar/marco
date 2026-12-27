@@ -1,7 +1,8 @@
 //! Services: the deployable units of a workspace and how they find each other.
 //!
 //! A service is a docker-compose service, a folder with a Dockerfile, a Helm
-//! chart, or (when nothing else covers it) a folder with a package manifest.
+//! chart, a Kubernetes workload, or (when nothing else covers it) a folder with a
+//! package manifest.
 //! Each has the folder its code is in, the host names other services reach it
 //! by (compose service name, `container_name`, `hostname`, network aliases,
 //! chart names), the ports it publishes on the host, and its environment
@@ -13,6 +14,7 @@
 //! the value says which service is called. Nothing is run and nothing is
 //! guessed beyond what the files say.
 
+mod kubernetes;
 mod proxy;
 pub(crate) mod zuul;
 
@@ -36,7 +38,7 @@ pub(crate) struct Service {
     /// The folder the service's code is in (`""` is the workspace root);
     /// `None` for a service that only runs an image.
     pub root: Option<String>,
-    /// What declared it: `compose`, `dockerfile`, `helm`, `package`, or `proxy`
+    /// What declared it: `compose`, `dockerfile`, `helm`, `kubernetes`, `package`, or `proxy`
     /// for a server only its configuration file shows.
     pub source: &'static str,
     pub image: Option<String>,
@@ -280,7 +282,7 @@ fn packaged(folder: &str, modules: &BTreeSet<&str>, builds: &BTreeSet<&str>) -> 
     (!aggregator).then(|| module.to_string())
 }
 
-/// Join each compose service that only names an image to the folder the image
+/// Join each compose service or Kubernetes workload that only names an image to the folder the image
 /// is built from, so one service is not listed twice. A shared name is not
 /// enough: `temporalio/ui` is not built from `ui/`. The image's publisher has to
 /// be this repository's: its images and the compose services running them are
@@ -308,7 +310,7 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
     let images: Vec<(usize, String)> = list
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.source == "compose" && s.root.is_none() && datastore(s).is_none())
+        .filter(|(_, s)| matches!(s.source, "compose" | "kubernetes") && s.root.is_none() && datastore(s).is_none())
         .filter_map(|(i, s)| s.image.as_deref().map(|image| (i, repository(image))))
         .collect();
     let publisher = |repo: &str| repo.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
@@ -628,6 +630,11 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
     join_images(&mut list, &named);
+    let manifests: Vec<&ConfigFile> = of_kind(Kind::Yaml).filter(|f| config::kubernetes(&f.text)).collect();
+    if !manifests.is_empty() {
+        kubernetes::deploy(&mut list, &manifests);
+        join_images(&mut list, &named);
+    }
 
     // Names are ids: the same name twice is told apart by folder, then by number.
     let mut taken: BTreeSet<String> = BTreeSet::new();
@@ -1450,7 +1457,10 @@ fn datastore(s: &Service) -> Option<&'static str> {
     }
     let word = |text: &str| ENGINES.iter().find(|(w, _)| text.contains(w)).map(|(_, e)| *e);
     if let Some(image) = s.image.as_deref().or(s.from.as_deref()) {
-        return word(&repository(image));
+        let repository = repository(image);
+        // `fluentd-elasticsearch` sends logs to one.
+        let ships = basename(&repository).split(['-', '_', '.']).any(|w| matches!(w, "fluentd" | "fluent" | "logstash" | "kibana"));
+        return if ships { None } else { word(&repository) };
     }
     matches!(s.source, "compose" | "helm").then(|| word(&name)).flatten()
 }
