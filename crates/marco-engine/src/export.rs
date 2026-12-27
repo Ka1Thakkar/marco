@@ -170,7 +170,10 @@ pub fn markdown(g: &Graph, all: bool) -> String {
             } else if service {
                 "(any route of the service)".to_string()
             } else if handlers.is_empty() {
-                "(not found)".to_string()
+                match e.attrs.get("service").and_then(|s| s.as_str()).and_then(|s| g.node(s)) {
+                    Some(s) => format!("(not found in {})", s.name),
+                    None => "(not found)".to_string(),
+                }
             } else {
                 handlers.join(", ")
             };

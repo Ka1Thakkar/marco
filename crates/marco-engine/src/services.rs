@@ -1166,8 +1166,12 @@ impl Services {
         // Calls in the code, and a proxy's rules.
         let mut known: BTreeSet<(String, String)> = found.iter().map(|e| (e.from.clone(), e.to.clone())).collect();
         for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Requests) {
-            let (Some(from), Some(to)) = (owner(&e.from), serving.get(e.to.as_str())) else { continue };
-            known.extend(to.iter().map(|to| (from.clone(), to.clone())));
+            let Some(from) = owner(&e.from) else { continue };
+            match serving.get(e.to.as_str()) {
+                Some(to) => known.extend(to.iter().map(|to| (from.clone(), to.clone()))),
+                // No endpoint fits, but its URL names the service.
+                None => known.extend(e.attrs.get("service").and_then(|s| s.as_str()).map(|to| (from, to.to_string()))),
+            }
         }
         let mut out = Links::new();
         for (from, s) in self.list.iter().enumerate().filter(|(i, _)| app(*i)) {
@@ -1198,7 +1202,7 @@ impl Services {
                 let reason = match (confidence, settings[0].0.as_str()) {
                     (Confidence::High, _) => format!("a setting names the {what}'s host"),
                     (_, "library") => "the service has its client library, and it is the only one in the workspace".into(),
-                    (_, "links") => "compose links the service to it, but no call from one to the other was matched".into(),
+                    (_, "links") => "compose links the service to it, but no call from one to the other was found".into(),
                     _ => format!("the service depends_on the {what}, but no setting names it"),
                 };
                 let config = |(k, s): &(String, Setting)| json!({"variable": k, "value": s.value, "file": s.at.file, "line": s.at.line});

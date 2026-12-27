@@ -4959,9 +4959,9 @@ app.post("/pay", (req, res) => { res.json({}); });
     assert_eq!(got, want);
     assert!(crate::export::markdown(&g, true).contains("(linked in compose, no call found)"));
 
-    // An event that several services handle links the publisher to each, and an
-    // unmatched call to a service leaves the link to show where it goes.
-    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
+    // An event that several services handle links the publisher to each, and a call
+    // whose URL names a service goes there, though no endpoint fits.
+    let compose = "services:\n  orders:\n    build: ./orders\n    links: [billing, stock, audit]\n  audit:\n    build: ./audit\n  billing:\n    build: ./billing\n  stock:\n    build: ./stock\n";
     let listen = |name: &str| format!("@Service\npublic class {name} {{ @KafkaListener(topics = \"paid\") public void on(String m) {{ }} }}\n");
     let publish = "@Service\npublic class Orders {\n private KafkaTemplate<String, String> kafka;\n private RestTemplate rest;\n public void pay() { kafka.send(\"paid\", \"x\"); rest.getForObject(\"http://stock/none\", String.class); }\n}\n";
     let (audit, billing) = (listen("Audit"), listen("Billing"));
@@ -4973,7 +4973,8 @@ app.post("/pay", (req, res) => { res.json({}); });
     ];
     let g = index_sources(&files, &[]).unwrap();
     let linked = g.edges.iter().filter(|e| e.attrs.get("via").is_some_and(|v| v == "compose"));
-    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), [("service:orders", "service:stock")]);
+    assert_eq!(linked.map(|e| (e.from.as_str(), e.to.as_str())).collect::<Vec<_>>(), []);
+    assert!(crate::export::markdown(&g, true).contains("(not found in stock)"));
 }
 
 /// Which interface a Feign client inherits from, whose prefix counts, and which
