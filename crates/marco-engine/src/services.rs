@@ -59,6 +59,8 @@ pub(crate) struct Service {
     pub depends: Vec<(String, Location)>,
     /// The folders of the compose files that declare it, and whether they build it.
     pub projects: BTreeMap<String, bool>,
+    /// The projects (folders) whose Kubernetes manifests deploy it.
+    pub clusters: BTreeSet<String>,
     /// Compose services its older `links` name, and where.
     pub links: Vec<(String, Location)>,
     /// Workspace files and folders compose mounts, and where in the container.
@@ -86,6 +88,7 @@ impl Service {
             from: None,
             depends: Vec::new(),
             projects: BTreeMap::new(),
+            clusters: BTreeSet::new(),
             links: Vec::new(),
             mounts: Vec::new(),
             dockerfiles: Vec::new(),
@@ -134,6 +137,8 @@ pub(crate) struct Services {
     /// Service → the infrastructure its build file has a client library for:
     /// the product, the library and where it is declared.
     clients: BTreeMap<usize, Vec<(&'static str, String, Location)>>,
+    /// The files with Kubernetes objects.
+    manifests: BTreeSet<String>,
     /// What reverse proxies forward to other services.
     forwards: Vec<proxy::Forward>,
 }
@@ -314,6 +319,10 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
         .filter_map(|(i, s)| s.image.as_deref().map(|image| (i, repository(image))))
         .collect();
     let publisher = |repo: &str| repo.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default();
+    // `image: web` of one project's manifests is not built in another project.
+    let apart = |i: usize, repo: &str, root: &str| {
+        list[i].source == "kubernetes" && publisher(repo).is_empty() && !kubernetes::near(dir(&list[i].at.file), root)
+    };
     let called = |name: &str| {
         let name = plain(name);
         only(folders.iter().filter(|f| !name.is_empty() && plain(&f.1) == name).map(|f| &f.0).collect())
@@ -333,7 +342,7 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
     for (i, repo) in &images {
         let image = basename(repo);
         let service = list[*i].name.to_ascii_lowercase();
-        let Some(root) = called(image).or_else(|| ending(image)) else { continue };
+        let Some(root) = called(image).or_else(|| ending(image)).filter(|root| !apart(*i, repo, root)) else { continue };
         let twice = called(image).is_some() && (called(&service).as_ref() == Some(&root) || application(&service).as_ref() == Some(&root));
         let known = evidence.entry(publisher(repo)).or_default();
         known.0.insert(root);
@@ -359,7 +368,7 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
         } else {
             called(image).or_else(|| called(&service)).or_else(|| application(&service)).or_else(|| ending(&service)).or_else(|| ending(image))
         };
-        joined.extend(root.map(|root| (*i, root)));
+        joined.extend(root.filter(|root| !apart(*i, repo, root)).map(|root| (*i, root)));
     }
 
     let of_folder = |s: &Service, root: &str| matches!(s.source, "dockerfile" | "package") && s.root.as_deref() == Some(root);
@@ -367,10 +376,11 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
         let Some(folder) = list.iter().position(|s| of_folder(s, root)) else { continue };
         let (hosts, env) = (list[folder].hosts.clone(), list[folder].env.clone());
         let dockerfiles = list[folder].dockerfiles.clone();
-        let started_with = list[folder].started_with;
+        let (started_with, clusters) = (list[folder].started_with, list[folder].clusters.clone());
         let s = &mut list[*i];
         s.root = Some(root.clone());
         s.hosts.extend(hosts);
+        s.clusters.extend(clusters);
         s.dockerfiles.extend(dockerfiles);
         s.started_with |= started_with;
         for (key, settings) in env {
@@ -380,6 +390,15 @@ fn join_images(list: &mut Vec<Service>, named: &BTreeMap<String, String>) {
         }
     }
     list.retain(|s| !joined.values().any(|root| of_folder(s, root)));
+}
+
+/// The image a Dockerfile builds on.
+fn base_image(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let l = l.trim();
+        let rest = l.strip_prefix("FROM ").or_else(|| l.strip_prefix("from "))?;
+        rest.split_whitespace().find(|w| !w.starts_with("--")).map(str::to_string)
+    })
 }
 
 /// Discover the services of a workspace from its configuration files.
@@ -632,11 +651,12 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
     join_images(&mut list, &named);
-    // `compose-post-service.yaml` and `values-api.yaml` may be manifests too.
-    let may_hold = |rel: &str| matches!(config::kind(rel), Some(Kind::Yaml | Kind::Compose | Kind::Values));
+    // `compose-post-service.yaml`, `values-api.yaml` and `application.yaml` may be manifests too.
+    let may_hold = |rel: &str| matches!(config::kind(rel), Some(Kind::Yaml | Kind::Compose | Kind::Values | Kind::Spring));
     let manifests: Vec<&ConfigFile> = files.iter().filter(|f| may_hold(&f.rel) && config::kubernetes(&f.text)).collect();
     if !manifests.is_empty() {
-        kubernetes::deploy(&mut list, &manifests);
+        let bases = of_kind(Kind::Dockerfile).filter_map(|f| Some((f.rel.as_str(), base_image(&f.text)?))).collect();
+        kubernetes::deploy(&mut list, &manifests, &bases);
         join_images(&mut list, &named);
     }
 
@@ -655,7 +675,8 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         s.name = name;
     }
 
-    let mut services = Services { list, ..Services::default() };
+    let manifests = manifests.iter().map(|f| f.rel.clone()).collect();
+    let mut services = Services { list, manifests, ..Services::default() };
 
     // `.env` files in a service's folder, the real file before templates.
     let mut envs: Vec<&ConfigFile> = of_kind(Kind::Env).collect();
@@ -669,11 +690,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     for f in of_kind(Kind::Dockerfile) {
         let Some(i) = services.owner(&f.rel) else { continue };
         if services.list[i].from.is_none() {
-            services.list[i].from = f.text.lines().find_map(|l| {
-                let l = l.trim();
-                let rest = l.strip_prefix("FROM ").or_else(|| l.strip_prefix("from "))?;
-                rest.split_whitespace().find(|w| !w.starts_with("--")).map(str::to_string)
-            });
+            services.list[i].from = base_image(&f.text);
         }
         let whole = f.text.replace("\\\r\n", " ").replace("\\\n", " ");
         services.list[i].started_with |= whole.lines().any(|l| {
@@ -967,6 +984,23 @@ impl Services {
     /// The service a URL calls, from its host: a host name a service answers
     /// to, or a port a service publishes on localhost.
     pub fn target(&self, url: &str) -> Option<Target<'_>> {
+        self.target_in(url, &kubernetes::Scope::default())
+    }
+
+    /// What a name means for the service `from`, when `file` (its code, or a setting
+    /// of it) says it. A compose file's names are not the cluster's.
+    pub fn scope<'s>(&'s self, from: Option<usize>, file: &'s str) -> kubernetes::Scope<'s> {
+        let manifest = self.manifests.contains(file);
+        let projects = match from {
+            _ if manifest => BTreeSet::from([kubernetes::project_of(file)]),
+            Some(i) if config::kind(file) != Some(Kind::Compose) => self.list[i].clusters.iter().map(String::as_str).collect(),
+            _ => BTreeSet::new(),
+        };
+        kubernetes::Scope { projects, manifest }
+    }
+
+    /// The same, where `scope` says which of several services with one name is meant.
+    pub fn target_in(&self, url: &str, scope: &kubernetes::Scope) -> Option<Target<'_>> {
         let (host, port) = host_port(url)?;
         if local(url) {
             let port = port?;
@@ -981,6 +1015,7 @@ impl Services {
             || host.ends_with(".svc.cluster.local")
             || (host.split('.').count() == 2 && !PUBLIC.iter().any(|d| host.ends_with(d)));
         let found: Vec<&Service> = self.list.iter().filter(|s| s.hosts.contains(&host) || ((!dotted || k8s) && s.hosts.contains(first))).collect();
+        let found = if found.len() > 1 && !scope.projects.is_empty() { scope.narrow(found) } else { found };
         // Two services answering to one name (a copied `spring.application.name`):
         // the one the name is the service's own wins.
         let one = match found.as_slice() {
@@ -1138,7 +1173,12 @@ impl Services {
             for (key, setting, value) in env.chain(props) {
                 for (host, port) in hosts(key, &value) {
                     let url = format!("tcp://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default());
-                    let Some(to) = self.target(&url).and_then(|t| self.list.iter().position(|s| s.name == t.service.name)) else { continue };
+                    let Some(to) = self
+                        .target_in(&url, &self.scope(Some(from), &setting.at.file))
+                        .and_then(|t| self.list.iter().position(|s| s.name == t.service.name))
+                    else {
+                        continue;
+                    };
                     if to == from || !wanted(to) {
                         continue;
                     }

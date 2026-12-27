@@ -109,8 +109,16 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
 /// rendered; an alert with `{{ $labels.pod }}` in its text is none.
 pub(crate) fn kubernetes(text: &str) -> bool {
     let has = |key: &str| text.lines().any(|l| l.trim_start_matches(['-', ' ']).starts_with(key));
-    let helm = [".Values", ".Release", ".Chart", "include ", "template ", "define "];
-    let template = text.split("{{").skip(1).any(|t| helm.iter().any(|h| t.split("}}").next().unwrap_or(t).contains(h)));
+    let helm = [".Values", ".Release", ".Chart", "include "];
+    let template = text.lines().any(|l| {
+        // An alert's text quotes `{{ template "title" . }}`; a chart fills a value with it.
+        let word = |t: &str| t.trim_start_matches('-').trim_start().to_string();
+        l.match_indices("{{").any(|(i, _)| {
+            let tag = l[i + 2..].split("}}").next().unwrap_or_default();
+            let bare = l[..i].trim_end().ends_with(':') && word(tag).starts_with("template ");
+            helm.iter().any(|h| tag.contains(h)) || bare || (i == 0 && word(tag).starts_with("define "))
+        })
+    });
     has("apiVersion:") && has("kind:") && !template
 }
 

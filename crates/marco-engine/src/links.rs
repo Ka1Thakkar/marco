@@ -1389,7 +1389,7 @@ pub(crate) fn link_http_calls(graph: &mut Graph, routes: &Routes, services: &cra
         let readings: Vec<Reading> = services
             .expand(file, url)
             .into_iter()
-            .map(|x| match services.target(&x.url) {
+            .map(|x| match services.target_in(&x.url, &services.scope(caller, x.via.last().map_or(file, |(_, s)| s.at.file.as_str()))) {
                 Some(t) => {
                     let index = services.list.iter().position(|s| std::ptr::eq(s, t.service));
                     let own = routes.iter().filter(callable).filter(|r| service_of.get(r.endpoint.as_str()).copied().flatten() == index);

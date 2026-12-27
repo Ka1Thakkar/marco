@@ -64,10 +64,44 @@ fn expand(value: &str, env: &[(String, String, Location)]) -> String {
 /// that is only about deploying (`blog/k8s/base` -> `blog`, `deploy/api` -> the
 /// workspace root), else the folder itself.
 fn project(folder: &str) -> &str {
-    const DEPLOYS: [&str; 10] = ["k8s", "kube", "deploy", "manifest", "infra", "orchestrat", "gitops", "kustom", "cluster", "helm"];
+    const CLUSTER: [&str; 8] = ["k8s", "kube", "kubernetes", "kustomize", "kustomization", "gitops", "helm", "openshift"];
+    // These say it only when nothing else is in the name: `infra-api` is an application.
+    const DEPLOYS: [&str; 26] = [
+        "deploy",
+        "deploys",
+        "deployment",
+        "deployments",
+        "manifest",
+        "manifests",
+        "infra",
+        "infrastructure",
+        "orchestration",
+        "cluster",
+        "clusters",
+        "ops",
+        "devops",
+        "iac",
+        "argocd",
+        "yaml",
+        "yamls",
+        "docker",
+        "environment",
+        "environments",
+        "env",
+        "envs",
+        "prod",
+        "production",
+        "staging",
+        "dev",
+    ];
+    let deploys = |part: &str| {
+        let part = part.to_ascii_lowercase();
+        let mut words = part.split(['-', '_', '.', ' ']).filter(|w| !w.is_empty()).peekable();
+        words.peek().is_some() && (words.clone().any(|w| CLUSTER.contains(&w)) || words.all(|w| DEPLOYS.contains(&w)))
+    };
     let mut end = 0;
     for part in folder.split('/') {
-        if DEPLOYS.iter().any(|w| part.to_ascii_lowercase().contains(w)) {
+        if deploys(part) {
             return folder[..end].trim_end_matches('/');
         }
         end = (end + part.len() + 1).min(folder.len());
@@ -77,6 +111,78 @@ fn project(folder: &str) -> &str {
 
 fn within(inner: &str, outer: &str) -> bool {
     outer.is_empty() || inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Is code in the folder `root` of the project that the manifests in `folder` deploy?
+pub(super) fn near(folder: &str, root: &str) -> bool {
+    let home = project(folder);
+    within(root, home) || within(home, root)
+}
+
+/// The project a manifest is of, as `Service::clusters` has it.
+pub(super) fn project_of(rel: &str) -> &str {
+    project(dir(rel))
+}
+
+/// The Kubernetes projects in which a name means what it does for who says it.
+#[derive(Default)]
+pub(crate) struct Scope<'s> {
+    pub projects: BTreeSet<&'s str>,
+    /// Is it a manifest that says the name? Then it is one of the cluster's.
+    pub manifest: bool,
+}
+
+impl Scope<'_> {
+    /// Which of the services with one name may be meant. None when two of them run
+    /// in the same project, such as one in each namespace.
+    pub(super) fn narrow<'s>(&self, found: Vec<&'s Service>) -> Vec<&'s Service> {
+        let deployed = |s: &Service, fits: &dyn Fn(&str, &str) -> bool| s.clusters.iter().any(|c| self.projects.iter().any(|p| fits(c, p)));
+        let around = |a: &str, b: &str| within(a, b) || within(b, a);
+        let of = |fits: &dyn Fn(&Service) -> bool| found.iter().copied().filter(|s| fits(s)).collect::<Vec<_>>();
+        let (here, near) = (of(&|s| deployed(s, &|c, p| c == p)), of(&|s| deployed(s, &around)));
+        let one = |found: Vec<&'s Service>| if found.len() > 1 { Vec::new() } else { found };
+        if self.manifest && !here.is_empty() {
+            return one(here);
+        }
+        if self.manifest && !near.is_empty() {
+            return one(near);
+        }
+        // Code and its own settings also run outside the cluster: only another project is out.
+        let own = of(&|s| deployed(s, &around) || self.projects.iter().any(|p| around(place(s), p)));
+        match own.len() {
+            0 => found,
+            n if n > 1 && n == here.len() => Vec::new(),
+            _ => own,
+        }
+    }
+}
+
+/// Where a service is: its code, else what declares it. A compose file at the
+/// root says nothing about where the code it builds is.
+fn place(s: &Service) -> &str {
+    s.root.as_deref().unwrap_or_else(|| dir(&s.at.file))
+}
+
+/// Is a workload a version of the application a `Service` object is for
+/// (`reviews-v1`, `web-canary`), and not only one with the same first word?
+fn version(name: &str, host: &str) -> bool {
+    const TRACKS: [&str; 12] = ["canary", "stable", "blue", "green", "primary", "secondary", "baseline", "preview", "beta", "alpha", "old", "new"];
+    let numbered = |w: &str| {
+        let digits = w.strip_prefix('v').unwrap_or(w);
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+    };
+    let host = bare(host);
+    [host, host.strip_suffix("-service").unwrap_or(host)].iter().any(|h| {
+        let rest = bare(name).strip_prefix(h);
+        rest.is_some_and(|r| r.is_empty() || (r.starts_with('-') && r[1..].split(['-', '.']).all(|w| numbered(w) || TRACKS.contains(&w))))
+    })
+}
+
+/// An image without its tag, and without what Docker Hub's own images may be written with.
+fn repository(image: &str) -> String {
+    let image = super::repository(image);
+    let hub = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"].iter().find_map(|h| image.strip_prefix(h)).unwrap_or(&image);
+    hub.strip_prefix("library/").unwrap_or(hub).to_string()
 }
 
 /// Do two folders hold files of one deployment: the same folder, or two beside
@@ -98,8 +204,9 @@ fn same_space(a: Option<&str>, b: Option<&str>) -> bool {
 /// The container a workload is about, among its sidecars: the one called like it,
 /// one whose image is, else the first that is no usual sidecar.
 fn main_container<'y>(name: &str, containers: &'y [Yaml]) -> Option<&'y Yaml> {
-    const SIDECARS: [&str; 14] = [
+    const SIDECARS: [&str; 15] = [
         "proxyv2",
+        "envoyproxy",
         "envoy",
         "istio",
         "linkerd",
@@ -117,7 +224,11 @@ fn main_container<'y>(name: &str, containers: &'y [Yaml]) -> Option<&'y Yaml> {
     let image = |c: &Yaml| c.get("image").and_then(Yaml::str).map(|i| basename(&repository(i)).to_string()).unwrap_or_default();
     let called = |c: &&Yaml| c.get("name").and_then(Yaml::str) == Some(name);
     let pictured = |c: &&Yaml| [plain(name), plain(bare(name))].contains(&plain(&image(c)));
-    let own = |c: &&Yaml| !SIDECARS.iter().any(|w| image(c).contains(w));
+    // By whole words: `hotel-booking` has nothing to do with `otel`.
+    let own = |c: &&Yaml| {
+        let image = format!("-{}-", image(c).replace(['_', '.'], "-"));
+        !SIDECARS.iter().any(|w| image.contains(&format!("-{w}-")))
+    };
     containers.iter().find(called).or_else(|| containers.iter().find(pictured)).or_else(|| containers.iter().find(own)).or(containers.first())
 }
 
@@ -152,7 +263,7 @@ fn workloads(files: &[&ConfigFile]) -> Vec<Workload> {
         let names: BTreeSet<String> = found.iter().map(|&i| pods[i].2.to_ascii_lowercase()).collect();
         // One that selects several is for one application only when they are versions
         // of it (`reviews-v1`, `reviews-v2`), not for all with a label in common.
-        if names.len() < 2 || names.iter().all(|n| n.starts_with(&host)) {
+        if names.len() < 2 || names.iter().all(|n| version(n, &host)) {
             for i in found {
                 hosts[i].insert(host.clone());
             }
@@ -256,6 +367,8 @@ struct Known<'s> {
     names: Vec<BTreeSet<String>>,
     /// The namespaces the workloads joined to a service so far are in.
     spaces: Vec<BTreeSet<String>>,
+    /// What each is besides an application.
+    runs: Vec<(Option<&'static str>, Option<Infra>)>,
     /// Publishers whose images are built from this workspace.
     own: BTreeSet<String>,
 }
@@ -290,22 +403,24 @@ impl Known<'_> {
         let own = image.as_deref().is_some_and(|i| self.own.contains(publisher(i)));
         let runs = engine(&w.service());
         let home = project(&w.folder);
-        let places = |s: &Service| [s.root.clone(), Some(dir(&s.at.file).to_string())].into_iter().flatten().collect::<Vec<_>>();
         let fits = |i: usize| {
             let s = &list[i];
-            let near = places(s).iter().any(|p| within(p, home) || within(home, p));
+            let place = place(s);
+            let near = within(place, home) || within(home, place);
             // `nginx` run as `web` is not built from `web/`.
             let foreign = image.as_deref().is_some_and(|i| publisher(i).is_empty() && s.root.is_some() && runs == (None, None))
                 && !image.as_deref().is_some_and(|image| {
                     let image = plain(image);
                     self.names[i].contains(&image) || image == plain(&w.name) || image == plain(bare(&w.name))
                 });
-            let same = image.is_none() || s.image.is_none() || engine(s) == runs;
+            // Code is no database, unless its image builds on one or its folder is called like one.
+            let database = || runs.0.is_none() || self.runs[i].0 == runs.0 || self.names[i].iter().any(|n| Some(n.as_str()) == runs.0);
+            let same = image.is_none() || if s.image.is_none() { database() } else { self.runs[i] == runs };
             (near || (own && s.root.is_some())) && !foreign && same
         };
         // Of several with one name, the one whose files are nearest.
         let nearest = |found: Vec<usize>| {
-            let near = |i: &usize| places(&list[*i]).iter().map(|p| shared(p, &w.folder)).max();
+            let near = |i: &usize| shared(place(&list[*i]), &w.folder);
             let best = found.iter().map(near).max()?;
             match found.iter().filter(|i| near(i) == best).collect::<Vec<_>>()[..] {
                 [one] => Some(*one),
@@ -325,7 +440,7 @@ impl Known<'_> {
         let image = image.as_deref()?;
         if runs != (None, None) {
             // `shop-mysql` is the `mysql` of compose, when that is the only one of its kind.
-            let alike: Vec<usize> = (0..list.len()).filter(|&i| engine(&list[i]) == runs).collect();
+            let alike: Vec<usize> = (0..list.len()).filter(|&i| self.runs[i] == runs).collect();
             return match alike[..] {
                 [one] if fits(one) && w.name.ends_with(&format!("-{}", list[one].name.to_ascii_lowercase())) => Some(one),
                 _ => None,
@@ -335,16 +450,26 @@ impl Known<'_> {
             return None;
         }
         // `orders` and `orders-service`, when both are applications.
-        let like = |i: usize| list[i].root.is_some() && engine(&list[i]) == (None, None) && core(&list[i].name) == core(&w.name);
+        let like = |i: usize| list[i].root.is_some() && self.runs[i] == (None, None) && core(&list[i].name) == core(&w.name);
         self.pictured(image).or_else(|| nearest((0..list.len()).filter(|&i| like(i)).collect()))
     }
 }
 
 /// Join what the manifests deploy to the services of the workspace, and add
-/// what is not there yet.
-pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile]) {
+/// what is not there yet. `bases` are the images the Dockerfiles build on.
+pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile], bases: &BTreeMap<&str, String>) {
     let all = workloads(files);
-    let mut known = Known { names: list.iter().map(names).collect(), spaces: vec![BTreeSet::new(); list.len()], own: BTreeSet::new(), list };
+    let runs = |s: &Service| {
+        let base = s.dockerfiles.iter().find_map(|d| bases.get(d.as_str())).filter(|_| s.image.is_none() && s.from.is_none());
+        base.map_or_else(|| engine(s), |b| engine(&Service { image: Some(b.clone()), ..Service::new(s.name.clone(), s.source, s.at.clone()) }))
+    };
+    let mut known = Known {
+        names: list.iter().map(names).collect(),
+        spaces: vec![BTreeSet::new(); list.len()],
+        runs: list.iter().map(runs).collect(),
+        own: BTreeSet::new(),
+        list,
+    };
     // A publisher's images are this workspace's when they are called like two or
     // more of its services: `temporalio/ui` alone is not built from `ui/`.
     let mut called: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
@@ -359,6 +484,7 @@ pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile]) {
             Some(i) => i,
             None if w.image.is_none() => continue,
             None => {
+                known.runs.push(engine(&w.service()));
                 known.list.push(w.service());
                 known.names.push(BTreeSet::new());
                 known.spaces.push(BTreeSet::new());
@@ -367,6 +493,7 @@ pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile]) {
         };
         let s = &mut known.list[i];
         s.hosts.extend(w.hosts);
+        s.clusters.insert(project(&w.folder).to_string());
         s.started_with |= w.started_with;
         for (k, v, at) in w.env {
             s.set(&k, v, at);
@@ -609,8 +736,88 @@ mod tests {
             ("apps/shop", "apps/shop"),
             ("", ""),
             ("a/src/deployment/x", "a/src"),
+            // Applications, whatever is in their names.
+            ("order-orchestrator/k8s", "order-orchestrator"),
+            ("infra-api", "infra-api"),
+            ("ops", ""),
         ] {
             assert_eq!(project(folder), want, "{folder}");
         }
+    }
+
+    /// The ids of the edges of these kinds.
+    fn links(files: &[(&str, &str)], kinds: &[EdgeKind]) -> Vec<String> {
+        index_sources(files, &[]).unwrap().edges.iter().filter(|e| kinds.contains(&e.kind)).map(|e| e.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_host_name_is_one_of_the_same_project() {
+        let of = |project: &str| {
+            [deployment("api", &format!("{project}/api"), &var("REDIS_HOST", "redis")), deployment("redis", "redis:7", ""), service("redis", "redis")]
+                .concat()
+        };
+        let (blog, shop) = (of("blog"), of("shop"));
+        let both = [("blog/k8s/all.yaml", blog.as_str()), ("shop/k8s/all.yaml", shop.as_str())];
+        let want = ["persistsTo:service:api->service:redis", "persistsTo:service:api-2->service:redis-2"];
+        let mut got = links(&both, &[EdgeKind::PersistsTo]);
+        got.sort_by_key(String::len);
+        assert_eq!(got, want);
+        let compose = "services:\n  api:\n    build: ./api\n  redis:\n    image: redis:7\n";
+        let files = [("shop/docker-compose.yml", compose), ("blog/k8s/all.yaml", blog.as_str())];
+        assert_eq!(links(&files, &[EdgeKind::PersistsTo]), want[1..]);
+
+        // A name in the code's own settings may be compose's as well: `db` is, not its copy the manifests deploy.
+        let compose = "services:\n  web:\n    build: ./web\n  db:\n    image: postgres:15\n";
+        let k8s = [deployment("web", "x/web", ""), deployment("pg", "postgres:15", ""), service("db", "pg")].concat();
+        let own = "spring.datasource.url=jdbc:postgresql://db/x\n";
+        let files = [("docker-compose.yml", compose), ("k8s/a.yaml", k8s.as_str()), ("web/src/main/resources/application.properties", own)];
+        assert_eq!(links(&files, &[EdgeKind::PersistsTo]), ["persistsTo:service:web->service:db"]);
+    }
+
+    #[test]
+    fn what_only_looks_alike_is_not_joined() {
+        let docker = "FROM node\n";
+        // A `Service` for the whole shop, not for versions of it.
+        let shop =
+            [deployment("shop-cart", "x/cart", ""), deployment("shop-users", "x/users", ""), service("shop", "web").replace("app: web", "tier: web")]
+                .concat();
+        let want = ["shop (dockerfile): shop", "shop-cart (kubernetes): ", "shop-users (kubernetes): "];
+        assert_eq!(found(&[("shop/Dockerfile", docker), ("k8s/a.yaml", &shop)]), want);
+        assert!(version("reviews-v1", "reviews") && version("web-canary", "web-svc") && !version("webhook", "web") && !version("shop-cart", "shop"));
+
+        // Images without a publisher, of another project.
+        let blog = [deployment("web", "web", ""), deployment("api", "api", "")].concat();
+        let files = [("shop/web/Dockerfile", docker), ("shop/api/Dockerfile", docker), ("blog/k8s/a.yaml", blog.as_str())];
+        assert_eq!(found(&files), ["api (dockerfile): api", "api-2 (kubernetes): ", "web (dockerfile): web", "web-2 (kubernetes): "]);
+        // Built by a compose file at the root, which is not in every project.
+        let api = deployment("api", "blog/api", "");
+        let files = [("docker-compose.yml", "services:\n  api:\n    build: ./shop/api\n"), ("blog/k8s/a.yaml", api.as_str())];
+        assert_eq!(found(&files), ["api (compose): api", "api-2 (kubernetes): "]);
+
+        // A database behind the name of an application, and one with a Dockerfile of its own.
+        let redis = [deployment("session-store", "redis:7", ""), service("session", "session-store")].concat();
+        let want = ["session (dockerfile): session", "session-store (kubernetes): session"];
+        assert_eq!(found(&[("session/Dockerfile", docker), ("k8s/a.yaml", &redis)]), want);
+        let store = deployment("store", "x/store-mysql", "");
+        assert_eq!(found(&[("store/Dockerfile", "FROM mysql:8\n"), ("k8s/a.yaml", &store)]), ["store (dockerfile): store"]);
+
+        // Docker Hub's own image, written in full.
+        let web = deployment("web", "docker.io/library/nginx:1", "");
+        assert_eq!(found(&[("web/Dockerfile", docker), ("k8s/a.yaml", &web)]), ["web (dockerfile): web", "web-2 (kubernetes): "]);
+    }
+
+    #[test]
+    fn manifests_with_other_text_in_them_and_names_with_a_sidecar_s_are_read() {
+        let pg = [
+            deployment("pg", "postgres:15", ""),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: alerts\ndata:\n  a.yml: |\n    title: '{{ template \"slack.title\" . }}'\n  b.tmpl: |\n    {{ define \"slack.title\" }}down{{ end }}\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(found(&[("k8s/application.yaml", &pg)]), ["pg (kubernetes): "]);
+        assert!(!config::kubernetes(&pg.replace("name: pg\n", "name: {{ template \"x.fullname\" . }}\n")));
+
+        let pod: Yaml = config::yaml("- {name: proxy, image: envoyproxy/envoy}\n- {name: app, image: acme/hotel-booking}\n").remove(0);
+        let main = main_container("reservations", pod.items()).unwrap();
+        assert_eq!(main.get("name").and_then(Yaml::str), Some("app"));
     }
 }
