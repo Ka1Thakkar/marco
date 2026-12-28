@@ -210,37 +210,23 @@ fn env_var(n: Node, src: &str) -> Option<String> {
     (matches!(object.as_str(), "process.env" | "import.meta.env") && crate::config::env_name(&name)).then_some(name)
 }
 
-fn axios_root(n: Node<'_>, src: &str) -> bool {
-    if n.kind() != "identifier" {
-        return false;
-    }
-    let name = text(n, src);
-    match binding(n, name, src) {
-        None => name == "axios",
-        Some(b) if b.kind() == "import_statement" => {
-            b.child_by_field_name("source").is_some_and(|s| value(s, src, 0) == "axios")
-                && named_children(b)
-                    .iter()
-                    .any(|c| c.kind() == "import_clause" && named_children(*c).iter().any(|i| i.kind() == "identifier" && text(*i, src) == name))
-        }
-        _ => false,
-    }
-}
-
-/// A client is axios itself, or a const initialized by axios.create(config).
-fn client<'a>(n: Node<'a>, src: &'a str) -> Option<Option<Node<'a>>> {
-    if axios_root(n, src) {
-        return Some(None);
-    }
-    let init = constant(n, src)?;
-    let f = crate::syntax::callee(init)?;
-    if init.kind() != "call_expression" || f.kind() != "member_expression" {
-        return None;
-    }
-    if text(f.child_by_field_name("property")?, src) != "create" || !axios_root(f.child_by_field_name("object")?, src) {
-        return None;
-    }
-    Some(args(init).first().copied())
+/// The `baseURL` of a client as text, and its `method` with the file it is in.
+/// The base is `{?}` when the client's settings are not all known.
+fn defaults<'a>(names: &Names<'a>, files: &'a [SourceFile], client: (usize, Option<Node<'a>>)) -> (Option<String>, Option<(usize, Node<'a>)>) {
+    let unknown = || Some("{?}".to_string());
+    let (fi, call) = client;
+    let Some(config) = call.and_then(|c| args(c).first().copied()) else {
+        return (if call.is_some() && names.rebased(client) { unknown() } else { None }, None);
+    };
+    let Some((at, object)) = names.object(fi, config) else { return (unknown(), None) };
+    let src = &files[at].text;
+    let more = named_children(object).iter().any(|p| p.kind() == "spread_element");
+    let base = match property(object, "baseURL", src) {
+        _ if names.rebased(client) => unknown(),
+        Some(b) => Some(names.value(at, b)),
+        None => more.then(|| "{?}".into()),
+    };
+    (base, property(object, "method", src).map(|m| (at, m)))
 }
 
 /// The config files of Next.js apps served under a `basePath`, and that path. The code
@@ -276,35 +262,11 @@ pub(crate) fn append(
     installed: &BTreeSet<String>,
     packages: &[crate::source::Package],
 ) {
-    // Most calls are unrelated to HTTP. Filter their receiver names before doing
-    // lexical lookup, which would otherwise repeatedly scan large module scopes.
-    let candidates: Vec<BTreeSet<String>> = files
-        .iter()
-        .map(|file| {
-            let mut names = BTreeSet::from(["axios".into()]);
-            walk(file.tree_root(), &mut |n| {
-                if n.kind() == "import_statement" && n.child_by_field_name("source").is_some_and(|s| value(s, &file.text, 0) == "axios") {
-                    for clause in named_children(n).into_iter().filter(|n| n.kind() == "import_clause") {
-                        for c in named_children(clause).into_iter().filter(|n| n.kind() == "identifier") {
-                            names.insert(text(c, &file.text).into());
-                        }
-                    }
-                }
-                if n.kind() == "variable_declarator"
-                    && n.child_by_field_name("value")
-                        .and_then(|v| crate::syntax::callee(v))
-                        .and_then(|f| f.child_by_field_name("property"))
-                        .is_some_and(|p| text(p, &file.text) == "create")
-                    && let Some(name) = n.child_by_field_name("name")
-                {
-                    names.insert(text(name, &file.text).into());
-                }
-            });
-            names
-        })
-        .collect();
     let shared = Names::new(files, calls, installed, packages);
     let base_paths = base_paths(files, &shared);
+    // Most calls are unrelated to HTTP, so their names are only followed when there is a client.
+    let axios = files.iter().any(|f| f.text.contains("axios"));
+    let mut clients = HashMap::new();
     for (fi, range, library) in &facts.http {
         let file = &files[*fi];
         let src = &file.text;
@@ -315,7 +277,8 @@ pub(crate) fn append(
         let Some(f) = crate::syntax::callee(call) else { continue };
         let arguments = args(call);
         let mut base = None;
-        let mut default_method = None;
+        let mut default_method: Option<(usize, Node)> = None;
+        let mut client_base = None;
         let mut angular = false;
         shared.take_guessed();
         let (url, method, config) = if library == "fetch" {
@@ -332,16 +295,26 @@ pub(crate) fn append(
             };
             let verb = matches!(method, Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "jsonp" | "request"));
             angular = verb && shared.is_client(*fi, receiver);
-            if !angular && (receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src))) {
-                continue;
+            if !angular {
+                let Some(client) = (axios && (verb || method.is_none())).then(|| shared.axios(*fi, receiver)).flatten() else {
+                    continue;
+                };
+                // Axios itself, set up by the file it is imported from.
+                let set_up = client.1.is_none() && !shared.is_axios(*fi, receiver);
+                let key = (client.0, client.1.map(|c| c.id()), set_up);
+                let before = shared.take_guessed();
+                let (known, method, guessed) = clients
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let (base, method) = defaults(&shared, files, client);
+                        let base = if set_up && shared.rebased(client) { Some("{?}".into()) } else { base };
+                        (base, method, shared.take_guessed())
+                    })
+                    .clone();
+                shared.set_guessed(before || guessed);
+                client_base = known;
+                default_method = method;
             }
-            let defaults = if angular { None } else { client(receiver, src) };
-            if !angular && defaults.is_none() {
-                continue;
-            }
-            let defaults = defaults.flatten();
-            default_method = defaults.and_then(|c| property(c, "method", src));
-            base = defaults.and_then(|c| property(c, "baseURL", src));
             match method {
                 Some("request") if angular => {
                     let Some((method, url)) = shared.request(*fi, call) else { continue };
@@ -366,15 +339,15 @@ pub(crate) fn append(
             if config.is_some_and(|c| resolve_object(c, src, 0).is_none_or(|o| named_children(o).iter().any(|p| p.kind() == "spread_element"))) {
                 return "{?}".into();
             }
-            default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
+            default_method.map(|(at, m)| value(m, &files[at].text, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
         });
         let library = if angular { "angular" } else { library.as_str() };
         let read = |fi: usize, n| shared.value(fi, n);
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
         if library == "axios" {
-            base = config.and_then(|c| property(c, "baseURL", src)).or(base);
+            base = config.and_then(|c| property(c, "baseURL", src));
         }
-        let base = base.map(|b| read(*fi, b));
+        let base = base.map(|b| read(*fi, b)).or(client_base);
         // Inside a wrapper (`const api = (path) => fetch(`/api${path}`)`), each caller names
         // its own URL: the first parameter the URL uses is bound to what each caller passes.
         let mut sites = Vec::new();
@@ -426,8 +399,10 @@ pub(crate) fn append(
         }
         let guessed = shared.take_guessed();
         for (site, at, mut url) in sites {
-            if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
-                url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
+            // An unknown start may name a server of its own, and it covers an unknown base.
+            let open = |base: &String| url.starts_with('{') && base.starts_with("{?}");
+            if let Some(base) = base.as_ref().filter(|b| !url.contains("://") && !url.starts_with("//") && !open(b)) {
+                url = if url.is_empty() { base.clone() } else { format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/')) };
             }
             let file = &files[site];
             if let Some((_, path)) = base_paths.iter().find(|(config, _)| shared.in_app(*config, site))

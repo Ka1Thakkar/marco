@@ -30,6 +30,10 @@ const MAX_DEPTH: usize = 40;
 type At<'a> = (usize, Node<'a>);
 /// What was found, and whether an import path was guessed for it.
 type Guess<'a> = (Option<At<'a>>, bool);
+/// An axios client: the file and the `axios.create(..)` that makes it, or none for axios itself.
+type Client<'a> = (usize, Option<Node<'a>>);
+/// One, and whether an import path was guessed for it.
+type FoundClient<'a> = (Option<Client<'a>>, bool);
 /// A node and its file, to look something up by.
 type Key = (usize, usize);
 /// Calls of one method name on injected services: the class (file, node), the
@@ -139,6 +143,8 @@ pub(crate) struct Names<'a> {
     listed: RefCell<HashMap<usize, std::rc::Rc<Listed<'a>>>>,
     /// With whether an import path was guessed to find it.
     exported: RefCell<HashMap<(usize, &'a str), Guess<'a>>>,
+    /// The axios clients that names stand for, by what declares the name.
+    clients: RefCell<HashMap<(usize, usize, &'a str), FoundClient<'a>>>,
     /// The files asked for an export now, so files that export each other end.
     exporting: RefCell<HashSet<(usize, &'a str)>>,
     /// Whether only a query is added to a variable: (file, declaration).
@@ -172,6 +178,7 @@ impl<'a> Names<'a> {
             places: RefCell::default(),
             listed: RefCell::default(),
             exported: RefCell::default(),
+            clients: RefCell::default(),
             exporting: RefCell::default(),
             queried: RefCell::default(),
             called: OnceCell::new(),
@@ -284,6 +291,10 @@ impl<'a> Names<'a> {
     /// Whether an import path was matched by its end since the last call.
     pub(crate) fn take_guessed(&self) -> bool {
         self.guessed.replace(false)
+    }
+
+    pub(crate) fn set_guessed(&self, guessed: bool) {
+        self.guessed.set(guessed);
     }
 
     /// Is this expression an `HttpClient`?
@@ -917,6 +928,117 @@ impl<'a> Names<'a> {
         out
     }
 
+    /// Is a name axios itself, imported here or global?
+    pub(crate) fn is_axios(&self, fi: usize, n: Node<'a>) -> bool {
+        let name = text(n, self.src(fi));
+        n.kind() == "identifier"
+            && match self.binding(fi, n, name) {
+                None => name == "axios",
+                Some(b) => b.kind() == "import_statement" && self.imported(fi, n).is_some_and(|(path, name)| path == "axios" && name == "default"),
+            }
+    }
+
+    /// The axios client a name stands for, also one of another file.
+    pub(crate) fn axios(&self, fi: usize, n: Node<'a>) -> Option<Client<'a>> {
+        let n = unwrap_expr(n);
+        if n.kind() != "identifier" {
+            // `clients.books` and `http.books`, but not `this.books`.
+            let mut root = n;
+            while root.kind() == "member_expression" {
+                root = root.child_by_field_name("object")?;
+            }
+            return if root.kind() == "identifier" { self.find_axios(fi, n, 0) } else { None };
+        }
+        let name = text(n, self.src(fi));
+        let d = self.binding(fi, n, name).map_or(0, |d| d.id());
+        if d == 0 && name != "axios" || self.hidden(fi, n) {
+            return None;
+        }
+        let key = (fi, d, name);
+        let known = self.clients.borrow().get(&key).copied();
+        let (found, guessed) = known.unwrap_or_else(|| {
+            let before = self.guessed.replace(false);
+            let found = (self.find_axios(fi, n, 0), self.guessed.get());
+            self.guessed.set(before);
+            self.clients.borrow_mut().insert(key, found);
+            found
+        });
+        self.guessed.set(self.guessed.get() || guessed);
+        found
+    }
+
+    fn find_axios(&self, fi: usize, n: Node<'a>, depth: usize) -> Option<Client<'a>> {
+        if depth > MAX_HOPS {
+            return None;
+        }
+        let src = self.src(fi);
+        let n = unwrap_expr(n);
+        if self.is_axios(fi, n) {
+            return Some((fi, None));
+        }
+        match n.kind() {
+            "call_expression" => {
+                let f = callee(n).filter(|f| f.kind() == "member_expression")?;
+                let creates = text(f.child_by_field_name("property")?, src) == "create" && self.is_axios(fi, f.child_by_field_name("object")?);
+                creates.then_some((fi, Some(n)))
+            }
+            "identifier" | "shorthand_property_identifier" => {
+                if let Some((at, d)) = self.declaration(fi, n, 0) {
+                    return match d.kind() {
+                        "variable_declarator" if constant(d, self.src(at)) => self.find_axios(at, d.child_by_field_name("value")?, depth + 1),
+                        "call_expression" => self.find_axios(at, d, depth + 1),
+                        _ => None,
+                    };
+                }
+                // `export default axios` in a file that sets it up.
+                let (path, name) = self.imported(fi, n).filter(|_| !self.hidden(fi, n))?;
+                let at = self.file(fi, &path, name)?;
+                match self.listed(at).exports.get(name)? {
+                    Exported::Named(v) => self.find_axios(at, *v, depth + 1),
+                    Exported::From(path, "default") if path == "axios" => Some((at, None)),
+                    _ => None,
+                }
+            }
+            "member_expression" => {
+                let (at, v) = self.located(fi, n, 0)?;
+                self.find_axios(at, v, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// Is `client.defaults.baseURL` given a value somewhere?
+    pub(crate) fn rebased(&self, client: Client<'a>) -> bool {
+        // All writes are only read when some file has one like this.
+        if !self.files.iter().any(|f| f.text.contains(".defaults")) {
+            return false;
+        }
+        let before = self.guessed.get();
+        let of = |fi: usize, n: Node<'a>| {
+            let same = |(at, call): Client<'a>| match (client.1, call) {
+                (Some(a), Some(b)) => client.0 == at && a.id() == b.id(),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            self.axios(fi, n).is_some_and(same)
+        };
+        let writes = |name: &str| self.writes().get(name).into_iter().flatten();
+        let defaults = |&(fi, n): &At<'a>| {
+            let n = unwrap_expr(n);
+            part(n, self.src(fi)) == Some("defaults") && n.child_by_field_name("object").is_some_and(|c| of(fi, c))
+        };
+        let found = writes("baseURL").chain(writes("*")).any(defaults) || writes("defaults").any(|&(fi, n)| of(fi, n));
+        self.guessed.set(before);
+        found
+    }
+
+    /// The object an expression stands for, and its file.
+    pub(crate) fn object(&self, fi: usize, n: Node<'a>) -> Option<At<'a>> {
+        let n = unwrap_expr(n);
+        let (at, v) = if n.kind() == "object" { (fi, n) } else { self.located(fi, n, 0)? };
+        let v = frozen(v, self.src(at));
+        (v.kind() == "object").then_some((at, v))
+    }
+
     /// The path a name is imported from, and what it is called there.
     fn imported(&self, fi: usize, name: Node<'a>) -> Option<(String, &'a str)> {
         self.listed(fi).imports.get(text(name, self.src(fi))).cloned()
@@ -1151,14 +1273,9 @@ impl<'a> Names<'a> {
                     d = frozen(d, self.src(at));
                 }
                 let src = self.src(at);
-                // Something gives it another value: it is not the one it starts with.
-                let holder = if d.kind() == "object" { self.within(at, d) } else { Place::new(at, d) };
-                if self.changed(&holder.with(&[name])) {
-                    return None;
-                }
                 let named =
                     |p: &Node| p.child_by_field_name("key").or_else(|| p.child_by_field_name("name")).is_some_and(|k| property_name(k, src) == name);
-                match d.kind() {
+                let found = match d.kind() {
                     "object" => in_object(d, name, src).map(|v| (at, v)),
                     "enum_declaration" => {
                         let body = d.child_by_field_name("body")?;
@@ -1170,7 +1287,10 @@ impl<'a> Names<'a> {
                         fields.into_iter().filter(field).find(named)?.child_by_field_name("value").map(|v| (at, v))
                     }
                     _ => None,
-                }
+                }?;
+                // Something gives it another value: it is not the one it starts with.
+                let holder = if d.kind() == "object" { self.within(at, d) } else { Place::new(at, d) };
+                (!self.changed(&holder.with(&[name]))).then_some(found)
             }
             _ => None,
         }
