@@ -48,7 +48,8 @@ code did to them.
   registry, and events through their topic. Where none is found, a compose
   `links` entry between two services stands in. Pick an arrow to see each
   call's client code, handler and the config that filled in its URL. Passwords
-  and tokens in a URL are masked, wherever marco shows one.
+  and tokens in a URL are masked in names, snippets and exports, and so are those
+  written in a snippet's code. The code pane shows your files as they are.
   Databases (a compose, Helm or Kubernetes service running Postgres, MySQL, Redis, Mongo
   and the like) are drawn too, linked from the services whose settings name
   their host, with passwords masked. Turn on Infrastructure to add the config

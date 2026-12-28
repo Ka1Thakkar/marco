@@ -1,7 +1,10 @@
-//! Secrets written in a URL: `http://user:secret@host`, `?token=secret`. Code
-//! that has one is shown in the graph (endpoint names, snippets, reasons), so the
-//! finished graph is cleaned of them. Placeholders for a secret stay, as they
-//! say where it comes from.
+//! Secrets written in a URL: `http://user:secret@host`, `?token=secret`, and tokens
+//! known by their form (`ghp_..`). Code that has one is shown in the graph (endpoint
+//! names, snippets, reasons), so the finished graph is cleaned of them. Placeholders
+//! for a secret stay, as they say where it comes from. Snippets are cleaned of the
+//! other secrets in code when they are made, see [`code`].
+
+pub(crate) mod code;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -117,12 +120,93 @@ fn userinfo(text: &str, from: usize, web: bool) -> Option<Range<usize>> {
     }
 }
 
-/// Hide the secrets of the URLs in a text.
-pub(crate) fn hide_in(text: &str) -> Cow<'_, str> {
-    if !text.contains("://") && !text.contains(['?', '&']) && !text.contains("{env:") {
+/// Tokens and keys known by how they are written.
+fn known(text: &str, found: &mut Vec<Range<usize>>) {
+    const STARTS: [&str; 21] = [
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "whsec_",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xapp-",
+        "npm_",
+        "hf_",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ];
+    // Shorter than any of them.
+    if text.len() < 20 {
+        return;
+    }
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let after = |i: usize| text[..i].ends_with(|c| part(c) || c == '.');
+    for start in STARTS {
+        for (i, _) in text.match_indices(start).filter(|(i, _)| !after(*i)) {
+            let rest = &text[i + start.len()..];
+            let rest = &rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())];
+            let aws = matches!(start, "AKIA" | "ASIA");
+            let fits = if aws { rest.len() == 16 && !rest.contains(|c: char| c.is_ascii_lowercase()) } else { rest.len() >= 16 };
+            if fits && (aws || rest.contains(|c: char| c.is_ascii_digit())) {
+                found.push(i..i + start.len() + rest.len());
+            }
+        }
+    }
+    // A JWT, `header.payload.signature`.
+    for (i, _) in text.match_indices("eyJ").filter(|(i, _)| !after(*i)) {
+        let rest = &text[i..];
+        let rest = &rest[..rest.find(|c| !part(c) && c != '.').unwrap_or(rest.len())];
+        if rest.len() >= 30 && rest.matches('.').count() == 2 {
+            found.push(i..i + rest.len());
+        }
+    }
+    let mut done = 0;
+    for (i, sign) in text.match_indices("PRIVATE KEY-----") {
+        let Some(begin) = text[done..i].rfind("-----BEGIN ").map(|b| done + b).filter(|b| i - b < 40) else { continue };
+        let body = i + sign.len();
+        done = text[body..].find("-----END ").map_or(text.len(), |e| body + e);
+        found.push(begin..done);
+        if done == text.len() {
+            break;
+        }
+    }
+}
+
+/// `text` with these parts hidden.
+fn mask(text: &str, mut found: Vec<Range<usize>>) -> Cow<'_, str> {
+    if found.is_empty() {
         return Cow::Borrowed(text);
     }
+    found.sort_by_key(|r| r.start);
+    let (mut out, mut last) = (String::new(), 0);
+    for r in found {
+        if r.start >= last {
+            out.push_str(&text[last..r.start]);
+            out.push_str("***");
+        }
+        last = last.max(r.end);
+    }
+    out.push_str(&text[last..]);
+    Cow::Owned(out)
+}
+
+/// Hide the secrets of the URLs in a text, and known tokens.
+pub(crate) fn hide_in(text: &str) -> Cow<'_, str> {
     let mut found: Vec<Range<usize>> = Vec::new();
+    known(text, &mut found);
+    if !text.contains("://") && !text.contains(['?', '&']) && !text.contains("{env:") {
+        return mask(text, found);
+    }
     for (i, _) in text.match_indices("://") {
         let scheme = text[..i].rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
         let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
@@ -166,20 +250,7 @@ pub(crate) fn hide_in(text: &str) -> Cow<'_, str> {
         }
     }
     found.retain(|r| !r.is_empty() && !filled_in(&text[r.clone()]));
-    if found.is_empty() {
-        return Cow::Borrowed(text);
-    }
-    found.sort_by_key(|r| r.start);
-    let (mut out, mut last) = (String::new(), 0);
-    for r in found {
-        if r.start >= last {
-            out.push_str(&text[last..r.start]);
-            out.push_str("***");
-        }
-        last = last.max(r.end);
-    }
-    out.push_str(&text[last..]);
-    Cow::Owned(out)
+    mask(text, found)
 }
 
 fn clean(text: &mut String) {
