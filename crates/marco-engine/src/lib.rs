@@ -147,7 +147,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     build::sort_domains(&mut domains);
     let mut graph =
         build::graph(root, ws.files.len() + ws.langs.iter().map(|l| l.sources.len()).sum::<usize>(), facts.recognizers_run.clone(), &domains);
-    http::append(&mut graph, &ws.files, &facts, &calls);
+    http::append(&mut graph, &ws.files, &facts, &calls, &ws.npm_dependencies);
     let flows: Vec<lang::Flow> = langs.iter().map(|(l, files)| l.flow(files, &graph)).collect();
     let routes: Vec<&lang::HttpRoute> = flows.iter().flat_map(|f| &f.routes).collect();
     let declared: BTreeSet<&str> = flows.iter().flat_map(|f| f.nodes.keys()).filter(|id| id.starts_with("endpoint:")).map(String::as_str).collect();

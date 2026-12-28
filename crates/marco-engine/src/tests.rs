@@ -7540,3 +7540,149 @@ fn queries_built_from_each_other_end() {
     );
     assert_eq!(requested(&[("a.ts", &code)]), ["get /api high"]);
 }
+
+#[test]
+fn urls_of_fetch_and_axios_follow_imported_constants() {
+    let files = [
+        (
+            "web/src/config.ts",
+            r#"
+export const API_URL = process.env.API_URL || "http://localhost:3000";
+export const BOOKS = "/api/books";
+export const ENDPOINTS = { shelf: { all: "/api/shelves" }, "loans": `${BOOKS}/loans` } as const;
+export const FROZEN = Object.freeze({ users: "/api/users" });
+export enum Path { Login = "/api/login" }
+export const bookUrl = (id: string) => `${BOOKS}/${id}`;
+export default { root: "/api/root" };
+export let changing = "/api/changing";
+export const settings = { url: "/api/first" };
+settings.url = "/api/second";
+"#,
+        ),
+        ("web/src/api/index.ts", "export * from '../config';\nexport { BOOKS as Library } from '../config';\n"),
+        ("web/src/plain.js", "export const PLAIN = '/api/plain';\n"),
+        (
+            "web/src/calls.ts",
+            r#"
+import axios from "axios";
+import config, { API_URL, BOOKS, ENDPOINTS, FROZEN, Path, bookUrl, changing, settings } from "./config.js";
+import * as all from "./config";
+import { Library } from "./api";
+import { PLAIN } from "@/plain";
+import { REMOTE } from "@acme/plain";
+import { MISSING } from "./missing";
+const client = axios.create({ baseURL: API_URL });
+export function a() { fetch(BOOKS); }
+export function b() { fetch(`${API_URL}/b`); }
+export function c() { axios.post(ENDPOINTS.shelf.all, {}); }
+export function d() { axios({ url: ENDPOINTS.loans, method: "put" }); }
+export function e() { fetch(FROZEN.users); }
+export function f() { fetch(Path.Login, { method: "POST" }); }
+export function g(id: string) { fetch(bookUrl(id)); }
+export function h() { fetch(config.root); }
+export function i() { fetch(all.BOOKS + "/i"); }
+export function j() { fetch(Library + "/j"); }
+export function k() { client.get("/k"); }
+export function l() { fetch(PLAIN); }
+export function m() { fetch(`${changing}/m`); }
+export function n() { fetch(`${settings.url}/n`); }
+export function o() { fetch(`${MISSING}/o`); }
+export function p() { fetch(`${REMOTE}/p`); }
+export function q(BOOKS: string) { fetch(`${BOOKS}/q`); }
+export function r(page: any) { const { BOOKS } = page; fetch(`${BOOKS}/r`); }
+"#,
+        ),
+        ("web/src/base.ts", "export default process.env.API_URL + '/v1';\n"),
+        (
+            "web/src/more.ts",
+            "import base from './base';\nimport * as all from './config';\nexport function t() { fetch(`${base}/t`); }\nexport function u() { fetch(all.ENDPOINTS.shelf.all); }\nexport function v(all: any) { fetch(`${all.BOOKS}/v`); }\n",
+        ),
+        // A wrapper in another file, whose callers name the URL by a constant.
+        ("web/src/http.ts", "import { API_URL } from './config';\nexport const send = (path: string) => fetch(`${API_URL}${path}`);\n"),
+        ("web/src/use.ts", "import { send } from './http';\nimport { BOOKS } from './config';\nexport function s() { send(BOOKS); }\n"),
+    ];
+    let g = index_sources(&files, &["axios", "@acme/plain"]).unwrap();
+    let got: std::collections::BTreeMap<String, (String, Confidence)> = g
+        .edges
+        .iter()
+        .filter(|e| e.kind == marco_graph::EdgeKind::Requests)
+        .map(|e| (e.from.rsplit([':', '#']).next().unwrap().to_string(), (e.to["endpoint:http:".len()..].to_string(), e.provenance.confidence)))
+        .collect();
+    const API: &str = "{env:API_URL=http://localhost:3000}";
+    use Confidence::{High, Medium};
+    for (from, want, confidence) in [
+        ("a", "GET /api/books".to_string(), High),
+        ("b", format!("GET {API}/b"), Medium),
+        ("c", "POST /api/shelves".into(), High),
+        ("d", "PUT /api/books/loans".into(), High),
+        ("e", "GET /api/users".into(), High),
+        ("f", "POST /api/login".into(), High),
+        ("g", "GET /api/books/{id}".into(), Medium),
+        ("h", "GET /api/root".into(), High),
+        ("i", "GET /api/books/i".into(), High),
+        ("j", "GET /api/books/j".into(), High),
+        ("k", format!("GET {API}/k"), Medium),
+        // The alias is a guess.
+        ("l", "GET /api/plain".into(), Medium),
+        // Not known: it may change, is not in the project, or is another name.
+        ("m", "GET {changing}/m".into(), Medium),
+        ("n", "GET {settings.url}/n".into(), Medium),
+        ("o", "GET {MISSING}/o".into(), Medium),
+        ("p", "GET {REMOTE}/p".into(), Medium),
+        ("q", "GET {BOOKS}/q".into(), Medium),
+        ("r", "GET {BOOKS}/r".into(), Medium),
+        ("s", format!("GET {API}/api/books"), Medium),
+        ("t", "GET {env:API_URL}/v1/t".into(), Medium),
+        ("u", "GET /api/shelves".into(), High),
+        ("v", "GET {all.BOOKS}/v".into(), Medium),
+    ] {
+        assert_eq!(got.get(from), Some(&(want, confidence)), "{from}: {got:#?}");
+    }
+}
+
+#[test]
+fn a_call_by_an_imported_constant_links_to_its_route() {
+    let files = [
+        ("api/server.ts", "import express from 'express';\nconst app = express();\napp.get('/api/books/:id', (req, res) => { res.json({}); });\n"),
+        ("web/paths.ts", "export const BOOKS = '/api/books';\n"),
+        ("web/page.ts", "import { BOOKS } from './paths';\nexport function open(id: string) { return fetch(`${BOOKS}/${id}`); }\n"),
+    ];
+    let g = index_sources(&files, &["express"]).unwrap();
+    let call = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap();
+    assert_eq!(call.to, "endpoint:http:GET /api/books/:id");
+}
+
+#[test]
+fn a_next_base_path_is_no_part_of_a_route() {
+    let files = [
+        ("docs/next.config.mjs", "const config = { basePath: '/docs', reactStrictMode: true };\nexport default config;\n"),
+        ("docs/lib/base-path.ts", "export const basePath = '/docs';\n"),
+        ("docs/app/api/search/route.ts", "export async function GET() { return Response.json({}); }\n"),
+        (
+            "docs/components/search.ts",
+            "import { basePath } from '../lib/base-path';\nexport function a(q: string) { return fetch(`${basePath}/api/search?q=${q}`); }\n\
+             export function b() { return fetch('/docs/api/search'); }\nexport function c() { return fetch('/docsearch'); }\n",
+        ),
+        ("other/x.ts", "export function d() { return fetch('/docs/other'); }\n"),
+    ];
+    let g = index_sources(&files, &["next"]).unwrap();
+    let mut to: Vec<&str> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.as_str()).collect();
+    to.sort();
+    let route = "endpoint:http:GET /api/search";
+    assert_eq!(to, [route, route, "endpoint:http:GET /docs/other", "endpoint:http:GET /docsearch"]);
+    assert!(g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Serves && e.from == route));
+}
+
+#[test]
+fn a_counter_in_a_url_and_a_name_lost_in_a_wrapper_stay_unknown() {
+    let code = r#"
+export async function pages() { let page = 1; while (true) { await fetch(`/api/all?page=${page}`); page++; } }
+const send = (name: string) => fetch(`/api/${encodeURIComponent(name)}`);
+export function one() { return send("one"); }
+export function two() { return send("two"); }
+"#;
+    let g = index_sources(&[("a.ts", code)], &[]).unwrap();
+    let mut to: Vec<&str> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.as_str()).collect();
+    to.sort();
+    assert_eq!(to, ["endpoint:http:GET /api/all?page={page}", "endpoint:http:GET /api/{?}"]);
+}

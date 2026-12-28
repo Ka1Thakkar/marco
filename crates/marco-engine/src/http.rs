@@ -218,7 +218,33 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
     Some(args(init).first().copied())
 }
 
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex) {
+/// The folders of Next.js apps served under a `basePath`, and that path. Their code
+/// writes it in front of their own routes.
+fn base_paths<'a>(files: &'a [SourceFile], names: &Names<'a>) -> Vec<(&'a str, String)> {
+    let mut out = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
+        let (dir, name) = file.rel.rfind('/').map_or(("", file.rel.as_str()), |i| file.rel.split_at(i + 1));
+        if !name.starts_with("next.config.") {
+            continue;
+        }
+        walk(file.tree_root(), &mut |n| {
+            let set = match n.kind() {
+                "pair" if n.child_by_field_name("key").is_some_and(|k| property_name(k, &file.text) == "basePath") => n.child_by_field_name("value"),
+                "shorthand_property_identifier" if text(n, &file.text) == "basePath" => Some(n),
+                _ => None,
+            };
+            let path = set.map(|v| names.value(fi, v)).unwrap_or_default();
+            if path.len() > 1 && path.starts_with('/') && !path.contains('{') {
+                out.push((dir, path));
+            }
+        });
+    }
+    // The nearest folder first.
+    out.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
+    out
+}
+
+pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex, packages: &BTreeSet<String>) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.
     let candidates: Vec<BTreeSet<String>> = files
@@ -246,7 +272,8 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             names
         })
         .collect();
-    let angular_names = Names::new(files, calls);
+    let shared = Names::new(files, calls, packages);
+    let base_paths = base_paths(files, &shared);
     for (fi, range, library) in &facts.http {
         let file = &files[*fi];
         let src = &file.text;
@@ -259,6 +286,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         let mut base = None;
         let mut default_method = None;
         let mut angular = false;
+        shared.take_guessed();
         let (url, method, config) = if library == "fetch" {
             if binding(f, "fetch", src).is_some() {
                 continue;
@@ -271,9 +299,8 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             } else {
                 (f, None)
             };
-            angular_names.take_guessed();
             let verb = matches!(method, Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "jsonp" | "request"));
-            angular = verb && angular_names.is_client(*fi, receiver);
+            angular = verb && shared.is_client(*fi, receiver);
             if !angular && (receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src))) {
                 continue;
             }
@@ -286,7 +313,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             base = defaults.and_then(|c| property(c, "baseURL", src));
             match method {
                 Some("request") if angular => {
-                    let Some((method, url)) = angular_names.request(*fi, call) else { continue };
+                    let Some((method, url)) = shared.request(*fi, call) else { continue };
                     (Some(url), Some(if method.contains('{') { "{?}".into() } else { method }), None)
                 }
                 _ if angular => (arguments.first().copied(), method.map(|m| if m == "jsonp" { "GET".into() } else { m.to_uppercase() }), None),
@@ -311,14 +338,12 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
         });
         let library = if angular { "angular" } else { library.as_str() };
-        // Only Angular's names are followed into classes and other files.
-        let within = |fi: usize| angular.then_some((&angular_names, fi));
-        let read = |fi: usize, n| value_in(n, &files[fi].text, 0, &HashMap::new(), within(fi));
+        let read = |fi: usize, n| shared.value(fi, n);
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
         if library == "axios" {
             base = config.and_then(|c| property(c, "baseURL", src)).or(base);
         }
-        let base = base.map(|b| value(b, src, 0));
+        let base = base.map(|b| read(*fi, b));
         // Inside a wrapper (`const api = (path) => fetch(`/api${path}`)`), each caller names
         // its own URL: the first parameter the URL uses is bound to what each caller passes.
         let mut sites = Vec::new();
@@ -336,23 +361,30 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 }
                 let mut passed = calls.passed(*fi, ident);
                 if angular {
-                    passed.extend(angular_names.passed(*fi, ident));
+                    passed.extend(shared.passed(*fi, ident));
                 }
                 if passed.is_empty() {
                     continue;
                 }
                 // Only callers whose value is known; the wrapper keeps its own reading for the rest.
                 let mut unknown = false;
+                let own = read(*fi, u);
                 for (cf, c, a) in passed {
                     let v = read(cf, a);
                     if v.contains("{?}") {
                         unknown = true;
                         continue;
                     }
-                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]), within(*fi))));
+                    let url = value_in(u, src, 0, &HashMap::from([(name, v)]), Some((&shared, *fi)));
+                    // What the caller passes is lost on the way: `encodeURIComponent(name)`.
+                    if url == own && url.contains("{?}") {
+                        unknown = true;
+                        continue;
+                    }
+                    sites.push((cf, c, url));
                 }
                 if unknown && !sites.is_empty() {
-                    sites.push((*fi, call, read(*fi, u)));
+                    sites.push((*fi, call, own));
                 }
                 break;
             }
@@ -360,12 +392,17 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         if sites.is_empty() {
             sites.push((*fi, call, url.map(|n| read(*fi, n)).unwrap_or_else(|| "{?}".into())));
         }
-        let guessed = angular_names.take_guessed();
+        let guessed = shared.take_guessed();
         for (site, at, mut url) in sites {
             if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
                 url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
             }
             let file = &files[site];
+            if let Some((_, path)) = base_paths.iter().find(|(dir, _)| file.rel.starts_with(dir))
+                && let Some(rest) = url.strip_prefix(path.as_str()).filter(|r| r.is_empty() || r.starts_with(['/', '?', '{']))
+            {
+                url = format!("{{basePath}}{rest}");
+            }
             let confidence = if url == "{?}" || method == "{?}" {
                 Confidence::Low
             } else if url.contains('{') || guessed {

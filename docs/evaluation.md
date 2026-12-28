@@ -830,6 +830,25 @@ In the dataset above one request is new, from the web application of microservic
 
 Not read: interceptors that add a prefix to the URL, `httpResource`, and a URL chosen by `if` or `switch`.
 
+### Imported URL constants for fetch and axios, 2026-12-28
+
+The URLs of `fetch` and axios are now read with the same names as Angular's: constants, objects of constants, enums, default exports and short functions of other files, through imports, `import * as`, re-exports and aliases. Before, only names of the same file were known.
+
+* **What stays unknown.** A name that is given another value (also `page++`), one of an npm package, and one a parameter or local hides. A file found through an alias (`@/config`) is a guess, so the call is medium at most.
+* **Next.js.** Code writes the `basePath` of `next.config` in front of the app's own routes, which do not have it. It is shown as `{basePath}`, so those calls still find their route.
+* **Wrappers.** A caller of a wrapper only gets a request of its own when what it passes shows in the URL.
+
+| Repository | What changed |
+| --- | --- |
+| trigger | 13 more calls are linked, 197 to 210, and calls with an unknown part went from 129 to 118 |
+| medusa | 120 calls name the setting of their backend, `{env:MEDUSA_BACKEND_URL=http://localhost:9000}`, instead of `{?}` |
+| opencode | 2 calls show their URL |
+| terrakube | 1 call is linked |
+
+The other goldens and the dataset applications are identical. The new links of terrakube and trigger were checked against the code. The rules were written while reading these repositories, so this is not an independent measurement.
+
+Not followed: an axios client that is imported from another file, `require`, and the `paths` of `tsconfig.json`.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

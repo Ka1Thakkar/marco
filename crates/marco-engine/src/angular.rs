@@ -6,9 +6,11 @@
 //! class that is extended. A URL is usually put together from class members
 //! (`this.entityUrl`), an object of another file (`environment.apiUrl`) and
 //! short functions, so those are followed through imports. Nothing runs.
+//!
+//! The URLs of `fetch` and axios are read with the same names.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::Node;
 
@@ -44,6 +46,8 @@ struct Member<'a> {
 pub(crate) struct Names<'a> {
     files: &'a [SourceFile],
     calls: &'a CallIndex<'a>,
+    /// What is installed from npm: an import of it names no file here.
+    packages: &'a BTreeSet<String>,
     /// Some file imports from Angular's HTTP package.
     used: bool,
     classes: RefCell<HashMap<(usize, usize), std::rc::Rc<Class<'a>>>>,
@@ -66,10 +70,11 @@ pub(crate) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    pub(crate) fn new(files: &'a [SourceFile], calls: &'a CallIndex<'a>) -> Self {
+    pub(crate) fn new(files: &'a [SourceFile], calls: &'a CallIndex<'a>, packages: &'a BTreeSet<String>) -> Self {
         Names {
             files,
             calls,
+            packages,
             used: files.iter().any(|f| f.text.contains(PACKAGE)),
             classes: RefCell::default(),
             aliased: RefCell::default(),
@@ -368,8 +373,14 @@ impl<'a> Names<'a> {
         // `export * from "./constants"`
         exports.iter().filter(|e| children(**e).iter().any(|c| c.kind() == "*")).find_map(|e| {
             let path = e.child_by_field_name("source").and_then(|s| string_value(s, src))?;
-            self.exported(self.calls.relative_file(fi, &path)?, name, depth + 1)
+            self.exported(self.relative(fi, &path)?, name, depth + 1)
         })
+    }
+
+    /// The file of a relative path. TypeScript may write `./config.js` for `config.ts`.
+    fn relative(&self, fi: usize, path: &str) -> Option<usize> {
+        let stem = || [".js", ".jsx", ".mjs", ".cjs"].iter().find_map(|x| path.strip_suffix(x));
+        self.calls.relative_file(fi, path).or_else(|| self.calls.relative_file(fi, stem()?))
     }
 
     /// The file an import path names. One that is not relative (`@env/environment`,
@@ -377,7 +388,7 @@ impl<'a> Names<'a> {
     /// ends so and exports the name, if there is just one.
     fn file(&self, fi: usize, path: &str, name: &str) -> Option<usize> {
         if path.starts_with('.') {
-            return self.calls.relative_file(fi, path);
+            return self.relative(fi, path);
         }
         let key = (fi, path.to_string(), name.to_string());
         let known = self.aliased.borrow().get(&key).copied();
@@ -393,13 +404,21 @@ impl<'a> Names<'a> {
     }
 
     fn ending(&self, fi: usize, path: &str, name: &str) -> Option<usize> {
+        let segments = if path.starts_with('@') { 2 } else { 1 };
+        let package = path.split('/').take(segments).collect::<Vec<_>>().join("/");
+        let alias = path.starts_with(['@', '~', '#', '$']);
+        // `import url from "url"` is Node's.
+        if self.packages.contains(&package) || !(alias || path.contains('/')) {
+            return None;
+        }
         let here: Vec<&str> = self.files[fi].rel.split('/').collect();
         // An alias (`@env`, `~`) stands for a folder; the rest is a path under it.
-        let rest = path.split_once('/').map(|(_, r)| r).filter(|_| path.starts_with(['@', '~', '#']));
+        let rest = path.split_once('/').map(|(_, r)| r).filter(|_| alias);
         for end in [Some(path), rest].into_iter().flatten() {
             let mut best: Vec<(usize, usize)> = Vec::new();
             for (i, f) in self.files.iter().enumerate() {
-                let stem = ["/index.ts", ".ts", ".tsx"].iter().find_map(|x| f.rel.strip_suffix(x)).unwrap_or("");
+                let ends = ["/index.ts", "/index.js", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"];
+                let stem = ends.iter().find_map(|x| f.rel.strip_suffix(x)).unwrap_or("");
                 if !(stem == end || stem.strip_suffix(end).is_some_and(|s| s.ends_with('/'))) || !f.text.contains(name) && name != "default" {
                     continue;
                 }
@@ -417,6 +436,27 @@ impl<'a> Names<'a> {
         None
     }
 
+    /// Is a name all that another file exports?
+    fn is_namespace(&self, fi: usize, n: Node<'a>) -> bool {
+        let src = self.src(fi);
+        n.kind() == "identifier"
+            && !hidden(n, src)
+            && binding(n, text(n, src), src).is_some_and(|b| b.kind() == "import_statement")
+            && self.imported(fi, n).is_some_and(|(_, original)| original == "*")
+    }
+
+    /// What a declaration stands for, if it stays so.
+    fn given(&self, at: usize, d: Node<'a>) -> Option<At<'a>> {
+        match d.kind() {
+            "variable_declarator" if constant(d, self.src(at)) || self.only_queried(at, d) => Some((at, d.child_by_field_name("value")?)),
+            "enum_declaration" | "object" => Some((at, d)),
+            // `export default "/api"`
+            "string" | "template_string" | "binary_expression" => Some((at, d)),
+            k if CLASSES.contains(&k) => Some((at, d)),
+            _ => None,
+        }
+    }
+
     /// The expression a name or a member stands for: `this.url`, `environment.apiUrl`, `Api.BOOKS`.
     fn located(&self, fi: usize, n: Node<'a>, depth: usize) -> Option<At<'a>> {
         if depth > MAX_HOPS {
@@ -427,12 +467,12 @@ impl<'a> Names<'a> {
         match n.kind() {
             "identifier" | "shorthand_property_identifier" => {
                 let (at, d) = self.declaration(fi, n, 0)?;
-                match d.kind() {
-                    "variable_declarator" if constant(d, self.src(at)) || self.only_queried(at, d) => Some((at, d.child_by_field_name("value")?)),
-                    "enum_declaration" | "object" => Some((at, d)),
-                    k if CLASSES.contains(&k) => Some((at, d)),
-                    _ => None,
-                }
+                self.given(at, d)
+            }
+            // `paths.BOOKS` for `import * as paths from "./paths"`
+            "member_expression" if n.child_by_field_name("object").is_some_and(|o| self.is_namespace(fi, o)) => {
+                let (at, d) = self.declaration(fi, n, 0)?;
+                self.given(at, d)
             }
             "member_expression" => {
                 let (object, name) = (n.child_by_field_name("object")?, text(n.child_by_field_name("property")?, src));
@@ -441,10 +481,10 @@ impl<'a> Names<'a> {
                     return m.value.or_else(|| m.method.filter(|g| is_getter(*g)).and_then(|g| returned(g))).map(|v| (at, v));
                 }
                 let (mut at, mut d) = self.located(fi, object, depth + 1)?;
-                d = unwrap_expr(d);
+                d = frozen(d, self.src(at));
                 if matches!(d.kind(), "identifier" | "member_expression") {
                     (at, d) = self.located(at, d, depth + 1)?;
-                    d = unwrap_expr(d);
+                    d = frozen(d, self.src(at));
                 }
                 let src = self.src(at);
                 // `environment.url = ...` somewhere in its file: the value is not the one it starts with.
@@ -516,6 +556,8 @@ impl<'a> Names<'a> {
             match n.kind() {
                 "assignment_expression" if left("left") => only = false,
                 "augmented_assignment_expression" if left("left") => added.push(n),
+                // `page++`
+                "update_expression" if left("argument") => only = false,
                 _ => {}
             }
         });
@@ -759,6 +801,13 @@ fn in_constructor(n: Node, src: &str) -> bool {
 
 fn constant(declarator: Node, src: &str) -> bool {
     declarator.parent().is_some_and(|p| text(p, src).starts_with("const"))
+}
+
+/// The object in `Object.freeze({ .. })`.
+fn frozen<'a>(n: Node<'a>, src: &str) -> Node<'a> {
+    let n = unwrap_expr(n);
+    let freezes = n.kind() == "call_expression" && callee(n).is_some_and(|f| text(f, src) == "Object.freeze");
+    if freezes { args(n).first().map_or(n, |a| unwrap_expr(*a)) } else { n }
 }
 
 fn is_getter(method: Node) -> bool {
