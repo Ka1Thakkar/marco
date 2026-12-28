@@ -461,6 +461,12 @@ impl<'a> CallIndex<'a> {
         }
     }
 
+    /// The calls of a function: (file, call).
+    pub(crate) fn calls_of(&self, file: usize, function: Node) -> Vec<(usize, Node<'a>)> {
+        let callers = self.function_at(file, function).and_then(|id| self.callers.get(&id));
+        callers.into_iter().flatten().map(|&i| (self.calls[i].file, self.calls[i].node)).collect()
+    }
+
     /// The function a name or `obj.method` refers to, by scope or a relative
     /// import: (file, function node).
     pub(crate) fn function_for(&self, file: usize, reference: Node) -> Option<(usize, Node<'a>)> {

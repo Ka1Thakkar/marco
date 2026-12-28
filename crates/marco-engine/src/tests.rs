@@ -7881,6 +7881,9 @@ fn a_package_of_the_project_is_the_file_its_manifest_names() {
         ("packages/a/src/client.ts", "export const A = '/a';\n"),
         ("packages/a/src/parts/users.ts", "export const USERS = '/users';\n"),
         ("packages/a/index.ts", "export const A = '/stale';\n"),
+        ("packages/d/package.json", r#"{ "name": "@acme/d", "main": "dist/main.js" }"#),
+        ("packages/d/src/index.ts", "export const D = '/index';\n"),
+        ("packages/d/src/main.ts", "export const D = '/d';\n"),
         ("packages/b/package.json", r#"{ "name": "@acme/b" }"#),
         ("packages/b/index.ts", "export const B = '/one';\n"),
         ("packages/b/src/index.ts", "export const B = '/two';\n"),
@@ -7891,11 +7894,11 @@ fn a_package_of_the_project_is_the_file_its_manifest_names() {
         ("app/package.json", "{}"),
         (
             "app/a.ts",
-            "import { A } from '@acme/a';\nimport { USERS } from '@acme/a/users';\nimport { B } from '@acme/b';\nimport { C } from '@acme/c';\n\
+            "import { A } from '@acme/a';\nimport { USERS } from '@acme/a/users';\nimport { B } from '@acme/b';\nimport { C } from '@acme/c';\nimport { D } from '@acme/d';\nexport function d() { fetch(D); }\n\
              export function a() { fetch(A); }\nexport function u() { fetch(USERS); }\nexport function b() { fetch(B); }\nexport function c() { fetch(C); }\n",
         ),
     ];
-    assert_eq!(calls_of(&files, &[]), ["a GET /a medium", "b GET {?} low", "c GET {?} low", "u GET /users medium"]);
+    assert_eq!(calls_of(&files, &[]), ["a GET /a medium", "b GET {?} low", "c GET {?} low", "d GET /d medium", "u GET /users medium"]);
 }
 
 #[test]
@@ -7925,4 +7928,41 @@ fn files_that_export_all_of_each_other_end() {
     ));
     let files: Vec<(&str, &str)> = files.iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
     assert_eq!(calls_of(&files, &[]), ["a GET {?} low", "b GET /c59 high"]);
+}
+
+#[test]
+fn an_object_that_is_handed_on_and_changed_is_not_stated() {
+    let object = ("c.ts", "export const c = { url: '/first' };\n");
+    let read = ("u.ts", "import { c } from './c';\nexport function a() { fetch(c.url); }\n");
+    let changes = [
+        "class S { set(o: any) { o.url = '/x'; } }\nconst s = new S(); s.set(c);",
+        "class H { static set(o: any) { o.url = '/x'; } }\nH.set(c);",
+        "function set({ cfg }: any) { cfg.url = '/x'; }\nset({ cfg: c });",
+        "export function set(o = c) { o.url = '/x'; }",
+        "let x: any; x = c; x.url = '/x';",
+        "function get() { return c; }\nget().url = '/x';",
+        "delete c.url;",
+        "for (c.url of ['/x']) {}",
+        "Object.defineProperty(c, 'url', { value: '/x' });",
+    ];
+    for change in changes {
+        let other = format!("import {{ c }} from './c';\n{change}\n");
+        assert_eq!(calls_of(&[object, read, ("m.ts", &other)], &[]), ["a GET {?} low"], "{change}");
+    }
+    for all in ["export * as ns from './c';", "import * as ns from './c';\nexport { ns };"] {
+        let files = [object, read, ("r.ts", all), ("m.ts", "import { ns } from './r';\nns.c.url = '/x';\n")];
+        assert_eq!(calls_of(&files, &[]), ["a GET {?} low"], "{all}");
+    }
+    let fresh = "import { c } from './c';\nfunction copy() { return { ...c }; }\ncopy().url = '/x';\nclass S { set(o: any) { o.url = '/x'; } }\nnew S().set({});\n";
+    assert_eq!(calls_of(&[object, read, ("m.ts", fresh)], &[]), ["a GET /first high"]);
+}
+
+#[test]
+fn a_guessed_path_stays_a_guess_when_it_is_read_again() {
+    let files = [
+        ("src/lib/consts.ts", "export const U = '/u';\n"),
+        ("src/barrel.ts", "export { U } from '@/lib/consts';\n"),
+        ("src/a.ts", "import { U } from './barrel';\nexport function a() { fetch(U); }\nexport function b() { fetch(U); }\n"),
+    ];
+    assert_eq!(calls_of(&files, &[]), ["a GET /u medium", "b GET /u medium"]);
 }

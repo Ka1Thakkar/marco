@@ -28,7 +28,9 @@ const MAX_DEPTH: usize = 40;
 
 /// A node and the file it is in.
 type At<'a> = (usize, Node<'a>);
-/// The same, to look something up by.
+/// What was found, and whether an import path was guessed for it.
+type Guess<'a> = (Option<At<'a>>, bool);
+/// A node and its file, to look something up by.
 type Key = (usize, usize);
 /// Calls of one method name on injected services: the class (file, node), the
 /// call, and whether an import path was guessed to find the class.
@@ -69,6 +71,8 @@ enum Exported<'a> {
     /// `export { url }`, or `export default url`.
     Named(Node<'a>),
     From(String, &'a str),
+    /// `export * as paths from "./paths"`
+    All(String),
 }
 
 /// Something that holds members, and the members taken from it: an object as it is
@@ -129,9 +133,12 @@ pub(crate) struct Names<'a> {
     writes: OnceCell<HashMap<&'a str, Vec<At<'a>>>>,
     /// What those objects are, for the names that are asked for.
     changes: RefCell<HashMap<&'a str, Changes<'a>>>,
+    /// What variables are given after their declaration, by file and declaration.
+    assigned: RefCell<HashMap<usize, HashMap<usize, Vec<Node<'a>>>>>,
     places: RefCell<HashMap<Key, std::rc::Rc<Vec<Place<'a>>>>>,
     listed: RefCell<HashMap<usize, std::rc::Rc<Listed<'a>>>>,
-    exported: RefCell<HashMap<(usize, &'a str), Option<At<'a>>>>,
+    /// With whether an import path was guessed to find it.
+    exported: RefCell<HashMap<(usize, &'a str), Guess<'a>>>,
     /// The files asked for an export now, so files that export each other end.
     exporting: RefCell<HashSet<(usize, &'a str)>>,
     /// Whether only a query is added to a variable: (file, declaration).
@@ -161,6 +168,7 @@ impl<'a> Names<'a> {
             overridden: OnceCell::new(),
             writes: OnceCell::new(),
             changes: RefCell::default(),
+            assigned: RefCell::default(),
             places: RefCell::default(),
             listed: RefCell::default(),
             exported: RefCell::default(),
@@ -188,8 +196,8 @@ impl<'a> Names<'a> {
         });
         let mut patterns = Vec::new();
         if is_function(s) {
-            let of = |p: Node<'a>| p.child_by_field_name("pattern").or(Some(p).filter(|p| p.kind() == "rest_pattern"));
-            patterns.extend(parameters(s).into_iter().filter_map(of).map(|p| (p, None)));
+            let of = |p: Node<'a>| Some((p.child_by_field_name("pattern").or(Some(p).filter(|p| p.kind() == "rest_pattern"))?, Some(p)));
+            patterns.extend(parameters(s).into_iter().filter_map(of));
         } else {
             let mut all = Vec::new();
             declarators(s, &mut all);
@@ -468,17 +476,28 @@ impl<'a> Names<'a> {
                     }
                 };
                 let mut whole = Vec::new();
+                let mut defined = Vec::new();
                 walk(file.tree_root(), &mut |n| match n.kind() {
-                    "assignment_expression" | "augmented_assignment_expression" => {
+                    "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
                         n.child_by_field_name("left").map(targets).unwrap_or_default().into_iter().for_each(&mut add);
                     }
                     "update_expression" => n.child_by_field_name("argument").into_iter().for_each(&mut add),
-                    "call_expression" if callee(n).is_some_and(|f| text(f, &file.text) == "Object.assign") => {
-                        whole.extend(args(n).first().map(|a| (fi, *a)));
+                    "unary_expression" if text(n, &file.text).starts_with("delete ") => {
+                        n.child_by_field_name("argument").into_iter().for_each(&mut add);
                     }
+                    "call_expression" => match callee(n).map(|f| text(f, &file.text)) {
+                        Some("Object.assign" | "Object.defineProperties") => whole.extend(args(n).first().map(|a| (fi, *a))),
+                        Some("Object.defineProperty") => {
+                            if let [object, name, ..] = args(n)[..] {
+                                defined.push((key(name, &file.text).unwrap_or("*"), (fi, object)));
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 });
                 out.entry("*").or_default().extend(whole);
+                defined.into_iter().for_each(|(name, at)| out.entry(name).or_default().push(at));
             }
             out
         })
@@ -491,7 +510,16 @@ impl<'a> Names<'a> {
         }
         let before = self.guessed.get();
         let mut out: HashMap<Holder, HashSet<Vec<&str>>> = HashMap::new();
+        let mut seen = HashSet::new();
         for &(fi, object) in self.writes().get(name).into_iter().flatten() {
+            // More writes through one name change the same.
+            if object.kind() == "identifier"
+                && !self.hidden(fi, object)
+                && let Some(d) = self.binding(fi, object, text(object, self.src(fi)))
+                && !seen.insert((fi, d.id(), text(object, self.src(fi))))
+            {
+                continue;
+            }
             // `class` reads what a class sets itself.
             let own = name != "*" && unwrap_expr(object).kind() == "this";
             for p in self.places(fi, object, 0).iter().filter(|p| !(own && p.made)) {
@@ -520,7 +548,10 @@ impl<'a> Names<'a> {
     /// What an expression may be, as far as it can be followed: through other names,
     /// imports, `require`, `this`, types and what the callers of a function pass.
     fn places(&self, fi: usize, n: Node<'a>, depth: usize) -> std::rc::Rc<Vec<Place<'a>>> {
-        let key = (fi, n.id());
+        self.known_places((fi, n.id()), depth, || self.find_places(fi, n, depth + 1))
+    }
+
+    fn known_places(&self, key: Key, depth: usize, find: impl FnOnce() -> Vec<Place<'a>>) -> std::rc::Rc<Vec<Place<'a>>> {
         if let Some(known) = self.places.borrow().get(&key) {
             return known.clone();
         }
@@ -530,7 +561,7 @@ impl<'a> Names<'a> {
         // Something that is defined by itself ends here.
         self.places.borrow_mut().insert(key, Default::default());
         let mut seen = HashSet::new();
-        let mut found = self.find_places(fi, n, depth + 1);
+        let mut found = find();
         found.retain(|p| seen.insert(p.clone()));
         let found = std::rc::Rc::new(found);
         self.places.borrow_mut().insert(key, found.clone());
@@ -562,7 +593,7 @@ impl<'a> Names<'a> {
                     file.map(|f| Place::new(f, self.files[f].tree_root())).into_iter().collect()
                 }
                 Some("inject") => objects(of(args(n).first().copied())),
-                _ => Vec::new(),
+                _ => callee(n).and_then(|f| self.function(fi, f)).map(|(at, f)| self.given_back(at, f, depth)).unwrap_or_default(),
             },
             // `paths.api` for `import * as paths from "@/paths"`
             "member_expression" if n.child_by_field_name("object").is_some_and(|o| self.is_namespace(fi, o)) => {
@@ -576,13 +607,10 @@ impl<'a> Names<'a> {
                 // `const { api } = config`
                 if let Some(pattern) = self.taken(fi, n) {
                     let Some(d) = pattern else { return Vec::new() };
-                    let path = d.child_by_field_name("name").and_then(|p| unpacked(p, text(n, src), src));
+                    let pattern = d.child_by_field_name("name").or_else(|| d.child_by_field_name("pattern"));
+                    let path = pattern.and_then(|p| unpacked(p, text(n, src), src));
                     let Some(path) = path else { return Vec::new() };
-                    return of(d.child_by_field_name("value")).iter().flat_map(|p| self.settled(p.with(&path), depth)).collect();
-                }
-                if self.is_namespace(fi, n) {
-                    let file = self.imported(fi, n).and_then(|(path, _)| self.relative(fi, &path));
-                    return file.map(|f| Place::new(f, self.files[f].tree_root())).into_iter().collect();
+                    return self.declared_as(fi, d, depth).iter().flat_map(|p| self.settled(p.with(&path), depth)).collect();
                 }
                 self.declaration(fi, n, 0).map(|(at, d)| self.declared_as(at, d, depth)).unwrap_or_default()
             }
@@ -597,19 +625,112 @@ impl<'a> Names<'a> {
             let places = name.map(|t| self.places(at, t, depth)).unwrap_or_default();
             places.iter().filter(|p| p.is_class() && p.path.is_empty()).map(|p| Place { made: true, ..p.clone() }).collect()
         };
-        let parameter = match d.kind() {
+        match d.kind() {
             "variable_declarator" => {
-                let given = d.child_by_field_name("value").map(|v| self.places(at, v, depth).to_vec()).unwrap_or_default();
-                return if given.is_empty() { typed() } else { given };
+                let mut given = d.child_by_field_name("value").map(|v| self.places(at, v, depth).to_vec()).unwrap_or_default();
+                if !constant(d, self.src(at)) {
+                    given.extend(self.assigned(at, d).into_iter().flat_map(|v| self.places(at, v, depth).to_vec()));
+                }
+                if given.is_empty() { typed() } else { given }
             }
-            "required_parameter" | "optional_parameter" => d.child_by_field_name("pattern"),
-            "identifier" => Some(d),
-            "arrow_function" => d.child_by_field_name("parameter"),
-            _ => return self.places(at, d, depth).to_vec(),
+            "required_parameter" | "optional_parameter" | "identifier" | "arrow_function" => {
+                let known = typed();
+                if !known.is_empty() {
+                    return known;
+                }
+                // `o => ..` is its own declaration.
+                let p = d.child_by_field_name("parameter").filter(|_| d.kind() == "arrow_function").unwrap_or(d);
+                let find = || {
+                    let default = d.child_by_field_name("value").map(|v| self.places(at, v, depth).to_vec()).unwrap_or_default();
+                    let passed = self.arguments(at, p, depth).into_iter().flat_map(|(file, a)| self.places(file, a, depth).to_vec());
+                    default.into_iter().chain(passed).collect()
+                };
+                self.known_places((at, p.id()), depth, find).to_vec()
+            }
+            _ => self.places(at, d, depth).to_vec(),
+        }
+    }
+
+    /// What a variable is given after its declaration: `let api; api = config.api;`.
+    fn assigned(&self, at: usize, d: Node<'a>) -> Vec<Node<'a>> {
+        if let Some(known) = self.assigned.borrow().get(&at) {
+            return known.get(&d.id()).cloned().unwrap_or_default();
+        }
+        let src = self.src(at);
+        let mut all: HashMap<usize, Vec<Node>> = HashMap::new();
+        walk(self.files[at].tree_root(), &mut |n| {
+            if n.kind() == "assignment_expression"
+                && let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+                && left.kind() == "identifier"
+                && let Some(d) = self.binding(at, left, text(left, src))
+            {
+                all.entry(d.id()).or_default().push(right);
+            }
+        });
+        let found = all.get(&d.id()).cloned().unwrap_or_default();
+        self.assigned.borrow_mut().insert(at, all);
+        found
+    }
+
+    /// What the calls of a function pass for one of its parameters.
+    fn arguments(&self, at: usize, parameter: Node<'a>, depth: usize) -> Vec<At<'a>> {
+        let src = self.src(at);
+        let mut function = parameter;
+        while let Some(p) = function.parent().filter(|_| !is_function(function)) {
+            function = p;
+        }
+        // TypeScript's `this: T` takes no argument.
+        let real = |p: &Node| p.child_by_field_name("pattern").is_none_or(|p| p.kind() != "this");
+        let index = parameters(function).into_iter().filter(real).position(|p| p.id() == parameter.id()).unwrap_or(0);
+        let mut calls = self.calls.calls_of(at, function);
+        let class = function.parent().and_then(|b| b.parent()).filter(|c| function.kind() == "method_definition" && CLASSES.contains(&c.kind()));
+        if let (Some(class), Some(name)) = (class, function.child_by_field_name("name").map(|n| text(n, src))) {
+            let made = !is_static(function, src);
+            for &(fi, call) in self.method_calls().get(name).into_iter().flatten() {
+                let Some(object) = callee(call).and_then(|f| f.child_by_field_name("object")) else { continue };
+                let is = |p: &Place<'a>| {
+                    let of = || if made { self.member_of(p.file, p.node, name).map(|(of, _)| of) } else { Some((p.file, p.node)) };
+                    p.is_class() && p.made == made && p.path.is_empty() && of() == Some((at, class))
+                };
+                if self.places(fi, object, depth).iter().any(is) {
+                    calls.push((fi, call));
+                }
+            }
+        }
+        calls.into_iter().filter_map(|(fi, c)| Some((fi, *args(c).get(index)?))).collect()
+    }
+
+    /// The function a call is of.
+    fn function(&self, fi: usize, name: Node<'a>) -> Option<At<'a>> {
+        if let Some(found) = self.calls.function_for(fi, name) {
+            return Some(found);
+        }
+        let (at, d) = self.declaration(fi, name, 0)?;
+        let f = if d.kind() == "variable_declarator" { d.child_by_field_name("value")? } else { d };
+        is_function(f).then_some((at, f))
+    }
+
+    /// The objects a function returns.
+    fn given_back(&self, at: usize, function: Node<'a>, depth: usize) -> Vec<Place<'a>> {
+        fn returns<'a>(n: Node<'a>, out: &mut Vec<Node<'a>>) {
+            for c in named_children(n) {
+                if c.kind() == "return_statement" {
+                    out.extend(c.named_child(0));
+                } else if !is_function(c) && !CLASSES.contains(&c.kind()) {
+                    returns(c, out);
+                }
+            }
+        }
+        let Some(body) = function.child_by_field_name("body") else { return Vec::new() };
+        if body.kind() != "statement_block" {
+            return self.places(at, body, depth).to_vec();
+        }
+        let find = || {
+            let mut all = Vec::new();
+            returns(body, &mut all);
+            all.into_iter().flat_map(|v| self.places(at, v, depth).to_vec()).collect()
         };
-        let known = typed();
-        let Some(p) = parameter.filter(|_| known.is_empty()) else { return known };
-        self.calls.passed(at, p).into_iter().flat_map(|(file, _, a)| self.places(file, a, depth).to_vec()).collect()
+        self.known_places((at, body.id()), depth, find).to_vec()
     }
 
     /// The object that holds an object: `config` with `api` for the inner one of `config = { api: { .. } }`.
@@ -779,6 +900,9 @@ impl<'a> Names<'a> {
             if parts.iter().any(|c| c.kind() == "*") {
                 out.all_of.extend(from().and_then(|p| self.relative(fi, &p)));
             }
+            if let Some(name) = parts.iter().find(|c| c.kind() == "namespace_export").and_then(|c| named_children(*c).last().copied()) {
+                out.exports.extend(from().map(|p| (text(name, src), Exported::All(p))));
+            }
             for e in parts.into_iter().filter(|c| c.kind() == "export_clause").flat_map(named_children) {
                 let Some(original) = e.child_by_field_name("name") else { continue };
                 let name = text(e.child_by_field_name("alias").unwrap_or(original), src);
@@ -818,9 +942,17 @@ impl<'a> Names<'a> {
             return Some((fi, b));
         }
         if let Some((path, original)) = self.imported(fi, name) {
+            if original == "*" {
+                return self.whole(fi, &path);
+            }
             return self.exported(self.file(fi, &path, original)?, original, depth);
         }
         self.top(fi, text(name, src)).map(|d| (fi, d))
+    }
+
+    /// A file itself, for `import * as paths`.
+    fn whole(&self, fi: usize, path: &str) -> Option<At<'a>> {
+        self.file(fi, path, "*").map(|f| (f, self.files[f].tree_root()))
     }
 
     /// A declaration at the top of a file.
@@ -831,17 +963,21 @@ impl<'a> Names<'a> {
     /// What a file exports under a name, through the files it re-exports.
     fn exported(&self, fi: usize, name: &'a str, depth: usize) -> Option<At<'a>> {
         let key = (fi, name);
-        if let Some(known) = self.exported.borrow().get(&key) {
+        if let Some((known, guessed)) = self.exported.borrow().get(&key) {
+            self.guessed.set(self.guessed.get() || *guessed);
             return *known;
         }
         let first = self.exporting.borrow().is_empty();
         if depth > MAX_DEPTH || !self.exporting.borrow_mut().insert(key) {
             return None;
         }
+        let before = self.guessed.replace(false);
         let found = self.find_exported(fi, name, depth + 1);
+        let guessed = self.guessed.get();
+        self.guessed.set(before || guessed);
         // What was not found while others are asked may be in one of those.
         if first || found.is_some() {
-            self.exported.borrow_mut().insert(key, found);
+            self.exported.borrow_mut().insert(key, (found, guessed));
         }
         if first {
             self.exporting.borrow_mut().clear();
@@ -855,6 +991,7 @@ impl<'a> Names<'a> {
             Some(Exported::Here(v)) => return Some((fi, *v)),
             Some(Exported::Named(v)) => return self.declaration(fi, *v, depth),
             Some(Exported::From(path, original)) => return self.exported(self.file(fi, path, original)?, original, depth),
+            Some(Exported::All(path)) => return self.whole(fi, path),
             None => {}
         }
         if let Some(d) = listed.top.get(name) {
@@ -916,8 +1053,19 @@ impl<'a> Names<'a> {
                 (!found.is_empty()).then(|| one.map(|(_, i)| *i))
             };
             // What its `package.json` says, or else the usual places. Two of them are no answer.
+            let entries = p.entries(inside);
+            if let Some(found) = one_of(&entries) {
+                return found;
+            }
+            // `dist/main.js` is built from `src/main.ts`.
+            let built =
+                |e: &String| e.rsplit('/').next().filter(|n| *n != "index").map(|n| [format!("{}{n}", p.folder), format!("{}src/{n}", p.folder)]);
+            let sources: Vec<String> = entries.iter().filter_map(built).flatten().collect();
+            if inside.is_empty() && !sources.is_empty() {
+                return one_of(&sources).flatten();
+            }
             let usual = [format!("{}{inside}", p.folder), format!("{}src/{inside}", p.folder)].map(|s| s.trim_end_matches('/').to_string());
-            if let Some(found) = one_of(&p.entries(inside)).or_else(|| one_of(&usual)) {
+            if let Some(found) = one_of(&usual) {
                 return found;
             }
         } else if self.installed.contains(&package) || !(alias || path.contains('/')) {
@@ -934,7 +1082,7 @@ impl<'a> Names<'a> {
             for (i, f) in self.files.iter().enumerate() {
                 let stem = ENDS.iter().find_map(|x| f.rel.strip_suffix(x)).unwrap_or("");
                 let ends = stem == end || stem.strip_suffix(end).is_some_and(|s| s.ends_with('/'));
-                let exports = || name == "default" || f.text.contains(name) || f.text.contains("export *");
+                let exports = || matches!(name, "default" | "*") || f.text.contains(name) || f.text.contains("export *");
                 if !ends || !exports() || !f.rel.starts_with(within) || (local.is_none() && self.package(i) != within) {
                     continue;
                 }
@@ -1181,10 +1329,11 @@ impl<'a> Names<'a> {
             .collect()
     }
 
-    fn find_injected(&self, name: &str) -> Vec<((usize, usize), At<'a>, bool)> {
-        let called = self.called.get_or_init(|| {
+    /// The calls of a method on something, by the method's name.
+    fn method_calls(&self) -> &HashMap<&'a str, Vec<At<'a>>> {
+        self.called.get_or_init(|| {
             let mut out: HashMap<&str, Vec<At>> = HashMap::new();
-            for (fi, file) in self.files.iter().enumerate().filter(|(_, f)| f.rel.ends_with(".ts")) {
+            for (fi, file) in self.files.iter().enumerate() {
                 walk(file.tree_root(), &mut |n| {
                     if n.kind() == "call_expression"
                         && let Some(f) = callee(n).filter(|f| f.kind() == "member_expression")
@@ -1195,10 +1344,13 @@ impl<'a> Names<'a> {
                 });
             }
             out
-        });
+        })
+    }
+
+    fn find_injected(&self, name: &str) -> Vec<((usize, usize), At<'a>, bool)> {
         let before = self.guessed.get();
         let mut out = Vec::new();
-        for &(fi, call) in called.get(name).into_iter().flatten() {
+        for &(fi, call) in self.method_calls().get(name).into_iter().flatten().filter(|(fi, _)| self.files[*fi].rel.ends_with(".ts")) {
             self.guessed.set(false);
             let object = callee(call).and_then(|f| f.child_by_field_name("object"));
             let object = object.filter(|o| matches!(o.kind(), "member_expression" | "identifier"));
