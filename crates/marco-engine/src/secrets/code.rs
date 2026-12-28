@@ -41,7 +41,8 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80
 }
 
-/// Does a name hold texts to show, `errors.password = "Required"`?
+/// Does a name hold texts to show, `errors.password = "Too short"`? A message may
+/// also be data with a secret, so only sentences are taken for one.
 fn is_label(name: &str) -> bool {
     let name = plain(name);
     ["error", "message", "label", "placeholder"].iter().any(|w| name.trim_end_matches('s').ends_with(w))
@@ -82,8 +83,9 @@ struct Frame<'a> {
     one: bool,
     /// All but the first are: `basicAuth("user", "x")`.
     pair: bool,
-    /// The values are texts to show, whatever their names are.
+    /// The values may be texts to show, whatever their names are, and this one may.
     labels: bool,
+    label: bool,
     /// Only a text that stands alone is: `apiKey={"x"}`.
     lone: bool,
     /// Names and values take turns: `set("password", "x")`.
@@ -116,7 +118,7 @@ struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn value(&mut self, assigned: bool) {
-        (self.assigned, self.compared, self.typed) = (assigned, None, false);
+        (self.assigned, self.compared, self.typed, self.label) = (assigned, None, false, false);
     }
 
     /// Is the value at `position` one of a secret column?
@@ -208,7 +210,7 @@ impl<'a> Frame<'a> {
             open: "(",
             all,
             one: takes && ["set", "with", "add", "use"].iter().any(|w| name.starts_with(w)),
-            pair: name.contains("basicauth") || name == "auth" || (name == "basic" && of == "credentials"),
+            pair: name.contains("basicauth") || (name == "auth" && !of.is_empty()) || (name == "basic" && of == "credentials"),
             assigned: all || (self.hides() && (same || any(&DEFAULT) || HASH.iter().any(|w| name.starts_with(w)))),
             same,
             gets: any(&GETS),
@@ -255,7 +257,7 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                 rest.strip_prefix("/*").map(|inside| inside.find("*/").map_or(rest.len(), |e| e + 4))
             };
             if let Some(end) = end {
-                in_text(&rest[..end], at + i, found);
+                schemes(&rest[..end], at + i, found);
                 scan(&rest[..end], at + i, depth + 1, false, found);
                 i += end;
                 continue;
@@ -277,7 +279,7 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
             f.text = start..end;
             f.first.get_or_insert(content);
             // SQL's `PASSWORD 'x'`.
-            if prev == Prev::Name && ["password", "identified"].iter().any(|w| f.last.eq_ignore_ascii_case(w)) {
+            if c == b'\'' && prev == Prev::Name && ["password", "identified"].iter().any(|w| f.last.eq_ignore_ascii_case(w)) {
                 f.value(true);
             }
             f.last = content;
@@ -286,7 +288,8 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                 continue;
             }
             let hides = if f.lone { text[i..].trim_start().starts_with('}') } else { f.hides() };
-            if hides {
+            let shown = (f.labels || f.label) && content.contains(' ') && scheme(content) == 0;
+            if hides && !shown {
                 give(content, at + start, depth, found);
             } else if depth < DEPTH {
                 in_text(content, at + start, found);
@@ -347,6 +350,13 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                         true
                     }
                     "by" | "BY" if f.last.eq_ignore_ascii_case("identified") => continue,
+                    // `IDENTIFIED WITH plugin BY 'x'`
+                    "with" | "WITH" if f.last.eq_ignore_ascii_case("identified") => continue,
+                    "by" | "BY" if f.prior.eq_ignore_ascii_case("identified") => {
+                        f.last = f.prior;
+                        continue;
+                    }
+
                     // Kotlin's pairs.
                     "to" if prev == Prev::Text => {
                         f.value(key(f.last));
@@ -437,11 +447,11 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                     frames.push(Frame::default());
                 }
                 let f = frames.last_mut().expect("a frame");
-                if sign == "]" && was == Prev::Start && !closed.index {
+                if sign == "]" && !closed.index && (was == Prev::Start || b.get(i).is_some_and(|c| is_word(*c))) {
                     // The start of a type: `[]byte("x")`, `[]const u8`.
                     continue;
                 }
-                if !f.values {
+                if !f.values && !f.row {
                     f.columns = closed.names;
                 }
                 f.last = match closed.first {
@@ -479,14 +489,15 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
             "=" | ":=" | "+=" | "||=" | "??=" => {
                 let a_type = f.last.starts_with(char::is_uppercase) || ["str", "string", "null", "undefined", "any", "u8"].contains(&f.last);
                 let default = matches!(plain(f.last).as_str(), "default" | "defaultvalue" | "fallback") && f.setting();
-                f.value((f.typed && a_type) || default || (secret(f.last) && !f.labels && !is_label(f.of)));
+                f.value((f.typed && a_type) || default || secret(f.last));
+                f.label = is_label(f.of);
             }
             ":" if f.ternaries > 0 => {
                 f.ternaries -= 1;
                 f.or_else(was);
             }
             ":" | "?:" => {
-                let named = !f.labels && if was == Prev::Text { key(f.last) } else { secret(f.last) };
+                let named = if was == Prev::Text { key(f.last) } else { secret(f.last) };
                 f.value(named || (sign == "?:" && f.assigned));
                 f.typed = named;
             }
@@ -545,8 +556,27 @@ fn give(text: &str, at: usize, depth: usize, found: &mut Vec<Range<usize>>) {
     let from = scheme(text);
     let value = &text[from..];
     // What a type, a default or a check may be.
-    const NONE: [&str; 14] =
-        ["string", "str", "text", "uuid", "number", "boolean", "undefined", "null", "none", "true", "false", "required", "optional", "hidden"];
+    const NONE: [&str; 19] = [
+        "string",
+        "str",
+        "text",
+        "uuid",
+        "number",
+        "boolean",
+        "undefined",
+        "null",
+        "none",
+        "true",
+        "false",
+        "required",
+        "optional",
+        "hidden",
+        "sha1",
+        "sha256",
+        "sha512",
+        "md5",
+        "bcrypt",
+    ];
     if filled_in(value.trim()) || !value.contains(char::is_alphanumeric) || NONE.iter().any(|w| value.eq_ignore_ascii_case(w)) {
         return;
     }
@@ -644,6 +674,11 @@ fn in_text(text: &str, at: usize, found: &mut Vec<Range<usize>>) {
             give(&value[..end], at + start, DEPTH, found);
         }
     }
+    schemes(text, at, found);
+}
+
+/// What follows the scheme of an `Authorization` header, wherever it is.
+fn schemes(text: &str, at: usize, found: &mut Vec<Range<usize>>) {
     let mut start = 0;
     for word in text.split_inclusive(char::is_whitespace) {
         let value = &text[start + word.len()..];
@@ -769,6 +804,15 @@ mod tests {
             "{ /* users' login */ name: 'shown', password: 'LEAK' }",
             "f(\n  # the users' \"own\n  password='LEAK', name='shown')",
             "// password: \"LEAK\"\nx",
+            "const authMessage = { type: \"shown\", token: \"LEAK\" }",
+            "axios.post(url, { message: { password: \"LEAK\" } })",
+            "msg := &LoginMessage{User: \"shown\", Password: \"LEAK\"}",
+            "errors.token = \"Bearer LEAK\"",
+            "INSERT INTO users (id, email, password) VALUES (gen_random_uuid(), lower('shown'), 'LEAK')",
+            "db.query(\"INSERT INTO users (id, password) VALUES (uuid(), 'LEAK'), (uuid(), 'LEAK')\")",
+            "ALTER USER a IDENTIFIED WITH mysql_native_password BY 'LEAK'",
+            "const password: [:0]const u8 = \"LEAK\";",
+            "var password: [32]u8 = \"LEAK\".*;",
             // Cut, or with a stray quote before it.
             "login({ password: \"LEAK LEAK",
             "// don't\nlogin({ password: \"LEAK\" })",
@@ -823,6 +867,11 @@ mod tests {
             "fn f<'a>(token: &'a str, state: &'a str) { g(\"open\") }",
             "TOKEN_URL = \"https://a.example.com/token\"",
             "maxTokens: \"100\"",
+            "Password string `gorm:\"column:password\" json:\"-\"`",
+            "half = n // 2; connect(host, password=pw)",
+            "// password=hashPassword(input)",
+            "auth(\"jwt\", \"session\")",
+            "token = hash(\"sha256\")",
             "password = System.getenv().getOrDefault(\"DB_PASSWORD\", other)",
             "errors.password = \"Too short\"",
             "{ errors: { password: \"Too short\" } }",
@@ -857,6 +906,14 @@ mod tests {
             ),
         ] {
             assert_eq!(hide_in_code(&code), want);
+        }
+        let line = "a1B2".repeat(16);
+        for key in [
+            format!("f(\"-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\n\\n{line}\")"),
+            format!("f(b\"-----BEGIN PRIVATE KEY-----\\n\" b\"{line}\")"),
+            format!("f(\"\"\"-----BEGIN PRIVATE KEY-----\n    |{line}\"\"\")"),
+        ] {
+            assert!(!hide_in_code(&key).contains(&line), "{key}");
         }
         // Only the marks of a key, or a key that is filled in.
         let marks = "a(\"-----BEGIN RSA PRIVATE KEY-----\") || a(\"-----BEGIN PRIVATE KEY-----\") ? k : `-----BEGIN PRIVATE KEY-----\\n${k}\\n-----END PRIVATE KEY-----`";

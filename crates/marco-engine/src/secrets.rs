@@ -181,7 +181,11 @@ fn known(text: &str, found: &mut Vec<Range<usize>>) {
         // `x.startsWith("-----BEGIN PRIVATE KEY-----")` has no key.
         let key: String = text[body..].chars().take(64).collect::<String>().replace("\\r", " ").replace("\\n", " ");
         let key = key.trim_start_matches(|c: char| c.is_whitespace() || "\"'`+,\\".contains(c));
-        if key.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/')).count() < 16 {
+        let base64 = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/');
+        let starts = key.chars().take_while(|c| base64(*c)).count() >= 16;
+        // A line of a key may come after headers or signs of the code. No name is that long.
+        let until = text[body..].find("-----").map_or(text.len(), |e| body + e);
+        if !starts && !text[body..until].split(|c| !base64(c)).any(|w| w.len() >= 40) {
             continue;
         }
         done = text[body..].find("-----END ").map_or(text.len(), |e| body + e);
