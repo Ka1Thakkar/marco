@@ -7966,3 +7966,206 @@ fn a_guessed_path_stays_a_guess_when_it_is_read_again() {
     ];
     assert_eq!(calls_of(&files, &[]), ["a GET /u medium", "b GET /u medium"]);
 }
+
+#[test]
+fn an_axios_client_of_another_file_is_followed() {
+    let client = r#"
+import axios, { create } from "axios";
+import { API } from "./config";
+const settings = { baseURL: `${API}/settings`, method: "put" };
+const instance = axios.create({ baseURL: API, timeout: 1000 });
+export const users = axios.create({ baseURL: "/users" });
+export const plain = axios.create();
+export const set = axios.create(settings);
+export const clients = { books: axios.create({ baseURL: "/books" }) };
+export { users as people };
+export default instance;
+"#;
+    let calls = r#"
+import http, { users, people, plain, set, clients } from "./client";
+import * as all from "./client";
+import made from "./made";
+import { again } from "./barrel";
+export function a() { return http.get("/a"); }
+export function b(id: string) { return users.delete(`/${id}`); }
+export function c() { return people.post("c", {}); }
+export function d() { return plain.get("/d"); }
+export function e() { return set("/e"); }
+export function f() { return clients.books.get("/f"); }
+export function g() { return all.users.get("/g"); }
+export function h() { return made.request({ url: "/h", method: "patch" }); }
+export function i() { return again.get("https://other.test/i"); }
+export function j() { return set({ url: "/j" }); }
+export function k(users: Map<string, string>) { return users.get("/k"); }
+export function l() { return users.get(""); }
+"#;
+    let files = [
+        ("client.ts", client),
+        ("config.ts", "export const API = '/api';\n"),
+        ("made.ts", "import axios from 'axios';\nexport default axios.create({ baseURL: '/made' });\n"),
+        ("barrel.ts", "export { users as again } from './client';\n"),
+        ("calls.ts", calls),
+    ];
+    let expected = [
+        "a GET /api/a high",
+        "b DELETE /users/{id} medium",
+        "c POST /users/c high",
+        "d GET /d high",
+        "e PUT /api/settings/e high",
+        "f GET /books/f high",
+        "g GET /users/g high",
+        "h PATCH /made/h high",
+        "i GET https://other.test/i high",
+        "j PUT /api/settings/j high",
+        "l GET /users high",
+    ];
+    assert_eq!(calls_of(&files, &["axios"]), expected);
+}
+
+#[test]
+fn an_axios_client_with_unknown_settings_has_an_unknown_base() {
+    let client = r#"
+import axios from "axios";
+import { more } from "./elsewhere";
+export const a = axios.create({ baseURL: "/a" });
+export const b = axios.create(more());
+export const c = axios.create({ ...more() });
+export const d = axios.create({ baseURL: window.config.url });
+export let e = axios.create({ baseURL: "/e" });
+export const f = axios.create();
+export const g = { get: (path: string) => path };
+"#;
+    let boot = "import { a, f } from './client';\nexport function boot(u: string) { a.defaults.baseURL = u; f.defaults.baseURL = u; }\n";
+    let calls = r#"
+import { a, b, c, d, e, f, g } from "./client";
+import http from "./http";
+export function fa() { return a.get("/x"); }
+export function fb() { return b.get("/x"); }
+export function fc() { return c.get("/x"); }
+export function fd(origin: any) { return d.get(`${origin()}/x`); }
+export function fe() { return e.get("/x"); }
+export function ff() { return f.get("/x"); }
+export function fg() { return g.get("/x"); }
+export function fh() { return http.get("/x"); }
+"#;
+    let http = "import axios from 'axios';\naxios.defaults.baseURL = '/api';\nexport default axios;\n";
+    let expected =
+        ["fa GET {?}/x medium", "fb GET {?}/x medium", "fc GET {?}/x medium", "fd GET {?}/x medium", "ff GET {?}/x medium", "fh GET {?}/x medium"];
+    assert_eq!(calls_of(&[("client.ts", client), ("boot.ts", boot), ("http.ts", http), ("calls.ts", calls)], &["axios"]), expected);
+}
+
+#[test]
+fn a_call_by_an_imported_client_links_to_its_route() {
+    let files = [
+        ("server.ts", "import express from 'express';\nconst app = express();\napp.get('/api/books/:id', (req, res) => res.json({}));\n"),
+        ("src/http.ts", "import axios from 'axios';\nexport const http = axios.create({ baseURL: '/api' });\n"),
+        ("src/books.ts", "import { http } from '@/http';\nexport function load(id: string) { return http.get(`/books/${id}`); }\n"),
+    ];
+    let g = index_sources(&files, &["express", "axios"]).unwrap();
+    let e = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap();
+    assert_eq!(e.to, "endpoint:http:GET /api/books/:id");
+}
+
+#[test]
+fn an_axios_client_changed_through_another_name_has_an_unknown_base() {
+    let client = r#"
+import axios from "axios";
+export const a = axios.create({ baseURL: "/a" });
+export const b = axios.create({ baseURL: "/b" });
+export const c = axios.create({ baseURL: "/c" });
+export const d = axios.create({ baseURL: "/d" });
+const settings = { baseURL: "/e" };
+settings.baseURL = "/other";
+export const e = axios.create(settings);
+export const kept = axios.create({ baseURL: "/kept" });
+kept.defaults.timeout = 1000;
+"#;
+    let boot = r#"
+import { a, b, c, d } from "./client";
+function rebase(client: any, url: string) { client.defaults.baseURL = url; }
+export function boot(url: string) {
+  Object.assign(a.defaults, { baseURL: url });
+  const set = b.defaults;
+  set.baseURL = url;
+  const { defaults } = c;
+  defaults.baseURL = url;
+  rebase(d, url);
+}
+"#;
+    let calls = r#"
+import { a, b, c, d, e, kept } from "./client";
+export function fa() { return a.get("/x"); }
+export function fb() { return b.get("/x"); }
+export function fc() { return c.get("/x"); }
+export function fd() { return d.get("/x"); }
+export function fe() { return e.get("/x"); }
+export function fk() { return kept.get("/x"); }
+"#;
+    let unknown = |name: &str| format!("{name} GET {{?}}/x medium");
+    let expected = [unknown("fa"), unknown("fb"), unknown("fc"), unknown("fd"), unknown("fe"), "fk GET /kept/x high".into()];
+    assert_eq!(calls_of(&[("client.ts", client), ("boot.ts", boot), ("calls.ts", calls)], &["axios"]), expected);
+}
+
+#[test]
+fn what_is_set_for_axios_itself_holds_for_its_clients() {
+    let calls = |setup: &str| {
+        let files = [
+            ("setup.ts", setup),
+            (
+                "client.ts",
+                "import axios from 'axios';\nexport const bare = axios.create({ timeout: 1 });\nexport const own = axios.create({ baseURL: '/own' });\n",
+            ),
+            ("http.ts", "import axios from 'axios';\nexport default axios;\n"),
+            ("barrel.ts", "export { default as http } from './http';\n"),
+            (
+                "calls.ts",
+                r#"
+import { bare, own } from "./client";
+import { http } from "./barrel";
+export function a() { return bare.get("/x"); }
+export function b() { return own.get("/x"); }
+export function c() { return http.get("/x"); }
+"#,
+            ),
+        ];
+        calls_of(&files, &["axios"])
+    };
+    let known = ["a GET /x high", "b GET /own/x high", "c GET /x high"];
+    let unknown = ["a GET {?}/x medium", "b GET /own/x high", "c GET {?}/x medium"];
+    assert_eq!(calls("import axios from 'axios';\naxios.defaults.timeout = 5;\n"), known);
+    assert_eq!(calls("import axios from 'axios';\naxios.defaults.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import axios from 'axios';\nconst d = axios.defaults;\nd.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import axios from 'axios';\nconst { defaults: d } = axios;\nd.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import http from './http';\nhttp.defaults.baseURL = window.url;\n"), unknown);
+}
+
+#[test]
+fn only_the_settings_that_change_are_unknown() {
+    let code = r#"
+import axios, { AxiosInstance } from "axios";
+import { more } from "./elsewhere";
+const a = axios.create({ baseURL: "/a" });
+Object.assign(a.defaults, { timeout: 5 });
+const b = axios.create({ baseURL: "/b" });
+Object.assign(b.defaults, more());
+const c = axios.create({ baseURL: "/c" });
+c.defaults.method = "post";
+const d = axios.create({ ...more(), baseURL: "/d" });
+export function fa() { return a.get("/x"); }
+export function fb() { return b.get("/x"); }
+export function fc() { return c.request({ url: "/x" }); }
+export function fd() { return d({ url: "/x" }); }
+export function fe(config: any) { return a(config); }
+export function ff() { return a("/x", { method: "patch" }); }
+export async function fg() { const { default: axios } = await import("axios"); return axios.get("/x"); }
+export function fh({ axios }: any) { return axios.get("/x"); }
+"#;
+    let expected =
+        ["fa GET /a/x high", "fb GET {?}/x medium", "fc {?} /c/x low", "fd {?} /d/x low", "fe {?} {?} low", "ff PATCH /a/x high", "fg GET /x high"];
+    assert_eq!(calls_of(&[("a.ts", code)], &["axios"]), expected);
+    let cast = [
+        ("client.ts", "import axios from 'axios';\nexport default axios.create({ baseURL: '/api' }) as AxiosInstance;\n"),
+        ("calls.ts", "import http from './client';\nexport function a() { return http.get('/x'); }\n"),
+    ];
+    assert_eq!(calls_of(&cast, &["axios"]), ["a GET /api/x high"]);
+}

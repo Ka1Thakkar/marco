@@ -847,7 +847,24 @@ The URLs of `fetch` and axios are now read with the same names as Angular's: con
 
 The other goldens and the dataset applications are identical. The new links of terrakube and trigger were checked against the code. The rules were written while reading these repositories, so this is not an independent measurement.
 
-Not followed: an axios client that is imported from another file, `require`, and the `paths` of `tsconfig.json`.
+Not followed: `require` and the `paths` of `tsconfig.json`. An axios client that is imported from another file was not either; see below.
+
+### Axios clients of other files, 2026-12-28
+
+`import http from "@/http"; http.get("/books")` is now a request when the other file makes the client with `axios.create`. Before, only a client of the same file was known.
+
+* **What is followed.** Named and default exports, re-exports, `import * as`, and a client in an object (`clients.books`). The `baseURL` and `method` of the client are read in its own file.
+* **What stays unknown.** The base or the method is `{?}` when the settings are not all known, or when something sets `client.defaults.baseURL` later, also through another name. What is set for `axios.defaults` in the same package holds for the clients without a base of their own. All of this also holds for a client of the same file, which was read as having no base before.
+* **Calls of the client itself.** `api("/books", { method: "post" })` is read like `api.post("/books")`.
+* **A URL with a server of its own.** When the URL starts with something unknown and so does the base, only the URL is shown: axios does not put the base in front of a full URL.
+
+| Repository | What changed |
+| --- | --- |
+| terrakube | 300 more calls are found, 53 to 353, and 30 more are linked, 4 to 34 |
+
+Most of the 300 have no route to link to: the server makes those routes from its data model (Elide), which is not read. The kinds of links that are new were checked against the code. The rules were written while reading terrakube, so this is not an independent measurement, and it is the only evaluation project that shares its axios clients this way.
+
+Not followed: a client kept in a class (`this.http = axios.create()`), one passed through a function (`withRetry(axios.create())`), and URLs changed by an interceptor.
 
 ## Baseline, 2026-12-08
 
