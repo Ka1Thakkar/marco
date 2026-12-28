@@ -409,7 +409,10 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 from,
                 to: endpoint,
                 locations: vec![location],
-                attrs: BTreeMap::from([("rawUrl".into(), json!(raw)), ("code".into(), json!(text(at, &file.text)))]),
+                attrs: BTreeMap::from([
+                    ("rawUrl".into(), json!(raw)),
+                    ("code".into(), json!(crate::secrets::code::hide_in_code(text(at, &file.text)))),
+                ]),
                 provenance,
             });
         }
