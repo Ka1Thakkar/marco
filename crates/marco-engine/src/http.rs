@@ -222,7 +222,7 @@ fn defaults<'a>(names: &Names<'a>, files: &'a [SourceFile], client: (usize, Opti
     let src = &files[at].text;
     let more = named_children(object).iter().any(|p| p.kind() == "spread_element");
     let base = match property(object, "baseURL", src) {
-        _ if names.rebased(client) => unknown(),
+        _ if names.rebased(client) || names.overwritten((at, object), "baseURL") => unknown(),
         Some(b) => Some(names.value(at, b)),
         None => more.then(|| "{?}".into()),
     };

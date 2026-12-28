@@ -145,6 +145,8 @@ pub(crate) struct Names<'a> {
     exported: RefCell<HashMap<(usize, &'a str), Guess<'a>>>,
     /// The axios clients that names stand for, by what declares the name.
     clients: RefCell<HashMap<(usize, usize, &'a str), FoundClient<'a>>>,
+    /// Whether some file may set the `defaults` of a client.
+    defaulted: OnceCell<bool>,
     /// The files asked for an export now, so files that export each other end.
     exporting: RefCell<HashSet<(usize, &'a str)>>,
     /// Whether only a query is added to a variable: (file, declaration).
@@ -179,6 +181,7 @@ impl<'a> Names<'a> {
             listed: RefCell::default(),
             exported: RefCell::default(),
             clients: RefCell::default(),
+            defaulted: OnceCell::new(),
             exporting: RefCell::default(),
             queried: RefCell::default(),
             called: OnceCell::new(),
@@ -604,6 +607,7 @@ impl<'a> Names<'a> {
                     file.map(|f| Place::new(f, self.files[f].tree_root())).into_iter().collect()
                 }
                 Some("inject") => objects(of(args(n).first().copied())),
+                _ if self.makes_axios(fi, n) => vec![Place::new(fi, n)],
                 _ => callee(n).and_then(|f| self.function(fi, f)).map(|(at, f)| self.given_back(at, f, depth)).unwrap_or_default(),
             },
             // `paths.api` for `import * as paths from "@/paths"`
@@ -938,6 +942,14 @@ impl<'a> Names<'a> {
             }
     }
 
+    /// Is a call `axios.create(..)`?
+    fn makes_axios(&self, fi: usize, call: Node<'a>) -> bool {
+        callee(call).filter(|f| f.kind() == "member_expression").is_some_and(|f| {
+            f.child_by_field_name("property").is_some_and(|p| text(p, self.src(fi)) == "create")
+                && f.child_by_field_name("object").is_some_and(|o| self.is_axios(fi, o))
+        })
+    }
+
     /// The axios client a name stands for, also one of another file.
     pub(crate) fn axios(&self, fi: usize, n: Node<'a>) -> Option<Client<'a>> {
         let n = unwrap_expr(n);
@@ -971,17 +983,12 @@ impl<'a> Names<'a> {
         if depth > MAX_HOPS {
             return None;
         }
-        let src = self.src(fi);
         let n = unwrap_expr(n);
         if self.is_axios(fi, n) {
             return Some((fi, None));
         }
         match n.kind() {
-            "call_expression" => {
-                let f = callee(n).filter(|f| f.kind() == "member_expression")?;
-                let creates = text(f.child_by_field_name("property")?, src) == "create" && self.is_axios(fi, f.child_by_field_name("object")?);
-                creates.then_some((fi, Some(n)))
-            }
+            "call_expression" => self.makes_axios(fi, n).then_some((fi, Some(n))),
             "identifier" | "shorthand_property_identifier" => {
                 if let Some((at, d)) = self.declaration(fi, n, 0) {
                     return match d.kind() {
@@ -1009,26 +1016,29 @@ impl<'a> Names<'a> {
 
     /// Is `client.defaults.baseURL` given a value somewhere?
     pub(crate) fn rebased(&self, client: Client<'a>) -> bool {
-        // All writes are only read when some file has one like this.
-        if !self.files.iter().any(|f| f.text.contains(".defaults")) {
+        // All writes are only read when some file may have one like this.
+        let sets = |f: &SourceFile| f.text.contains(".defaults") || (f.text.contains("defaults") && f.text.contains("baseURL"));
+        if !self.defaulted.get_or_init(|| self.files.iter().any(sets)) {
             return false;
         }
+        if let (at, Some(call)) = client {
+            return self.changed(&Place::new(at, call).with(&["defaults", "baseURL"]));
+        }
         let before = self.guessed.get();
-        let of = |fi: usize, n: Node<'a>| {
-            let same = |(at, call): Client<'a>| match (client.1, call) {
-                (Some(a), Some(b)) => client.0 == at && a.id() == b.id(),
-                (a, b) => a.is_none() && b.is_none(),
-            };
-            self.axios(fi, n).is_some_and(same)
-        };
+        let axios = |fi: usize, n: Node<'a>| matches!(self.axios(fi, n), Some((_, None)));
         let writes = |name: &str| self.writes().get(name).into_iter().flatten();
         let defaults = |&(fi, n): &At<'a>| {
             let n = unwrap_expr(n);
-            part(n, self.src(fi)) == Some("defaults") && n.child_by_field_name("object").is_some_and(|c| of(fi, c))
+            part(n, self.src(fi)) == Some("defaults") && n.child_by_field_name("object").is_some_and(|c| axios(fi, c))
         };
-        let found = writes("baseURL").chain(writes("*")).any(defaults) || writes("defaults").any(|&(fi, n)| of(fi, n));
+        let found = writes("baseURL").chain(writes("*")).any(defaults) || writes("defaults").any(|&(fi, n)| axios(fi, n));
         self.guessed.set(before);
         found
+    }
+
+    /// Is a member of an object, as it is written in the code, given another value somewhere?
+    pub(crate) fn overwritten(&self, (fi, object): At<'a>, name: &'a str) -> bool {
+        self.changed(&self.within(fi, object).with(&[name]))
     }
 
     /// The object an expression stands for, and its file.

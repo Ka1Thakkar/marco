@@ -8065,3 +8065,43 @@ fn a_call_by_an_imported_client_links_to_its_route() {
     let e = g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests).unwrap();
     assert_eq!(e.to, "endpoint:http:GET /api/books/:id");
 }
+
+#[test]
+fn an_axios_client_changed_through_another_name_has_an_unknown_base() {
+    let client = r#"
+import axios from "axios";
+export const a = axios.create({ baseURL: "/a" });
+export const b = axios.create({ baseURL: "/b" });
+export const c = axios.create({ baseURL: "/c" });
+export const d = axios.create({ baseURL: "/d" });
+const settings = { baseURL: "/e" };
+settings.baseURL = "/other";
+export const e = axios.create(settings);
+export const kept = axios.create({ baseURL: "/kept" });
+kept.defaults.timeout = 1000;
+"#;
+    let boot = r#"
+import { a, b, c, d } from "./client";
+function rebase(client: any, url: string) { client.defaults.baseURL = url; }
+export function boot(url: string) {
+  Object.assign(a.defaults, { baseURL: url });
+  const set = b.defaults;
+  set.baseURL = url;
+  const { defaults } = c;
+  defaults.baseURL = url;
+  rebase(d, url);
+}
+"#;
+    let calls = r#"
+import { a, b, c, d, e, kept } from "./client";
+export function fa() { return a.get("/x"); }
+export function fb() { return b.get("/x"); }
+export function fc() { return c.get("/x"); }
+export function fd() { return d.get("/x"); }
+export function fe() { return e.get("/x"); }
+export function fk() { return kept.get("/x"); }
+"#;
+    let unknown = |name: &str| format!("{name} GET {{?}}/x medium");
+    let expected = [unknown("fa"), unknown("fb"), unknown("fc"), unknown("fd"), unknown("fe"), "fk GET /kept/x high".into()];
+    assert_eq!(calls_of(&[("client.ts", client), ("boot.ts", boot), ("calls.ts", calls)], &["axios"]), expected);
+}
