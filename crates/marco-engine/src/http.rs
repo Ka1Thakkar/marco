@@ -5,62 +5,79 @@ use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind
 use serde_json::json;
 use tree_sitter::Node;
 
-use crate::angular::{Names, hidden, reassigned};
+use crate::angular::{Names, reassigned};
 use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
 use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
 
+/// What a scope declares by itself, each with its name: variables, functions,
+/// classes, parameters and imports, but not what a scope inside of it does.
+pub(crate) fn declared<'a>(scope: Node<'a>, src: &'a str, found: &mut dyn FnMut(&'a str, Node<'a>)) {
+    fn visit<'a>(n: Node<'a>, root: Node<'a>, src: &'a str, found: &mut dyn FnMut(&'a str, Node<'a>)) {
+        if n != root && (is_function(n) || matches!(n.kind(), "statement_block" | "class_declaration")) {
+            if let Some(name) = n.child_by_field_name("name") {
+                found(text(name, src), n);
+            }
+            return;
+        }
+        match n.kind() {
+            "variable_declarator" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    found(text(name, src), n);
+                }
+                return;
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(name) = n.child_by_field_name("pattern") {
+                    found(text(name, src), n);
+                }
+            }
+            "identifier" if n.parent().is_some_and(|p| p.kind() == "formal_parameters") => found(text(n, src), n),
+            "import_statement" => {
+                for c in named_children(n).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children) {
+                    match c.kind() {
+                        "identifier" => found(text(c, src), n),
+                        "namespace_import" => named_children(c).last().iter().for_each(|i| found(text(**i, src), n)),
+                        "named_imports" => {
+                            for i in named_children(c) {
+                                if let Some(name) = i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")) {
+                                    found(text(name, src), n);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in named_children(n) {
+            visit(c, root, src, found);
+        }
+    }
+    visit(scope, scope, src, found);
+}
+
+/// Does a node have names of its own?
+pub(crate) fn is_scope(n: Node) -> bool {
+    matches!(n.kind(), "program" | "statement_block") || is_function(n)
+}
+
 /// Find the nearest lexical binding, including parameters that shadow constants.
-pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &'a str) -> Option<Node<'a>> {
     let mut scope = at.parent();
     while let Some(s) = scope {
-        if matches!(s.kind(), "program" | "statement_block") || is_function(s) {
+        if is_scope(s) {
             if is_function(s) && s.child_by_field_name("parameter").is_some_and(|p| text(p, src) == name) {
                 return Some(s);
             }
             let mut found = None;
-            fn visit<'a>(n: Node<'a>, root: Node<'a>, name: &str, src: &str, found: &mut Option<Node<'a>>) {
-                if n != root && (is_function(n) || matches!(n.kind(), "statement_block" | "class_declaration")) {
-                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
-                        *found = Some(n);
-                    }
-                    return;
+            declared(s, src, &mut |n, d| {
+                if n == name {
+                    found = Some(d);
                 }
-                if n.kind() == "variable_declarator" {
-                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
-                        *found = Some(n);
-                    }
-                    return;
-                }
-                if matches!(n.kind(), "required_parameter" | "optional_parameter")
-                    && n.child_by_field_name("pattern").is_some_and(|v| text(v, src) == name)
-                {
-                    *found = Some(n);
-                    return;
-                }
-                if n.kind() == "identifier" && text(n, src) == name && n.parent().is_some_and(|p| p.kind() == "formal_parameters") {
-                    *found = Some(n);
-                    return;
-                }
-                if n.kind() == "import_statement"
-                    && named_children(n).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children).any(|c| match c.kind() {
-                        "identifier" => text(c, src) == name,
-                        "namespace_import" => named_children(c).last().is_some_and(|i| text(*i, src) == name),
-                        "named_imports" => named_children(c)
-                            .iter()
-                            .any(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")).is_some_and(|v| text(v, src) == name)),
-                        _ => false,
-                    })
-                {
-                    *found = Some(n);
-                    return;
-                }
-                for c in named_children(n) {
-                    visit(c, root, name, src, found);
-                }
-            }
-            visit(s, s, name, src, &mut found);
+            });
             if found.is_some() {
                 return found;
             }
@@ -70,18 +87,21 @@ pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a
     None
 }
 
-fn constant<'a>(n: Node<'a>, src: &str) -> Option<Node<'a>> {
+fn constant<'a>(n: Node<'a>, src: &'a str) -> Option<Node<'a>> {
     if !matches!(n.kind(), "identifier" | "shorthand_property_identifier") {
         return None;
     }
-    let b = binding(n, text(n, src), src)?;
+    constant_at(binding(n, text(n, src), src)?, src)
+}
+
+fn constant_at<'a>(b: Node<'a>, src: &str) -> Option<Node<'a>> {
     if b.kind() != "variable_declarator" || !b.parent().is_some_and(|p| text(p, src).starts_with("const ")) {
         return None;
     }
     b.child_by_field_name("value")
 }
 
-fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> {
+fn resolve_object<'a>(n: Node<'a>, src: &'a str, depth: usize) -> Option<Node<'a>> {
     if depth > 16 {
         return None;
     }
@@ -89,7 +109,7 @@ fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> 
     if n.kind() == "object" { Some(n) } else { resolve_object(constant(n, src)?, src, depth + 1) }
 }
 
-pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &'a str) -> Option<Node<'a>> {
     let obj = resolve_object(n, src, 0)?;
     let mut value = None;
     for p in named_children(obj) {
@@ -135,8 +155,13 @@ pub(crate) fn value_in<'a>(n: Node<'a>, src: &'a str, depth: usize, bound: &Hash
         "number" => text(n, src).to_string(),
         "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
             Some(v) => v.clone(),
-            None if names.is_some() && hidden(n, src) => "{?}".into(),
-            None => constant(n, src).map(|v| value_in(v, src, depth + 1, &HashMap::new(), names)).unwrap_or_else(elsewhere),
+            None if names.is_some_and(|(names, fi)| names.hidden(fi, n)) => "{?}".into(),
+            None => match names {
+                Some((names, fi)) => names.binding(fi, n, text(n, src)).and_then(|b| constant_at(b, src)),
+                None => constant(n, src),
+            }
+            .map(|v| value_in(v, src, depth + 1, &HashMap::new(), names))
+            .unwrap_or_else(elsewhere),
         },
         "template_string" => {
             let mut out = String::new();
@@ -203,7 +228,7 @@ fn axios_root(n: Node<'_>, src: &str) -> bool {
 }
 
 /// A client is axios itself, or a const initialized by axios.create(config).
-fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
+fn client<'a>(n: Node<'a>, src: &'a str) -> Option<Option<Node<'a>>> {
     if axios_root(n, src) {
         return Some(None);
     }
@@ -218,13 +243,12 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
     Some(args(init).first().copied())
 }
 
-/// The folders of Next.js apps served under a `basePath`, and that path. Their code
-/// writes it in front of their own routes.
-fn base_paths<'a>(files: &'a [SourceFile], names: &Names<'a>) -> Vec<(&'a str, String)> {
+/// The config files of Next.js apps served under a `basePath`, and that path. The code
+/// of an app writes it in front of the app's own routes.
+fn base_paths<'a>(files: &'a [SourceFile], names: &Names<'a>) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (fi, file) in files.iter().enumerate() {
-        let (dir, name) = file.rel.rfind('/').map_or(("", file.rel.as_str()), |i| file.rel.split_at(i + 1));
-        if !name.starts_with("next.config.") {
+        if !file.rel.rsplit('/').next().is_some_and(|name| name.starts_with("next.config.")) {
             continue;
         }
         walk(file.tree_root(), &mut |n| {
@@ -233,18 +257,25 @@ fn base_paths<'a>(files: &'a [SourceFile], names: &Names<'a>) -> Vec<(&'a str, S
                 "shorthand_property_identifier" if text(n, &file.text) == "basePath" => Some(n),
                 _ => None,
             };
-            let path = set.map(|v| names.value(fi, v)).unwrap_or_default();
+            // One of the config itself, not `env: { basePath }` in it.
+            let inner = n.parent().and_then(|o| o.parent()).is_some_and(|p| matches!(p.kind(), "pair" | "array"));
+            let path = set.filter(|_| !inner).map(|v| names.value(fi, v)).unwrap_or_default();
             if path.len() > 1 && path.starts_with('/') && !path.contains('{') {
-                out.push((dir, path));
+                out.push((fi, path));
             }
         });
     }
-    // The nearest folder first.
-    out.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.len()));
     out
 }
 
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex, packages: &BTreeSet<String>) {
+pub(crate) fn append(
+    graph: &mut Graph,
+    files: &[SourceFile],
+    facts: &Facts,
+    calls: &CallIndex,
+    installed: &BTreeSet<String>,
+    packages: &[(String, String)],
+) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.
     let candidates: Vec<BTreeSet<String>> = files
@@ -272,7 +303,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             names
         })
         .collect();
-    let shared = Names::new(files, calls, packages);
+    let shared = Names::new(files, calls, installed, packages);
     let base_paths = base_paths(files, &shared);
     for (fi, range, library) in &facts.http {
         let file = &files[*fi];
@@ -288,7 +319,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         let mut angular = false;
         shared.take_guessed();
         let (url, method, config) = if library == "fetch" {
-            if binding(f, "fetch", src).is_some() {
+            if shared.binding(*fi, f, "fetch").is_some() {
                 continue;
             }
             let config = arguments.get(1).copied();
@@ -399,10 +430,13 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
             }
             let file = &files[site];
-            if let Some((_, path)) = base_paths.iter().find(|(dir, _)| file.rel.starts_with(dir))
+            if let Some((_, path)) = base_paths.iter().find(|(config, _)| shared.in_app(*config, site))
                 && let Some(rest) = url.strip_prefix(path.as_str()).filter(|r| r.is_empty() || r.starts_with(['/', '?', '{']))
             {
                 url = format!("{{basePath}}{rest}");
+            }
+            if !url.is_empty() && url.replace("{?}", "").is_empty() {
+                url = "{?}".into();
             }
             let confidence = if url == "{?}" || method == "{?}" {
                 Confidence::Low

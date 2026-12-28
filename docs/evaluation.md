@@ -834,8 +834,8 @@ Not read: interceptors that add a prefix to the URL, `httpResource`, and a URL c
 
 The URLs of `fetch` and axios are now read with the same names as Angular's: constants, objects of constants, enums, default exports and short functions of other files, through imports, `import * as`, re-exports and aliases. Before, only names of the same file were known.
 
-* **What stays unknown.** A name that is given another value (also `page++`), one of an npm package, and one a parameter or local hides. A file found through an alias (`@/config`) is a guess, so the call is medium at most.
-* **Next.js.** Code writes the `basePath` of `next.config` in front of the app's own routes, which do not have it. It is shown as `{basePath}`, so those calls still find their route.
+* **What stays unknown.** A name that is given another value (also `page++`), a field of an object that any file changes, one of an npm package, and one a parameter or local hides. A file found through an alias (`@/config`) is a guess, so the call is medium at most, and it has to be in the same package. The project's own packages are followed by their name.
+* **Next.js.** Code writes the `basePath` of `next.config` in front of the app's own routes, which do not have it. It counts only for the files of that app. It is shown as `{basePath}`, so those calls still find their route.
 * **Wrappers.** A caller of a wrapper that passes a partly known value only gets a request of its own when that shows in the URL.
 
 | Repository | What changed |

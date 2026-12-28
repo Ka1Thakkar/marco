@@ -7689,3 +7689,132 @@ export function two() { return list("two"); }
     // A caller that passes a known text is shown, though the URL does not tell it.
     assert_eq!(found, ["pages GET /api/all?page={page}", "send GET /api/{?}", "two GET /list?name={?}"]);
 }
+
+/// Each request as `function METHOD url confidence`.
+fn calls_of(files: &[(&str, &str)], npm: &[&str]) -> Vec<String> {
+    let g = index_sources(files, npm).unwrap();
+    let requests = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests);
+    let mut found: Vec<String> = requests
+        .map(|e| {
+            let from = e.from.rsplit([':', '.']).next().unwrap();
+            let url = e.to.strip_prefix("endpoint:http:").unwrap_or(&e.to);
+            format!("{from} {url} {}", format!("{:?}", e.provenance.confidence).to_lowercase())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn an_object_that_is_changed_somewhere_is_not_stated() {
+    let config = r#"
+export const a = { url: "/first", deep: { url: "/first" } };
+export const b = { url: "/first" };
+export const c = { url: "/first" };
+export const d = { url: "/first", set(u: string) { this.url = u; } };
+export const e = { url: "/first" };
+export const f = { url: "/first", other: "/other" };
+export const g = { deep: { url: "/first" } };
+const h = { url: "/first" };
+export default h;
+export const same = { url: "/same" };
+class Api { base = "/v1"; users() { return fetch(this.base + "/users"); } }
+class Fixed { base = "/v1"; items() { return fetch(this.base + "/items"); } }
+export const api = new Api();
+export const fixed = new Fixed();
+"#;
+    let boot = r#"
+import h, { a, b as renamed, c, e, f, api } from "./config";
+import * as all from "./config";
+export async function boot(u: string, r: any, k: string) {
+  a.url = u; renamed.url = u; Object.assign(c, await r.json()); e[k] = u; f.url = u; all.g.deep = r; h.url = u; api.base = u;
+  const same = { url: "" }; same.url = u;
+}
+"#;
+    let calls = r#"
+import h, { a, b, c, d, e, f, g, same } from "./config";
+export function fa() { fetch(`${a.url}/x`); }
+export function fa2() { fetch(`${a.deep.url}/x`); }
+export function fb() { fetch(`${b.url}/x`); }
+export function fc() { fetch(`${c.url}/x`); }
+export function fd() { fetch(`${d.url}/x`); }
+export function fe() { fetch(`${e.url}/x`); }
+export function ff() { fetch(`${f.url}${f.other}`); }
+export function fg() { fetch(`${g.deep.url}/x`); }
+export function fh() { fetch(`${h.url}/x`); }
+export function fs() { fetch(`${same.url}/x`); }
+"#;
+    let found = calls_of(&[("config.ts", config), ("boot.ts", boot), ("calls.ts", calls)], &[]);
+    let expected = [
+        "fa GET {a.url}/x medium",
+        "fa2 GET /first/x high",
+        "fb GET {b.url}/x medium",
+        "fc GET {c.url}/x medium",
+        "fd GET {d.url}/x medium",
+        "fe GET {e.url}/x medium",
+        "ff GET {f.url}/other medium",
+        "fg GET {g.deep.url}/x medium",
+        "fh GET {h.url}/x medium",
+        "fs GET /same/x high",
+        "items GET /v1/items high",
+        "users GET {?}/users medium",
+    ];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn import_paths_stay_in_their_package() {
+    let files = [
+        ("package.json", "{}"),
+        ("apps/web/package.json", r#"{ "name": "web", "dependencies": { "@acme/shared": "workspace:*" } }"#),
+        ("apps/admin/package.json", r#"{ "name": "admin" }"#),
+        ("packages/shared/package.json", r#"{ "name": "@acme/shared" }"#),
+        ("packages/shared/src/index.ts", "export const SHARED = '/api/shared';\n"),
+        ("packages/shared/src/routes.ts", "export const USERS = '/api/users';\n"),
+        ("apps/web/lib/constants/index.ts", "export * from './api';\n"),
+        ("apps/web/lib/constants/api.ts", "export const API = '/api/web';\n"),
+        ("apps/admin/lib/constants/index.ts", "export const API = '/api/admin';\n"),
+        ("apps/admin/config.ts", "export const ONLY = '/api/only';\n"),
+        (
+            "apps/web/a.ts",
+            "import { API } from '@/lib/constants';\nimport { ONLY } from '@/config';\nimport { SHARED } from '@acme/shared';\n\
+             import { USERS } from '@acme/shared/src/routes';\nexport function a() { fetch(`${API}/x`); }\nexport function b() { fetch(`${ONLY}/x`); }\n\
+             export function c() { fetch(SHARED); }\nexport function d() { fetch(USERS); }\n",
+        ),
+    ];
+    let expected = ["a GET /api/web/x medium", "b GET {ONLY}/x medium", "c GET /api/shared medium", "d GET /api/users medium"];
+    assert_eq!(calls_of(&files, &["@acme/shared"]), expected);
+}
+
+#[test]
+fn a_base_path_is_of_its_app_only() {
+    let billing = "export function a() { fetch('/app/invoices'); }\n";
+    let files = [
+        ("package.json", "{}"),
+        ("next.config.js", "module.exports = { basePath: '/app' };\n"),
+        ("lib/x.ts", "export function b() { fetch('/app/own'); }\n"),
+        ("services/billing/package.json", "{}"),
+        ("services/billing/client.ts", billing),
+    ];
+    assert_eq!(calls_of(&files, &["next"]), ["a GET /app/invoices high", "b GET {basePath}/own medium"]);
+    let nested = [("next.config.js", "module.exports = { env: { basePath: '/app' } };\n"), ("client.ts", billing)];
+    assert_eq!(calls_of(&nested, &["next"]), ["a GET /app/invoices high"]);
+}
+
+#[test]
+fn names_of_fetch_that_may_be_another_are_not_stated() {
+    let base = "export class Base { url = '/api/base'; load() { return fetch(this.url); } }\nexport const path = '/api/imported';\n\
+                export const join = (a: string, b: string) => a + b;\n";
+    let users = "import { Base } from './base';\nexport class Users extends Base { url = '/api/users'; }\n";
+    let code = r#"
+import { path, join } from './base';
+export function a(...path: string[]) { fetch(`${path}/x`); }
+export function b(x: any) { fetch(join(x.host(), x.path())); }
+export function c(x: any) { let url = '/c'; for (url in x) {} fetch(url); }
+export function d(x: any) { var url = '/d'; if (x) { var url = '/d2'; } fetch(url); }
+export function e(x: any) { let url = '/e'; if (x) { url += '?all=1'; } fetch(url); }
+"#;
+    let found = calls_of(&[("base.ts", base), ("users.tsx", users), ("code.ts", code)], &[]);
+    let expected = ["a GET {path}/x medium", "b GET {?} low", "c GET {?} low", "d GET {?} low", "e GET /e high", "load GET {?} low"];
+    assert_eq!(found, expected);
+}

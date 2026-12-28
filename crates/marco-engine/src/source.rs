@@ -95,6 +95,8 @@ pub(crate) struct Workspace {
     pub files: Vec<SourceFile>,
     /// Dependencies from every `package.json` (empty when there is none).
     pub npm_dependencies: BTreeSet<String>,
+    /// The folder of every `package.json` (`apps/web/`, or empty for the root) and the name in it.
+    pub packages: Vec<(String, String)>,
     pub has_package_json: bool,
     /// Schema files in other languages (`*.prisma`).
     pub schemas: Vec<TextFile>,
@@ -110,7 +112,7 @@ const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "m
 
 /// What one walked path contributes to the workspace.
 enum Loaded {
-    Package(Vec<String>),
+    Package(Vec<String>, (String, String)),
     Schema(TextFile),
     Sql(TextFile),
     Lang((usize, crate::lang::Claim)),
@@ -136,6 +138,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut ws = Workspace {
         files: Vec::new(),
         npm_dependencies: BTreeSet::new(),
+        packages: Vec::new(),
         has_package_json: false,
         schemas: Vec::new(),
         sql: Vec::new(),
@@ -144,7 +147,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     };
     for item in loaded.into_iter().flatten() {
         match item {
-            Loaded::Package(deps) => {
+            Loaded::Package(deps, package) => {
+                ws.packages.push(package);
                 ws.has_package_json = true;
                 ws.npm_dependencies.extend(deps);
             }
@@ -182,8 +186,8 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
         }
     }
     if path.file_name().and_then(|n| n.to_str()) == Some("package.json") && !rel.contains("node_modules/") {
-        let deps = std::fs::read_to_string(path).map(|text| package_dependencies(&text)).unwrap_or_default();
-        out.push(Loaded::Package(deps));
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        out.push(Loaded::Package(package_dependencies(&text), package(&rel, &text)));
         return out;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return out };
@@ -235,6 +239,13 @@ pub fn reads(rel: &str) -> bool {
         Some((_, l)) => !l.skips(rel),
         None => crate::lang::LANGUAGES.iter().any(|l| l.resource(rel) && !l.skips(rel)),
     }
+}
+
+/// The folder of a `package.json` and the package's name.
+pub(crate) fn package(rel: &str, text: &str) -> (String, String) {
+    let json: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let name = json.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+    (rel.trim_end_matches("package.json").to_string(), name.to_string())
 }
 
 fn package_dependencies(text: &str) -> Vec<String> {
