@@ -8011,6 +8011,7 @@ export function l() { return users.get(""); }
         "b DELETE /users/{id} medium",
         "c POST /users/c high",
         "d GET /d high",
+        "e PUT /api/settings/e high",
         "f GET /books/f high",
         "g GET /users/g high",
         "h PATCH /made/h high",
@@ -8018,8 +8019,7 @@ export function l() { return users.get(""); }
         "j PUT /api/settings/j high",
         "l GET /users high",
     ];
-    let found: Vec<String> = calls_of(&files, &["axios"]).into_iter().filter(|c| !c.starts_with("e ")).collect();
-    assert_eq!(found, expected);
+    assert_eq!(calls_of(&files, &["axios"]), expected);
 }
 
 #[test]
@@ -8104,4 +8104,68 @@ export function fk() { return kept.get("/x"); }
     let unknown = |name: &str| format!("{name} GET {{?}}/x medium");
     let expected = [unknown("fa"), unknown("fb"), unknown("fc"), unknown("fd"), unknown("fe"), "fk GET /kept/x high".into()];
     assert_eq!(calls_of(&[("client.ts", client), ("boot.ts", boot), ("calls.ts", calls)], &["axios"]), expected);
+}
+
+#[test]
+fn what_is_set_for_axios_itself_holds_for_its_clients() {
+    let calls = |setup: &str| {
+        let files = [
+            ("setup.ts", setup),
+            (
+                "client.ts",
+                "import axios from 'axios';\nexport const bare = axios.create({ timeout: 1 });\nexport const own = axios.create({ baseURL: '/own' });\n",
+            ),
+            ("http.ts", "import axios from 'axios';\nexport default axios;\n"),
+            ("barrel.ts", "export { default as http } from './http';\n"),
+            (
+                "calls.ts",
+                r#"
+import { bare, own } from "./client";
+import { http } from "./barrel";
+export function a() { return bare.get("/x"); }
+export function b() { return own.get("/x"); }
+export function c() { return http.get("/x"); }
+"#,
+            ),
+        ];
+        calls_of(&files, &["axios"])
+    };
+    let known = ["a GET /x high", "b GET /own/x high", "c GET /x high"];
+    let unknown = ["a GET {?}/x medium", "b GET /own/x high", "c GET {?}/x medium"];
+    assert_eq!(calls("import axios from 'axios';\naxios.defaults.timeout = 5;\n"), known);
+    assert_eq!(calls("import axios from 'axios';\naxios.defaults.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import axios from 'axios';\nconst d = axios.defaults;\nd.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import axios from 'axios';\nconst { defaults: d } = axios;\nd.baseURL = window.url;\n"), unknown);
+    assert_eq!(calls("import http from './http';\nhttp.defaults.baseURL = window.url;\n"), unknown);
+}
+
+#[test]
+fn only_the_settings_that_change_are_unknown() {
+    let code = r#"
+import axios, { AxiosInstance } from "axios";
+import { more } from "./elsewhere";
+const a = axios.create({ baseURL: "/a" });
+Object.assign(a.defaults, { timeout: 5 });
+const b = axios.create({ baseURL: "/b" });
+Object.assign(b.defaults, more());
+const c = axios.create({ baseURL: "/c" });
+c.defaults.method = "post";
+const d = axios.create({ ...more(), baseURL: "/d" });
+export function fa() { return a.get("/x"); }
+export function fb() { return b.get("/x"); }
+export function fc() { return c.request({ url: "/x" }); }
+export function fd() { return d({ url: "/x" }); }
+export function fe(config: any) { return a(config); }
+export function ff() { return a("/x", { method: "patch" }); }
+export async function fg() { const { default: axios } = await import("axios"); return axios.get("/x"); }
+export function fh({ axios }: any) { return axios.get("/x"); }
+"#;
+    let expected =
+        ["fa GET /a/x high", "fb GET {?}/x medium", "fc {?} /c/x low", "fd {?} /d/x low", "fe {?} {?} low", "ff PATCH /a/x high", "fg GET /x high"];
+    assert_eq!(calls_of(&[("a.ts", code)], &["axios"]), expected);
+    let cast = [
+        ("client.ts", "import axios from 'axios';\nexport default axios.create({ baseURL: '/api' }) as AxiosInstance;\n"),
+        ("calls.ts", "import http from './client';\nexport function a() { return http.get('/x'); }\n"),
+    ];
+    assert_eq!(calls_of(&cast, &["axios"]), ["a GET /api/x high"]);
 }

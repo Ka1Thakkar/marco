@@ -854,7 +854,8 @@ Not followed: `require` and the `paths` of `tsconfig.json`. An axios client that
 `import http from "@/http"; http.get("/books")` is now a request when the other file makes the client with `axios.create`. Before, only a client of the same file was known.
 
 * **What is followed.** Named and default exports, re-exports, `import * as`, and a client in an object (`clients.books`). The `baseURL` and `method` of the client are read in its own file.
-* **What stays unknown.** The base is `{?}` when the settings are not all known, or when something sets `client.defaults.baseURL` later. This also holds for a client of the same file, which was read as having no base before.
+* **What stays unknown.** The base or the method is `{?}` when the settings are not all known, or when something sets `client.defaults.baseURL` later, also through another name. What is set for `axios.defaults` in the same package holds for the clients without a base of their own. All of this also holds for a client of the same file, which was read as having no base before.
+* **Calls of the client itself.** `api("/books", { method: "post" })` is read like `api.post("/books")`.
 * **A URL with a server of its own.** When the URL starts with something unknown and so does the base, only the URL is shown: axios does not put the base in front of a full URL.
 
 | Repository | What changed |

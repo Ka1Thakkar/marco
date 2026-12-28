@@ -5,7 +5,7 @@ use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind
 use serde_json::json;
 use tree_sitter::Node;
 
-use crate::angular::{Names, reassigned};
+use crate::angular::{Client, Names, reassigned};
 use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
@@ -210,23 +210,32 @@ fn env_var(n: Node, src: &str) -> Option<String> {
     (matches!(object.as_str(), "process.env" | "import.meta.env") && crate::config::env_name(&name)).then_some(name)
 }
 
-/// The `baseURL` of a client as text, and its `method` with the file it is in.
-/// The base is `{?}` when the client's settings are not all known.
-fn defaults<'a>(names: &Names<'a>, files: &'a [SourceFile], client: (usize, Option<Node<'a>>)) -> (Option<String>, Option<(usize, Node<'a>)>) {
-    let unknown = || Some("{?}".to_string());
+/// The `baseURL` and the `method` a client starts with. They are `{?}` when its settings
+/// are not all known, or are given another value somewhere.
+fn defaults<'a>(names: &Names<'a>, files: &'a [SourceFile], client: Client<'a>) -> (Option<String>, Option<String>) {
     let (fi, call) = client;
-    let Some(config) = call.and_then(|c| args(c).first().copied()) else {
-        return (if call.is_some() && names.rebased(client) { unknown() } else { None }, None);
+    let config = call.and_then(|c| args(c).first().copied());
+    let object = config.map(|c| names.object(fi, c));
+    let read = |name: &'static str| {
+        let unknown = Some("{?}".to_string());
+        if names.reset(client, name) {
+            return unknown;
+        }
+        if let Some(object) = object {
+            let Some((at, object)) = object else { return unknown };
+            if names.overwritten((at, object), name) {
+                return unknown;
+            }
+            if let Some(v) = property(object, name, &files[at].text) {
+                return Some(names.value(at, v));
+            }
+            if named_children(object).iter().any(|p| p.kind() == "spread_element") {
+                return unknown;
+            }
+        }
+        unknown.filter(|_| call.is_some() && names.reset((fi, None), name))
     };
-    let Some((at, object)) = names.object(fi, config) else { return (unknown(), None) };
-    let src = &files[at].text;
-    let more = named_children(object).iter().any(|p| p.kind() == "spread_element");
-    let base = match property(object, "baseURL", src) {
-        _ if names.rebased(client) || names.overwritten((at, object), "baseURL") => unknown(),
-        Some(b) => Some(names.value(at, b)),
-        None => more.then(|| "{?}".into()),
-    };
-    (base, property(object, "method", src).map(|m| (at, m)))
+    (read("baseURL"), read("method").map(|m| m.to_uppercase()))
 }
 
 /// The config files of Next.js apps served under a `basePath`, and that path. The code
@@ -277,7 +286,7 @@ pub(crate) fn append(
         let Some(f) = crate::syntax::callee(call) else { continue };
         let arguments = args(call);
         let mut base = None;
-        let mut default_method: Option<(usize, Node)> = None;
+        let mut default_method = None;
         let mut client_base = None;
         let mut angular = false;
         shared.take_guessed();
@@ -299,20 +308,10 @@ pub(crate) fn append(
                 let Some(client) = (axios && (verb || method.is_none())).then(|| shared.axios(*fi, receiver)).flatten() else {
                     continue;
                 };
-                // Axios itself, set up by the file it is imported from.
-                let set_up = client.1.is_none() && !shared.is_axios(*fi, receiver);
-                let key = (client.0, client.1.map(|c| c.id()), set_up);
-                let before = shared.take_guessed();
-                let (known, method, guessed) = clients
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let (base, method) = defaults(&shared, files, client);
-                        let base = if set_up && shared.rebased(client) { Some("{?}".into()) } else { base };
-                        (base, method, shared.take_guessed())
-                    })
-                    .clone();
-                shared.set_guessed(before || guessed);
-                client_base = known;
+                let key = (client.0, client.1.map(|c| c.id()));
+                let ((base, method), guessed) = clients.entry(key).or_insert_with(|| shared.apart(|| defaults(&shared, files, client))).clone();
+                shared.guess(guessed);
+                client_base = base;
                 default_method = method;
             }
             match method {
@@ -326,8 +325,16 @@ pub(crate) fn append(
                     (arguments.first().copied(), method.map(str::to_uppercase), arguments.get(offset).copied())
                 }
                 None | Some("request") => {
-                    let config = arguments.first().copied();
-                    (config.and_then(|c| property(c, "url", src)), None, config)
+                    let first = arguments.first().copied();
+                    let known = first.is_some_and(|c| resolve_object(c, src, 0).is_some());
+                    // `api("/books", { method: "post" })`
+                    if let Some(url) = first.filter(|u| !known && method.is_none() && shared.value(*fi, *u) != "{?}") {
+                        (Some(url), None, arguments.get(1).copied())
+                    } else {
+                        // A URL that is not known may be a full one.
+                        client_base = client_base.filter(|_| known);
+                        (first.and_then(|c| property(c, "url", src)), None, first)
+                    }
                 }
                 _ => continue,
             }
@@ -339,7 +346,7 @@ pub(crate) fn append(
             if config.is_some_and(|c| resolve_object(c, src, 0).is_none_or(|o| named_children(o).iter().any(|p| p.kind() == "spread_element"))) {
                 return "{?}".into();
             }
-            default_method.map(|(at, m)| value(m, &files[at].text, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
+            default_method.unwrap_or_else(|| "GET".into())
         });
         let library = if angular { "angular" } else { library.as_str() };
         let read = |fi: usize, n| shared.value(fi, n);
