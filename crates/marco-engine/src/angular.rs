@@ -16,13 +16,15 @@ use tree_sitter::Node;
 
 use crate::callers::CallIndex;
 use crate::http::{binding, declared, is_scope, value_in};
-use crate::source::SourceFile;
+use crate::source::{Package, SourceFile};
 use crate::syntax::{args, callee, children, is_function, named_children, property_name, string_value, text, unwrap_expr, walk};
 
 const PACKAGE: &str = "@angular/common/http";
 const CLASSES: [&str; 3] = ["class_declaration", "abstract_class_declaration", "class"];
 /// Classes extended, and files re-exporting a name, one after another.
 const MAX_HOPS: usize = 6;
+/// Names followed one after another to find what an object is.
+const MAX_DEPTH: usize = 40;
 
 /// A node and the file it is in.
 type At<'a> = (usize, Node<'a>);
@@ -45,18 +47,64 @@ struct Member<'a> {
     method: Option<Node<'a>>,
 }
 
-/// The names a scope declares, and those it takes from a pattern (`const { url } = page`).
+/// The names a scope declares, and those `binding` cannot give a value: from a
+/// pattern (`const { url } = page`, with its declaration), or a `var` of a block in it.
 struct Scope<'a> {
     declared: HashMap<&'a str, Node<'a>>,
-    patterned: HashSet<&'a str>,
+    patterned: HashMap<&'a str, Option<Node<'a>>>,
 }
 
-/// `config.api.url = x`: the name, and the members after it. `*` is any member.
-struct Write<'a> {
+/// What a file imports, declares at its top and exports, by name.
+#[derive(Default)]
+struct Listed<'a> {
+    imports: HashMap<&'a str, (String, &'a str)>,
+    top: HashMap<&'a str, Node<'a>>,
+    exports: HashMap<&'a str, Exported<'a>>,
+    /// `export * from "./constants"`
+    all_of: Vec<usize>,
+}
+
+enum Exported<'a> {
+    Here(Node<'a>),
+    /// `export { url }`, or `export default url`.
+    Named(Node<'a>),
+    From(String, &'a str),
+}
+
+/// Something that holds members, and the members taken from it: an object as it is
+/// written in the code, a class, an object of a class (`made`) or a whole file.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Place<'a> {
     file: usize,
-    root: Node<'a>,
+    node: Node<'a>,
+    made: bool,
     path: Vec<&'a str>,
 }
+
+impl<'a> Place<'a> {
+    fn new(file: usize, node: Node<'a>) -> Self {
+        Place { file, node, made: false, path: Vec::new() }
+    }
+
+    fn with(&self, more: &[&'a str]) -> Self {
+        let mut p = self.clone();
+        p.path.extend(more);
+        p
+    }
+
+    fn is_class(&self) -> bool {
+        CLASSES.contains(&self.node.kind())
+    }
+
+    fn holder(&self) -> Holder {
+        (self.file, self.node.id(), self.made)
+    }
+}
+
+/// What a place is in: (file, node, an object of that class).
+type Holder = (usize, usize, bool);
+/// The members given a value, as paths, by what holds them.
+type Changes<'a> = std::rc::Rc<HashMap<Holder, HashSet<Vec<&'a str>>>>;
 
 pub(crate) struct Names<'a> {
     files: &'a [SourceFile],
@@ -64,7 +112,7 @@ pub(crate) struct Names<'a> {
     /// What is installed from npm: an import of it names no file here, unless it is
     /// one of the packages in the project, by folder and name.
     installed: &'a BTreeSet<String>,
-    packages: &'a [(String, String)],
+    packages: &'a [Package],
     /// The folder of the package each file is in.
     folders: OnceCell<Vec<&'a str>>,
     /// What a scope declares: (file, scope).
@@ -76,10 +124,16 @@ pub(crate) struct Names<'a> {
     aliased: RefCell<HashMap<(usize, String, String), Option<usize>>>,
     /// Members that a class extending this one declares again: (file, class, member).
     overridden: OnceCell<HashSet<(usize, usize, &'a str)>>,
-    /// Where members are given a value, `environment.url = x`, by the member's name.
-    writes: OnceCell<HashMap<&'a str, Vec<Write<'a>>>>,
-    /// What the objects of them are: (file, name).
-    roots: RefCell<HashMap<Key, Option<Key>>>,
+    /// Where members are given a value: the object of `environment.url = x`, by the
+    /// member's name. `*` is any member.
+    writes: OnceCell<HashMap<&'a str, Vec<At<'a>>>>,
+    /// What those objects are, for the names that are asked for.
+    changes: RefCell<HashMap<&'a str, Changes<'a>>>,
+    places: RefCell<HashMap<Key, std::rc::Rc<Vec<Place<'a>>>>>,
+    listed: RefCell<HashMap<usize, std::rc::Rc<Listed<'a>>>>,
+    exported: RefCell<HashMap<(usize, &'a str), Option<At<'a>>>>,
+    /// The files asked for an export now, so files that export each other end.
+    exporting: RefCell<HashSet<(usize, &'a str)>>,
     /// Whether only a query is added to a variable: (file, declaration).
     queried: RefCell<HashMap<(usize, usize), bool>>,
     /// Calls of a method on something, by the method's name.
@@ -93,7 +147,7 @@ pub(crate) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    pub(crate) fn new(files: &'a [SourceFile], calls: &'a CallIndex<'a>, installed: &'a BTreeSet<String>, packages: &'a [(String, String)]) -> Self {
+    pub(crate) fn new(files: &'a [SourceFile], calls: &'a CallIndex<'a>, installed: &'a BTreeSet<String>, packages: &'a [Package]) -> Self {
         Names {
             files,
             calls,
@@ -106,7 +160,11 @@ impl<'a> Names<'a> {
             aliased: RefCell::default(),
             overridden: OnceCell::new(),
             writes: OnceCell::new(),
-            roots: RefCell::default(),
+            changes: RefCell::default(),
+            places: RefCell::default(),
+            listed: RefCell::default(),
+            exported: RefCell::default(),
+            exporting: RefCell::default(),
             queried: RefCell::default(),
             called: OnceCell::new(),
             injected: RefCell::default(),
@@ -124,22 +182,27 @@ impl<'a> Names<'a> {
             return known.clone();
         }
         let src = self.src(fi);
-        let mut scope = Scope { declared: HashMap::new(), patterned: HashSet::new() };
+        let mut scope = Scope { declared: HashMap::new(), patterned: HashMap::new() };
         declared(s, src, &mut |name, d| {
             scope.declared.insert(name, d);
         });
         let mut patterns = Vec::new();
         if is_function(s) {
-            patterns.extend(
-                parameters(s).iter().filter_map(|p| p.child_by_field_name("pattern").or_else(|| Some(*p).filter(|p| p.kind() == "rest_pattern"))),
-            );
+            let of = |p: Node<'a>| p.child_by_field_name("pattern").or(Some(p).filter(|p| p.kind() == "rest_pattern"));
+            patterns.extend(parameters(s).into_iter().filter_map(of).map(|p| (p, None)));
         } else {
             let mut all = Vec::new();
             declarators(s, &mut all);
-            patterns.extend(all.iter().filter_map(|d| d.child_by_field_name("name")));
+            patterns.extend(all.iter().filter_map(|d| Some((d.child_by_field_name("name")?, Some(*d)))));
         }
-        for p in patterns.into_iter().filter(|p| matches!(p.kind(), "object_pattern" | "array_pattern" | "rest_pattern")) {
-            scope.patterned.extend(targets(p).iter().map(|t| text(*t, src)));
+        for (p, d) in patterns.into_iter().filter(|(p, _)| matches!(p.kind(), "object_pattern" | "array_pattern" | "rest_pattern")) {
+            scope.patterned.extend(targets(p).iter().map(|t| (text(*t, src), d)));
+        }
+        // A `var` in a block is one of the function.
+        if s.kind() != "statement_block" && text(s, src).contains("var ") {
+            let mut found = Vec::new();
+            hoisted(s, false, &mut found);
+            scope.patterned.extend(found.iter().map(|t| (text(*t, src), None)));
         }
         let scope = std::rc::Rc::new(scope);
         self.scopes.borrow_mut().insert((fi, s.id()), scope.clone());
@@ -166,6 +229,11 @@ impl<'a> Names<'a> {
     /// Is a name taken here by something `binding` does not look for: a pattern
     /// (`const { url } = page`, `({ url }) =>`), a `for ... of` or a `catch`?
     pub(crate) fn hidden(&self, fi: usize, n: Node<'a>) -> bool {
+        self.taken(fi, n).is_some()
+    }
+
+    /// The same, with the declaration if it is a pattern of one.
+    fn taken(&self, fi: usize, n: Node<'a>) -> Option<Option<Node<'a>>> {
         let src = self.src(fi);
         let name = text(n, src);
         let declared = self.binding(fi, n, name);
@@ -174,25 +242,26 @@ impl<'a> Names<'a> {
         while let Some(s) = cur.parent() {
             let scope = is_scope(s);
             let taken = match s.kind() {
-                "for_in_statement" => s.child_by_field_name("left").is_some_and(names),
-                "catch_clause" => s.child_by_field_name("parameter").is_some_and(names),
-                _ => scope && self.scope(fi, s).patterned.contains(name),
+                "for_in_statement" => s.child_by_field_name("left").is_some_and(names).then_some(None),
+                "catch_clause" => s.child_by_field_name("parameter").is_some_and(names).then_some(None),
+                _ if scope => self.scope(fi, s).patterned.get(name).copied(),
+                _ => None,
             };
-            if taken {
-                return true;
+            if taken.is_some() {
+                return taken;
             }
             if scope && declared.is_some_and(|d| s.start_byte() <= d.start_byte() && d.end_byte() <= s.end_byte()) {
-                return false;
+                return None;
             }
             cur = s;
         }
-        false
+        None
     }
 
     /// The folder of the package a file is in.
     fn package(&self, fi: usize) -> &'a str {
         let folder = |f: &SourceFile| {
-            let all = self.packages.iter().map(|(dir, _)| dir.as_str());
+            let all = self.packages.iter().map(|p| p.folder.as_str());
             all.filter(|dir| f.rel.starts_with(dir)).max_by_key(|dir| dir.len()).unwrap_or("")
         };
         self.folders.get_or_init(|| self.files.iter().map(folder).collect())[fi]
@@ -296,10 +365,10 @@ impl<'a> Names<'a> {
         // `this.url = ...` gives a member its value when nothing else does.
         let mut set: HashMap<&str, Vec<Option<Node>>> = HashMap::new();
         walk(class, &mut |n| {
-            if !matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression") {
+            if !matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression" | "update_expression") {
                 return;
             }
-            let Some(left) = n.child_by_field_name("left") else { return };
+            let Some(left) = n.child_by_field_name("left").or_else(|| n.child_by_field_name("argument")) else { return };
             let value = n.child_by_field_name("right").filter(|_| n.kind() == "assignment_expression" && in_constructor(n, src));
             // Also `this["url"] = ...` and `[this.url] = ...`.
             for t in targets(left) {
@@ -327,17 +396,35 @@ impl<'a> Names<'a> {
         c
     }
 
-    /// A member of a class or of one it extends, and the file it is in.
-    fn member(&self, fi: usize, class: Node<'a>, name: &str) -> Option<(usize, Member<'a>)> {
+    /// The class a name stands for, also `P` for `const P = base.Parent`.
+    fn class_of(&self, fi: usize, name: Node<'a>) -> Option<At<'a>> {
+        if let Some(found) = self.declaration(fi, name, 0).filter(|(_, d)| CLASSES.contains(&d.kind())) {
+            return Some(found);
+        }
+        let places = self.places(fi, name, 0);
+        let [one] = &places[..] else { return None };
+        if !one.is_class() || one.made || !one.path.is_empty() {
+            return None;
+        }
+        self.guessed.set(true);
+        Some((one.file, one.node))
+    }
+
+    /// A member of a class or of one it extends, and the class it is in.
+    fn member_of(&self, fi: usize, class: Node<'a>, name: &str) -> Option<(At<'a>, Member<'a>)> {
         let mut at = (fi, class);
         for _ in 0..MAX_HOPS {
             let c = self.class(at.0, at.1);
             if let Some(m) = c.members.get(name) {
-                return Some((at.0, *m));
+                return Some((at, *m));
             }
-            at = self.declaration(at.0, c.extends?, 0).filter(|(_, d)| CLASSES.contains(&d.kind()))?;
+            at = self.class_of(at.0, c.extends?)?;
         }
         None
+    }
+
+    fn member(&self, fi: usize, class: Node<'a>, name: &str) -> Option<(usize, Member<'a>)> {
+        self.member_of(fi, class, name).map(|((at, _), m)| (at, m))
     }
 
     /// A member as `this` has it in a class. None when a class that extends this one
@@ -355,7 +442,7 @@ impl<'a> Names<'a> {
                     let mut at = (fi, child.extends);
                     for _ in 0..MAX_HOPS {
                         let Some(name) = at.1 else { break };
-                        let Some((pf, parent)) = self.declaration(at.0, name, 0).filter(|(_, d)| CLASSES.contains(&d.kind())) else { break };
+                        let Some((pf, parent)) = self.class_of(at.0, name) else { break };
                         out.extend(child.members.keys().map(|m| (pf, parent.id(), *m)));
                         at = (pf, self.class(pf, parent).extends);
                     }
@@ -364,128 +451,351 @@ impl<'a> Names<'a> {
             self.guessed.set(before);
             out
         });
-        self.member(fi, class, name).filter(|_| !overridden.contains(&(fi, class.id(), name)) && !self.set_outside(fi, class, name))
+        let ((at, of), m) = self.member_of(fi, class, name)?;
+        let place = Place { made: true, ..Place::new(at, of).with(&[name]) };
+        (!overridden.contains(&(fi, class.id(), name)) && !self.changed(&place)).then_some((at, m))
     }
 
-    /// The name an expression like `config.api["url"]` starts with, and the members after it.
-    fn path(&self, fi: usize, n: Node<'a>) -> Option<(Node<'a>, Vec<&'a str>)> {
-        let src = self.src(fi);
-        let (mut cur, mut path) = (unwrap_expr(n), Vec::new());
-        loop {
-            let name = match cur.kind() {
-                "identifier" => break,
-                "member_expression" => text(cur.child_by_field_name("property")?, src),
-                "subscript_expression" => {
-                    let index = cur.child_by_field_name("index")?;
-                    if index.kind() == "string" { text(index, src).trim_matches(['"', '\'']) } else { "*" }
-                }
-                _ => return None,
-            };
-            let object = unwrap_expr(cur.child_by_field_name("object")?);
-            // `all.config.url` for `import * as all`
-            if object.kind() == "identifier" && cur.kind() == "member_expression" && self.is_namespace(fi, object) {
-                break;
-            }
-            path.push(name);
-            cur = object;
-        }
-        path.reverse();
-        Some((cur, path))
-    }
-
-    /// What declares the name a path starts with.
-    fn root(&self, fi: usize, root: Node<'a>) -> Option<(usize, usize)> {
-        let key = (fi, root.id());
-        if let Some(known) = self.roots.borrow().get(&key) {
-            return *known;
-        }
-        let before = self.guessed.get();
-        let found = self.declaration(fi, root, 0).map(|(at, d)| (at, d.id()));
-        self.guessed.set(before);
-        self.roots.borrow_mut().insert(key, found);
-        found
-    }
-
-    /// Every write to a member of something with a name, by the first member.
-    fn writes(&self) -> &HashMap<&'a str, Vec<Write<'a>>> {
+    /// Every write to a member of something, by the member's name.
+    fn writes(&self) -> &HashMap<&'a str, Vec<At<'a>>> {
         self.writes.get_or_init(|| {
-            let mut out: HashMap<&str, Vec<Write>> = HashMap::new();
+            let mut out: HashMap<&str, Vec<At>> = HashMap::new();
             for (fi, file) in self.files.iter().enumerate() {
-                let mut add = |n: Node<'a>, any: bool| {
-                    if let Some((root, mut path)) = self.path(fi, n) {
-                        path.extend(any.then_some("*"));
-                        if let Some(first) = path.first() {
-                            out.entry(first).or_default().push(Write { file: fi, root, path });
-                        }
+                let mut add = |t: Node<'a>| {
+                    let t = unwrap_expr(t);
+                    if let (Some(name), Some(object)) = (part(t, &file.text), t.child_by_field_name("object")) {
+                        out.entry(name).or_default().push((fi, object));
                     }
                 };
+                let mut whole = Vec::new();
                 walk(file.tree_root(), &mut |n| match n.kind() {
                     "assignment_expression" | "augmented_assignment_expression" => {
-                        n.child_by_field_name("left").map(targets).unwrap_or_default().into_iter().for_each(|t| add(t, false));
+                        n.child_by_field_name("left").map(targets).unwrap_or_default().into_iter().for_each(&mut add);
                     }
+                    "update_expression" => n.child_by_field_name("argument").into_iter().for_each(&mut add),
                     "call_expression" if callee(n).is_some_and(|f| text(f, &file.text) == "Object.assign") => {
-                        args(n).first().into_iter().for_each(|a| add(*a, true));
+                        whole.extend(args(n).first().map(|a| (fi, *a)));
                     }
                     _ => {}
                 });
+                out.entry("*").or_default().extend(whole);
             }
             out
         })
     }
 
-    /// Is the member `name` of an object, or what holds it, given a value somewhere?
-    fn written(&self, fi: usize, object: Node<'a>, name: &'a str) -> bool {
-        let Some((root, mut path)) = self.path(fi, object) else { return false };
-        path.push(name);
-        let writes = self.writes();
-        let mut near = [path[0], "*"].into_iter().filter_map(|first| writes.get(first)).flatten().peekable();
-        if near.peek().is_none() {
-            return false;
+    /// What is changed by the writes to members of a name.
+    fn changes(&self, name: &'a str) -> Changes<'a> {
+        if let Some(known) = self.changes.borrow().get(name) {
+            return known.clone();
         }
-        let Some(declared) = self.root(fi, root) else { return false };
-        near.any(|w| {
-            w.path.len() <= path.len() && w.path.iter().zip(&path).all(|(a, b)| *a == "*" || a == b) && self.root(w.file, w.root) == Some(declared)
+        let before = self.guessed.get();
+        let mut out: HashMap<Holder, HashSet<Vec<&str>>> = HashMap::new();
+        for &(fi, object) in self.writes().get(name).into_iter().flatten() {
+            // `class` reads what a class sets itself.
+            let own = name != "*" && unwrap_expr(object).kind() == "this";
+            for p in self.places(fi, object, 0).iter().filter(|p| !(own && p.made)) {
+                for p in self.settled(p.with(&[name]), 0) {
+                    out.entry(p.holder()).or_default().insert(p.path);
+                }
+            }
+        }
+        self.guessed.set(before);
+        let out = std::rc::Rc::new(out);
+        self.changes.borrow_mut().insert(name, out.clone());
+        out
+    }
+
+    /// Is a member, or what holds it, given another value somewhere?
+    fn changed(&self, place: &Place<'a>) -> bool {
+        let holder = place.holder();
+        place.path.iter().chain(&["*"]).any(|name| {
+            self.changes(name).get(&holder).into_iter().flatten().any(|w| {
+                // `*` is any member.
+                w.len() <= place.path.len() && w.iter().zip(&place.path).all(|(a, b)| *a == "*" || a == b)
+            })
         })
     }
 
-    /// Is a member given a value through an object of the class: `api.url = x` for `const api = new Api()`?
-    fn set_outside(&self, fi: usize, class: Node<'a>, name: &str) -> bool {
-        let Some(class) = class.child_by_field_name("name").map(|n| text(n, self.src(fi))) else { return false };
-        self.writes().get(name).into_iter().flatten().filter(|w| w.path.len() == 1).any(|w| {
-            let before = self.guessed.get();
-            let made = self.declaration(w.file, w.root, 0).and_then(|(at, d)| {
-                let value = if d.kind() == "new_expression" { d } else { unwrap_expr(d.child_by_field_name("value")?) };
-                Some(text(value.child_by_field_name("constructor")?, self.src(at)))
-            });
-            let of = made.or_else(|| self.injectable(w.file, w.root, 0).map(|(at, n)| text(n, self.src(at))));
-            self.guessed.set(before);
-            of == Some(class)
-        })
+    /// What an expression may be, as far as it can be followed: through other names,
+    /// imports, `require`, `this`, types and what the callers of a function pass.
+    fn places(&self, fi: usize, n: Node<'a>, depth: usize) -> std::rc::Rc<Vec<Place<'a>>> {
+        let key = (fi, n.id());
+        if let Some(known) = self.places.borrow().get(&key) {
+            return known.clone();
+        }
+        if depth > MAX_DEPTH {
+            return Default::default();
+        }
+        // Something that is defined by itself ends here.
+        self.places.borrow_mut().insert(key, Default::default());
+        let mut seen = HashSet::new();
+        let mut found = self.find_places(fi, n, depth + 1);
+        found.retain(|p| seen.insert(p.clone()));
+        let found = std::rc::Rc::new(found);
+        self.places.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn find_places(&self, fi: usize, n: Node<'a>, depth: usize) -> Vec<Place<'a>> {
+        let src = self.src(fi);
+        let n = frozen(n, src);
+        let of = |n: Option<Node<'a>>| n.map(|n| self.places(fi, n, depth).to_vec()).unwrap_or_default();
+        let objects = |places: Vec<Place<'a>>| -> Vec<Place<'a>> {
+            places.into_iter().filter(|p| p.is_class() && p.path.is_empty()).map(|p| Place { made: true, ..p }).collect()
+        };
+        match n.kind() {
+            "object" => vec![self.within(fi, n)],
+            "enum_declaration" | "program" => vec![Place::new(fi, n)],
+            k if CLASSES.contains(&k) => vec![Place::new(fi, n)],
+            "new_expression" => objects(of(n.child_by_field_name("constructor"))),
+            "this" => self.this(fi, n).into_iter().collect(),
+            "await_expression" => of(n.named_child(0)),
+            "ternary_expression" => ["consequence", "alternative"].into_iter().flat_map(|f| of(n.child_by_field_name(f))).collect(),
+            "binary_expression" if n.child_by_field_name("operator").is_some_and(|o| matches!(text(o, src), "??" | "||" | "&&")) => {
+                ["left", "right"].into_iter().flat_map(|f| of(n.child_by_field_name(f))).collect()
+            }
+            "call_expression" => match callee(n).map(|f| text(f, src)) {
+                Some("require" | "import") => {
+                    let path = args(n).first().and_then(|a| string_value(*a, src));
+                    let file = path.and_then(|p| self.relative(fi, &p));
+                    file.map(|f| Place::new(f, self.files[f].tree_root())).into_iter().collect()
+                }
+                Some("inject") => objects(of(args(n).first().copied())),
+                _ => Vec::new(),
+            },
+            // `paths.api` for `import * as paths from "@/paths"`
+            "member_expression" if n.child_by_field_name("object").is_some_and(|o| self.is_namespace(fi, o)) => {
+                self.declaration(fi, n, 0).map(|(at, d)| self.declared_as(at, d, depth)).unwrap_or_default()
+            }
+            "member_expression" | "subscript_expression" => {
+                let Some(name) = part(n, src) else { return Vec::new() };
+                of(n.child_by_field_name("object")).iter().flat_map(|p| self.settled(p.with(&[name]), depth)).collect()
+            }
+            "identifier" | "type_identifier" | "shorthand_property_identifier" => {
+                // `const { api } = config`
+                if let Some(pattern) = self.taken(fi, n) {
+                    let Some(d) = pattern else { return Vec::new() };
+                    let path = d.child_by_field_name("name").and_then(|p| unpacked(p, text(n, src), src));
+                    let Some(path) = path else { return Vec::new() };
+                    return of(d.child_by_field_name("value")).iter().flat_map(|p| self.settled(p.with(&path), depth)).collect();
+                }
+                if self.is_namespace(fi, n) {
+                    let file = self.imported(fi, n).and_then(|(path, _)| self.relative(fi, &path));
+                    return file.map(|f| Place::new(f, self.files[f].tree_root())).into_iter().collect();
+                }
+                self.declaration(fi, n, 0).map(|(at, d)| self.declared_as(at, d, depth)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a declared name may be.
+    fn declared_as(&self, at: usize, d: Node<'a>, depth: usize) -> Vec<Place<'a>> {
+        let typed = || -> Vec<Place<'a>> {
+            let name = d.child_by_field_name("type").and_then(|t| named_children(t).into_iter().find(|t| t.kind() == "type_identifier"));
+            let places = name.map(|t| self.places(at, t, depth)).unwrap_or_default();
+            places.iter().filter(|p| p.is_class() && p.path.is_empty()).map(|p| Place { made: true, ..p.clone() }).collect()
+        };
+        let parameter = match d.kind() {
+            "variable_declarator" => {
+                let given = d.child_by_field_name("value").map(|v| self.places(at, v, depth).to_vec()).unwrap_or_default();
+                return if given.is_empty() { typed() } else { given };
+            }
+            "required_parameter" | "optional_parameter" => d.child_by_field_name("pattern"),
+            "identifier" => Some(d),
+            "arrow_function" => d.child_by_field_name("parameter"),
+            _ => return self.places(at, d, depth).to_vec(),
+        };
+        let known = typed();
+        let Some(p) = parameter.filter(|_| known.is_empty()) else { return known };
+        self.calls.passed(at, p).into_iter().flat_map(|(file, _, a)| self.places(file, a, depth).to_vec()).collect()
+    }
+
+    /// The object that holds an object: `config` with `api` for the inner one of `config = { api: { .. } }`.
+    fn within(&self, fi: usize, object: Node<'a>) -> Place<'a> {
+        let src = self.src(fi);
+        let (mut outer, mut path, mut cur) = (object, Vec::new(), object);
+        let mut holder = None;
+        while let Some(p) = cur.parent() {
+            match p.kind() {
+                "as_expression" | "satisfies_expression" | "parenthesized_expression" | "arguments" => {}
+                "call_expression" if frozen(p, src).id() == outer.id() => {}
+                "pair" => {
+                    path.push(p.child_by_field_name("key").and_then(|k| key(k, src)).unwrap_or("*"));
+                    let Some(o) = p.parent() else { break };
+                    outer = o;
+                    cur = o;
+                    continue;
+                }
+                "public_field_definition" => {
+                    if let (Some(class), Some(name)) = (p.parent().and_then(|b| b.parent()), p.child_by_field_name("name")) {
+                        path.push(text(name, src));
+                        holder = Some(Place { made: !is_static(p, src), ..Place::new(fi, class) });
+                    }
+                    break;
+                }
+                "assignment_expression" => {
+                    let left = p.child_by_field_name("left").filter(|l| l.child_by_field_name("object").is_some_and(|o| o.kind() == "this"));
+                    if let Some((this, name)) = left.and_then(|l| Some((self.this(fi, l)?, part(l, src)?))) {
+                        path.push(name);
+                        path.extend(this.path.iter().rev());
+                        holder = Some(Place { path: Vec::new(), ..this });
+                    }
+                    break;
+                }
+                _ => break,
+            }
+            cur = p;
+        }
+        path.reverse();
+        Place { path, ..holder.unwrap_or_else(|| Place::new(fi, outer)) }
+    }
+
+    /// What `this` is at a node.
+    fn this(&self, fi: usize, n: Node<'a>) -> Option<Place<'a>> {
+        let src = self.src(fi);
+        let mut cur = n;
+        while let Some(p) = cur.parent() {
+            let holder = p.parent();
+            match p.kind() {
+                "method_definition" | "public_field_definition" | "class_static_block" => {
+                    let holder = holder?;
+                    if holder.kind() == "object" {
+                        return Some(self.within(fi, holder));
+                    }
+                    let made = p.kind() != "class_static_block" && !is_static(p, src);
+                    return Some(Place { made, ..Place::new(fi, holder.parent()?) });
+                }
+                "function_expression" => return holder.filter(|h| h.kind() == "pair").and_then(|h| h.parent()).map(|o| self.within(fi, o)),
+                "function_declaration" | "generator_function" | "generator_function_declaration" => return None,
+                _ => {}
+            }
+            cur = p;
+        }
+        None
+    }
+
+    /// A place by what its first members are: the exports of a file, the class that
+    /// declares a member, and what another name in an object stands for.
+    fn settled(&self, place: Place<'a>, depth: usize) -> Vec<Place<'a>> {
+        let Some(&first) = place.path.first() else { return vec![place] };
+        if depth > MAX_DEPTH {
+            return vec![place];
+        }
+        let rest = |held: Vec<Place<'a>>, from: usize| -> Vec<Place<'a>> {
+            held.iter().flat_map(|p| self.settled(p.with(&place.path[from..]), depth + 1)).collect()
+        };
+        if place.node.kind() == "program" {
+            let found = self.exported(place.file, first, 0);
+            return found.map(|(at, d)| rest(self.declared_as(at, d, depth + 1), 1)).unwrap_or_default();
+        }
+        if place.made && first == "*" {
+            // Any member, so also those of the classes it extends.
+            let (mut out, mut at) = (vec![place.clone()], (place.file, place.node));
+            for _ in 0..MAX_HOPS {
+                let Some(parent) = self.class(at.0, at.1).extends.and_then(|e| self.class_of(at.0, e)) else { break };
+                at = parent;
+                out.push(Place { file: at.0, node: at.1, ..place.clone() });
+            }
+            return out;
+        }
+        if place.made {
+            let Some(((at, class), m)) = self.member_of(place.file, place.node, first) else { return vec![place] };
+            let declared = Place { file: at, node: class, ..place.clone() };
+            if place.path.len() > 1 {
+                let itself = Place { path: vec![first], ..declared.clone() };
+                let mut held = m.value.map(|v| self.places(at, v, depth + 1).to_vec()).unwrap_or_default();
+                let ty = m.ty.and_then(|t| named_children(t).into_iter().find(|t| t.kind() == "type_identifier"));
+                if let Some(t) = ty.filter(|_| held.is_empty()) {
+                    let classes = self.places(at, t, depth + 1);
+                    held.extend(classes.iter().filter(|p| p.is_class() && p.path.is_empty()).map(|p| Place { made: true, ..p.clone() }));
+                }
+                if !held.is_empty() && !held.contains(&itself) {
+                    return rest(held, 1);
+                }
+            }
+            return vec![declared];
+        }
+        if place.node.kind() == "object" {
+            let src = self.src(place.file);
+            let mut object = place.node;
+            for (i, name) in place.path.iter().enumerate().take(place.path.len() - 1) {
+                let Some(v) = in_object(object, name, src) else { break };
+                let v = frozen(v, src);
+                if v.kind() != "object" {
+                    let held = self.places(place.file, v, depth + 1).to_vec();
+                    return if held.is_empty() { vec![place] } else { rest(held, i + 1) };
+                }
+                object = v;
+            }
+        }
+        vec![place]
+    }
+
+    /// What a file imports, declares and exports, read once.
+    fn listed(&self, fi: usize) -> std::rc::Rc<Listed<'a>> {
+        if let Some(known) = self.listed.borrow().get(&fi) {
+            return known.clone();
+        }
+        let src = self.src(fi);
+        let mut out = Listed::default();
+        for s in named_children(self.files[fi].tree_root()) {
+            let from = || s.child_by_field_name("source").and_then(|p| string_value(p, src));
+            if s.kind() == "import_statement" {
+                let Some(path) = from() else { continue };
+                walk(s, &mut |i| {
+                    let (name, original) = match i.kind() {
+                        "import_specifier" => {
+                            let Some(original) = i.child_by_field_name("name") else { return };
+                            (i.child_by_field_name("alias").unwrap_or(original), text(original, src))
+                        }
+                        "identifier" if i.parent().is_some_and(|p| p.kind() == "import_clause") => (i, "default"),
+                        "namespace_import" => {
+                            let Some(name) = named_children(i).last().copied() else { return };
+                            (name, "*")
+                        }
+                        _ => return,
+                    };
+                    out.imports.entry(text(name, src)).or_insert_with(|| (path.clone(), original));
+                });
+                continue;
+            }
+            let exports = s.kind() == "export_statement";
+            let declaration = if exports { s.child_by_field_name("declaration") } else { Some(s) };
+            if let Some(d) = declaration {
+                let all = if matches!(d.kind(), "lexical_declaration" | "variable_declaration") { named_children(d) } else { vec![d] };
+                out.top.extend(all.into_iter().filter_map(|d| Some((text(d.child_by_field_name("name")?, src), d))));
+            }
+            if !exports {
+                continue;
+            }
+            let parts = children(s);
+            if parts.iter().any(|c| c.kind() == "default")
+                && let Some(v) = s.child_by_field_name("value").or(declaration)
+            {
+                out.exports.entry("default").or_insert(if v.kind() == "identifier" { Exported::Named(v) } else { Exported::Here(v) });
+            }
+            if parts.iter().any(|c| c.kind() == "*") {
+                out.all_of.extend(from().and_then(|p| self.relative(fi, &p)));
+            }
+            for e in parts.into_iter().filter(|c| c.kind() == "export_clause").flat_map(named_children) {
+                let Some(original) = e.child_by_field_name("name") else { continue };
+                let name = text(e.child_by_field_name("alias").unwrap_or(original), src);
+                out.exports.entry(name).or_insert_with(|| match from() {
+                    Some(path) => Exported::From(path, text(original, src)),
+                    None => Exported::Named(original),
+                });
+            }
+        }
+        let out = std::rc::Rc::new(out);
+        self.listed.borrow_mut().insert(fi, out.clone());
+        out
     }
 
     /// The path a name is imported from, and what it is called there.
     fn imported(&self, fi: usize, name: Node<'a>) -> Option<(String, &'a str)> {
-        let src = self.src(fi);
-        let wanted = text(name, src);
-        for i in named_children(self.files[fi].tree_root()).into_iter().filter(|n| n.kind() == "import_statement") {
-            let mut found = None;
-            walk(i, &mut |s| {
-                if s.kind() == "import_specifier"
-                    && let Some(original) = s.child_by_field_name("name")
-                    && text(s.child_by_field_name("alias").unwrap_or(original), src) == wanted
-                {
-                    found = Some(text(original, src));
-                } else if s.kind() == "identifier" && s.parent().is_some_and(|p| p.kind() == "import_clause") && text(s, src) == wanted {
-                    found = Some("default");
-                } else if s.kind() == "namespace_import" && named_children(s).last().is_some_and(|n| text(*n, src) == wanted) {
-                    found = Some("*");
-                }
-            });
-            if let Some(original) = found {
-                return Some((string_value(i.child_by_field_name("source")?, src)?, original));
-            }
-        }
-        None
+        self.listed(fi).imports.get(text(name, self.src(fi))).cloned()
     }
 
     /// What declares a name at a node: a `const`, function, class or enum, in this file or the one it is imported from.
@@ -515,50 +825,48 @@ impl<'a> Names<'a> {
 
     /// A declaration at the top of a file.
     fn top(&self, fi: usize, name: &str) -> Option<Node<'a>> {
-        let src = self.src(fi);
-        let mut found = None;
-        for s in named_children(self.files[fi].tree_root()) {
-            let d = if s.kind() == "export_statement" { s.child_by_field_name("declaration") } else { Some(s) };
-            let Some(d) = d else { continue };
-            let all = if matches!(d.kind(), "lexical_declaration" | "variable_declaration") { named_children(d) } else { vec![d] };
-            found = all.into_iter().find(|d| d.child_by_field_name("name").is_some_and(|n| text(n, src) == name)).or(found);
+        self.listed(fi).top.get(name).copied()
+    }
+
+    /// What a file exports under a name, through the files it re-exports.
+    fn exported(&self, fi: usize, name: &'a str, depth: usize) -> Option<At<'a>> {
+        let key = (fi, name);
+        if let Some(known) = self.exported.borrow().get(&key) {
+            return *known;
+        }
+        let first = self.exporting.borrow().is_empty();
+        if depth > MAX_DEPTH || !self.exporting.borrow_mut().insert(key) {
+            return None;
+        }
+        let found = self.find_exported(fi, name, depth + 1);
+        // What was not found while others are asked may be in one of those.
+        if first || found.is_some() {
+            self.exported.borrow_mut().insert(key, found);
+        }
+        if first {
+            self.exporting.borrow_mut().clear();
         }
         found
     }
 
-    /// What a file exports under a name, through the files it re-exports.
-    fn exported(&self, fi: usize, name: &str, depth: usize) -> Option<At<'a>> {
-        if depth > MAX_HOPS {
+    fn find_exported(&self, fi: usize, name: &'a str, depth: usize) -> Option<At<'a>> {
+        let listed = self.listed(fi);
+        match listed.exports.get(name) {
+            Some(Exported::Here(v)) => return Some((fi, *v)),
+            Some(Exported::Named(v)) => return self.declaration(fi, *v, depth),
+            Some(Exported::From(path, original)) => return self.exported(self.file(fi, path, original)?, original, depth),
+            None => {}
+        }
+        if let Some(d) = listed.top.get(name) {
+            return Some((fi, *d));
+        }
+        if name == "default" {
             return None;
         }
-        let src = self.src(fi);
-        let exports: Vec<Node> = named_children(self.files[fi].tree_root()).into_iter().filter(|s| s.kind() == "export_statement").collect();
-        for e in &exports {
-            let from = e.child_by_field_name("source").and_then(|s| string_value(s, src));
-            if name == "default"
-                && let Some(v) = e.child_by_field_name("value").or_else(|| e.child_by_field_name("declaration"))
-                && children(*e).iter().any(|c| c.kind() == "default")
-            {
-                return if v.kind() == "identifier" { self.top(fi, text(v, src)).map(|d| (fi, d)) } else { Some((fi, v)) };
-            }
-            for s in named_children(*e).into_iter().filter(|c| c.kind() == "export_clause").flat_map(named_children) {
-                let Some(original) = s.child_by_field_name("name") else { continue };
-                if text(s.child_by_field_name("alias").unwrap_or(original), src) != name {
-                    continue;
-                }
-                return match from {
-                    Some(path) => self.exported(self.file(fi, &path, text(original, src))?, text(original, src), depth + 1),
-                    None => self.declaration(fi, original, depth + 1),
-                };
-            }
-        }
-        if let Some(d) = self.top(fi, name) {
-            return Some((fi, d));
-        }
-        // `export * from "./constants"`
-        exports.iter().filter(|e| children(**e).iter().any(|c| c.kind() == "*")).find_map(|e| {
-            let path = e.child_by_field_name("source").and_then(|s| string_value(s, src))?;
-            self.exported(self.relative(fi, &path)?, name, depth + 1)
+        listed.all_of.iter().find_map(|&at| {
+            let there = self.listed(at);
+            let may = !there.all_of.is_empty() || there.exports.contains_key(name) || there.top.contains_key(name);
+            may.then(|| self.exported(at, name, depth)).flatten()
         })
     }
 
@@ -594,20 +902,30 @@ impl<'a> Names<'a> {
         let alias = path.starts_with(['@', '~', '#', '$']);
         const ENDS: [&str; 8] = ["/index.ts", "/index.js", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"];
         // A package of the project itself: the path is one in its folder.
-        let local = self.packages.iter().find(|(_, name)| *name == package).map(|(dir, _)| dir.as_str());
-        if let Some(dir) = local {
+        let mut named = self.packages.iter().filter(|p| p.name == package);
+        let local = named.next();
+        if named.next().is_some() {
+            return None;
+        }
+        if let Some(p) = local {
             let inside = path[package.len()..].trim_start_matches('/');
-            let stems = [format!("{dir}{inside}"), format!("{dir}src/{inside}")].map(|s| s.trim_end_matches('/').to_string());
-            let exact = |f: &SourceFile| ENDS.iter().any(|x| f.rel.strip_suffix(x).is_some_and(|stem| stems.iter().any(|s| s == stem)));
-            if let Some(i) = self.files.iter().position(exact) {
-                return Some(i);
+            let one_of = |stems: &[String]| {
+                let stem = |f: &SourceFile| stems.iter().position(|s| ENDS.iter().any(|x| f.rel.strip_suffix(x) == Some(s)));
+                let found: Vec<(usize, usize)> = self.files.iter().enumerate().filter_map(|(i, f)| Some((stem(f)?, i))).collect();
+                let one = found.first().filter(|(s, _)| found.iter().all(|(other, _)| other == s));
+                (!found.is_empty()).then(|| one.map(|(_, i)| *i))
+            };
+            // What its `package.json` says, or else the usual places. Two of them are no answer.
+            let usual = [format!("{}{inside}", p.folder), format!("{}src/{inside}", p.folder)].map(|s| s.trim_end_matches('/').to_string());
+            if let Some(found) = one_of(&p.entries(inside)).or_else(|| one_of(&usual)) {
+                return found;
             }
         } else if self.installed.contains(&package) || !(alias || path.contains('/')) {
             // `import url from "url"` is Node's.
             return None;
         }
         // An alias is one of the package the file is in.
-        let within = local.unwrap_or_else(|| self.package(fi));
+        let within = local.map_or_else(|| self.package(fi), |p| p.folder.as_str());
         let here: Vec<&str> = self.files[fi].rel.split('/').collect();
         // An alias (`@env`, `~`) stands for a folder; the rest is a path under it.
         let rest = path.split_once('/').map(|(_, r)| r).filter(|_| alias);
@@ -678,41 +996,28 @@ impl<'a> Names<'a> {
                     let (at, m) = self.own(fi, self.class_around(n, src)?, name)?;
                     return m.value.or_else(|| m.method.filter(|g| is_getter(*g)).and_then(|g| returned(g))).map(|v| (at, v));
                 }
-                // Something gives it another value: it is not the one it starts with.
-                if self.written(fi, object, name) {
-                    return None;
-                }
                 let (mut at, mut d) = self.located(fi, object, depth + 1)?;
                 d = frozen(d, self.src(at));
                 if matches!(d.kind(), "identifier" | "member_expression") {
-                    if self.written(at, d, name) {
-                        return None;
-                    }
                     (at, d) = self.located(at, d, depth + 1)?;
                     d = frozen(d, self.src(at));
                 }
                 let src = self.src(at);
-                if d.kind() == "object" && sets_itself(d, name, src) {
+                // Something gives it another value: it is not the one it starts with.
+                let holder = if d.kind() == "object" { self.within(at, d) } else { Place::new(at, d) };
+                if self.changed(&holder.with(&[name])) {
                     return None;
                 }
                 let named =
                     |p: &Node| p.child_by_field_name("key").or_else(|| p.child_by_field_name("name")).is_some_and(|k| property_name(k, src) == name);
                 match d.kind() {
-                    "object" => {
-                        let parts = named_children(d);
-                        let i = parts.iter().rposition(|p| named(p) || p.kind() == "shorthand_property_identifier" && text(*p, src) == name)?;
-                        // A later `...other` may replace it.
-                        if parts[i..].iter().any(|p| p.kind() == "spread_element") {
-                            return None;
-                        }
-                        Some((at, parts[i].child_by_field_name("value").unwrap_or(parts[i])))
-                    }
+                    "object" => in_object(d, name, src).map(|v| (at, v)),
                     "enum_declaration" => {
                         let body = d.child_by_field_name("body")?;
                         named_children(body).into_iter().find(named)?.child_by_field_name("value").map(|v| (at, v))
                     }
                     k if CLASSES.contains(&k) => {
-                        let field = |m: &Node| m.kind() == "public_field_definition" && children(*m).iter().any(|c| text(*c, src) == "static");
+                        let field = |m: &Node| m.kind() == "public_field_definition" && is_static(*m, src);
                         let fields = d.child_by_field_name("body").map(named_children)?;
                         fields.into_iter().filter(field).find(named)?.child_by_field_name("value").map(|v| (at, v))
                     }
@@ -942,23 +1247,79 @@ fn declarators<'a>(n: Node<'a>, out: &mut Vec<Node<'a>>) {
     }
 }
 
-/// Does a method of an object give its member another value: `{ url: "/a", set(u) { this.url = u } }`?
-fn sets_itself(object: Node, name: &str, src: &str) -> bool {
-    let mut found = false;
-    if text(object, src).contains("this") {
-        walk(object, &mut |n| {
-            if !matches!(n.kind(), "assignment_expression" | "augmented_assignment_expression") {
-                return;
+/// The names of `var`s in the blocks and loops of a function or file, which are its own.
+fn hoisted<'a>(n: Node<'a>, inside: bool, out: &mut Vec<Node<'a>>) {
+    for c in named_children(n) {
+        if is_function(c) {
+            continue;
+        }
+        let var = match c.kind() {
+            "variable_declaration" if inside => named_children(c).into_iter().filter_map(|d| d.child_by_field_name("name")).collect(),
+            "for_in_statement" if c.child_by_field_name("kind").is_some_and(|k| k.kind() == "var") => {
+                c.child_by_field_name("left").into_iter().collect()
             }
-            found |= n.child_by_field_name("left").map(targets).unwrap_or_default().iter().any(|t| {
-                let member = t.child_by_field_name("property").or_else(|| t.child_by_field_name("index"));
-                let other = |m: Node| m.kind() != "property_identifier" && m.kind() != "string";
-                t.child_by_field_name("object").is_some_and(|o| o.kind() == "this")
-                    && member.is_some_and(|m| other(m) || text(m, src).trim_matches(['"', '\'']) == name)
-            });
-        });
+            _ => Vec::new(),
+        };
+        out.extend(var.into_iter().flat_map(targets));
+        hoisted(c, inside || c.kind() == "statement_block", out);
     }
-    found
+}
+
+/// The name of a property, if it is written as one.
+fn key<'a>(n: Node<'a>, src: &'a str) -> Option<&'a str> {
+    match n.kind() {
+        "property_identifier" | "private_property_identifier" => Some(text(n, src)),
+        "string" => Some(text(n, src).trim_matches(['"', '\''])),
+        _ => None,
+    }
+}
+
+/// The member that `config.url` or `config["url"]` takes; `*` when it is not known which.
+fn part<'a>(n: Node<'a>, src: &'a str) -> Option<&'a str> {
+    match n.kind() {
+        "member_expression" => Some(text(n.child_by_field_name("property")?, src)),
+        "subscript_expression" => Some(n.child_by_field_name("index").and_then(|i| key(i, src)).unwrap_or("*")),
+        _ => None,
+    }
+}
+
+/// The members a name is taken from in a pattern: `api`, `url` for `u` in `{ api: { url: u } }`.
+fn unpacked<'a>(pattern: Node<'a>, name: &str, src: &'a str) -> Option<Vec<&'a str>> {
+    match pattern.kind() {
+        "object_pattern" => named_children(pattern).into_iter().find_map(|p| match p.kind() {
+            "shorthand_property_identifier_pattern" => (text(p, src) == name).then(|| vec![text(p, src)]),
+            "object_assignment_pattern" => {
+                let left = p.child_by_field_name("left")?;
+                (text(left, src) == name).then(|| vec![text(left, src)])
+            }
+            "pair_pattern" => {
+                let mut path = vec![key(p.child_by_field_name("key")?, src)?];
+                path.extend(unpacked(p.child_by_field_name("value")?, name, src)?);
+                Some(path)
+            }
+            _ => None,
+        }),
+        "assignment_pattern" => unpacked(pattern.child_by_field_name("left")?, name, src),
+        "identifier" => (text(pattern, src) == name).then(Vec::new),
+        _ => None,
+    }
+}
+
+/// The value of a member written in an object. None when a later `...other` may replace it.
+fn in_object<'a>(object: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
+    let parts = named_children(object);
+    let i = parts.iter().rposition(|p| match p.kind() {
+        "shorthand_property_identifier" => text(*p, src) == name,
+        _ => p.child_by_field_name("key").or_else(|| p.child_by_field_name("name")).is_some_and(|k| property_name(k, src) == name),
+    })?;
+    if parts[i..].iter().any(|p| p.kind() == "spread_element") {
+        return None;
+    }
+    Some(parts[i].child_by_field_name("value").unwrap_or(parts[i]))
+}
+
+fn is_static(member: Node, src: &str) -> bool {
+    children(member).iter().any(|c| text(*c, src) == "static")
 }
 
 /// Is the parameter a name stands for given another value in its function?

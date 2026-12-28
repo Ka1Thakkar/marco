@@ -274,7 +274,7 @@ pub(crate) fn append(
     facts: &Facts,
     calls: &CallIndex,
     installed: &BTreeSet<String>,
-    packages: &[(String, String)],
+    packages: &[crate::source::Package],
 ) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.

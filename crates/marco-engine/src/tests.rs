@@ -7818,3 +7818,111 @@ export function e(x: any) { let url = '/e'; if (x) { url += '?all=1'; } fetch(ur
     let expected = ["a GET {path}/x medium", "b GET {?} low", "c GET {?} low", "d GET {?} low", "e GET /e high", "load GET {?} low"];
     assert_eq!(found, expected);
 }
+
+#[test]
+fn an_object_changed_under_another_name_is_not_stated() {
+    let config = r#"
+export const a = { url: "/first" };
+export const b = { url: "/first" };
+export const c = { deep: { url: "/first" } };
+export const d = { deep: { url: "/first" }, set(u: string) { this.deep.url = u; } };
+export const e = { url: "/first", set(o: any) { Object.assign(this, o); } };
+export const f = { url: "/first" };
+export const g = { url: "/first" };
+export const i = { url: "/same" };
+export class H { static url = "/first"; static set(u: string) { this.url = u; } }
+export class J { static url = "/first"; }
+export class K { url = "/first"; load() { return fetch(this.url); } }
+export class L { url = "/same"; load() { return fetch(this.url); } }
+export const k = new K();
+"#;
+    let boot = r#"
+import { a, b, c, i, J, k } from "./config";
+const other = a;
+function set(o: any, u: string) { o.url = u; }
+function look(o: any, l: any) { l.url = "/x"; return o.url; }
+export async function boot(u: string) {
+  other.url = u; set(b, u); look(i, {});
+  const { deep } = c; deep.url = u;
+  const { f } = await import("./config"); f.url = u;
+  const j = J; j.url = u;
+  const mine = k; mine.url = u;
+}
+"#;
+    let old = "const { g } = require('./config');\ng.url = process.argv[2];\n";
+    let calls = r#"
+import { a, b, c, d, e, f, g, H, i, J } from "./config";
+export function fa() { fetch(a.url); }
+export function fb() { fetch(b.url); }
+export function fc() { fetch(c.deep.url); }
+export function fd() { fetch(d.deep.url); }
+export function fe() { fetch(e.url); }
+export function ff() { fetch(f.url); }
+export function fg() { fetch(g.url); }
+export function fh() { fetch(H.url); }
+export function fi() { fetch(i.url); }
+export function fj() { fetch(J.url); }
+"#;
+    let found = calls_of(&[("config.ts", config), ("boot.ts", boot), ("old.js", old), ("calls.ts", calls)], &[]);
+    let mut expected: Vec<String> = ["fa", "fb", "fc", "fd", "fe", "ff", "fg", "fh", "fj", "load"].map(|f| format!("{f} GET {{?}} low")).into();
+    expected.extend(["fi GET /same high".into(), "load GET /same high".into()]);
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_package_of_the_project_is_the_file_its_manifest_names() {
+    let files = [
+        ("package.json", "{}"),
+        (
+            "packages/a/package.json",
+            r#"{ "name": "@acme/a", "exports": { ".": { "types": "./dist/index.d.ts", "import": "./src/client.ts" }, "./*": "./src/parts/*.ts" } }"#,
+        ),
+        ("packages/a/src/client.ts", "export const A = '/a';\n"),
+        ("packages/a/src/parts/users.ts", "export const USERS = '/users';\n"),
+        ("packages/a/index.ts", "export const A = '/stale';\n"),
+        ("packages/b/package.json", r#"{ "name": "@acme/b" }"#),
+        ("packages/b/index.ts", "export const B = '/one';\n"),
+        ("packages/b/src/index.ts", "export const B = '/two';\n"),
+        ("examples/c/package.json", r#"{ "name": "@acme/c" }"#),
+        ("examples/c/index.ts", "export const C = '/example';\n"),
+        ("packages/c/package.json", r#"{ "name": "@acme/c" }"#),
+        ("packages/c/index.ts", "export const C = '/c';\n"),
+        ("app/package.json", "{}"),
+        (
+            "app/a.ts",
+            "import { A } from '@acme/a';\nimport { USERS } from '@acme/a/users';\nimport { B } from '@acme/b';\nimport { C } from '@acme/c';\n\
+             export function a() { fetch(A); }\nexport function u() { fetch(USERS); }\nexport function b() { fetch(B); }\nexport function c() { fetch(C); }\n",
+        ),
+    ];
+    assert_eq!(calls_of(&files, &[]), ["a GET /a medium", "b GET {?} low", "c GET {?} low", "u GET /users medium"]);
+}
+
+#[test]
+fn a_var_of_a_block_and_a_parent_by_another_name_are_seen() {
+    let base = "export class Base { url = '/base'; load() { return fetch(this.url); } }\nexport class Two { url = '/two'; list() { return fetch(this.url); } }\n";
+    let old = "const { Base } = require('./base');\nclass Sub extends Base { url = '/sub'; }\n";
+    let two = "import * as all from './base';\nconst Parent = all.Two;\nexport class Sub extends Parent { url = '/sub'; }\n";
+    let code = r#"
+const B = "/b";
+export function a(o: any) { for (var B of o) {} fetch(`${B}/a`); }
+export function b(o: any) { if (o) { var B = o; } fetch(`${B}/b`); }
+export function c(o: any) { if (o) { const B = o; } fetch(`${B}/c`); }
+"#;
+    let found = calls_of(&[("base.js", base), ("old.js", old), ("two.ts", two), ("code.ts", code)], &[]);
+    let expected = ["a GET {B}/a medium", "b GET {B}/b medium", "c GET /b/c high", "list GET {?} low", "load GET {?} low"];
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn files_that_export_all_of_each_other_end() {
+    let mut files = vec![("index.ts".to_string(), (0..60).map(|i| format!("export * from './m{i}';\n")).collect::<String>())];
+    files.extend((0..60).map(|i| (format!("m{i}.ts"), format!("export * from './index';\nexport const C{i} = '/c{i}';\n"))));
+    files.push((
+        "u.ts".into(),
+        "import { NONE } from './index';\nimport { C59 } from './m0';\nexport function a() { fetch(NONE); }\nexport function b() { fetch(C59); }\n"
+            .into(),
+    ));
+    let files: Vec<(&str, &str)> = files.iter().map(|(rel, text)| (rel.as_str(), text.as_str())).collect();
+    assert_eq!(calls_of(&files, &[]), ["a GET {?} low", "b GET /c59 high"]);
+}

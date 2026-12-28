@@ -96,7 +96,7 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         packages: sources
             .iter()
             .filter(|(rel, _)| *rel == "package.json" || rel.ends_with("/package.json"))
-            .map(|(rel, text)| source::package(rel, text))
+            .map(|(rel, text)| source::Package::new(rel, text))
             .collect(),
         has_package_json: !npm.is_empty(),
         schemas,
