@@ -95,6 +95,8 @@ pub(crate) struct Workspace {
     pub files: Vec<SourceFile>,
     /// Dependencies from every `package.json` (empty when there is none).
     pub npm_dependencies: BTreeSet<String>,
+    /// The folder of every `package.json` (`apps/web/`, or empty for the root) and the name in it.
+    pub packages: Vec<Package>,
     pub has_package_json: bool,
     /// Schema files in other languages (`*.prisma`).
     pub schemas: Vec<TextFile>,
@@ -110,7 +112,7 @@ const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "js", "jsx", "mts", "cts", "m
 
 /// What one walked path contributes to the workspace.
 enum Loaded {
-    Package(Vec<String>),
+    Package(Vec<String>, Package),
     Schema(TextFile),
     Sql(TextFile),
     Lang((usize, crate::lang::Claim)),
@@ -136,6 +138,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     let mut ws = Workspace {
         files: Vec::new(),
         npm_dependencies: BTreeSet::new(),
+        packages: Vec::new(),
         has_package_json: false,
         schemas: Vec::new(),
         sql: Vec::new(),
@@ -144,7 +147,8 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     };
     for item in loaded.into_iter().flatten() {
         match item {
-            Loaded::Package(deps) => {
+            Loaded::Package(deps, package) => {
+                ws.packages.push(package);
                 ws.has_package_json = true;
                 ws.npm_dependencies.extend(deps);
             }
@@ -182,8 +186,8 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
         }
     }
     if path.file_name().and_then(|n| n.to_str()) == Some("package.json") && !rel.contains("node_modules/") {
-        let deps = std::fs::read_to_string(path).map(|text| package_dependencies(&text)).unwrap_or_default();
-        out.push(Loaded::Package(deps));
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        out.push(Loaded::Package(package_dependencies(&text), Package::new(&rel, &text)));
         return out;
     }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return out };
@@ -234,6 +238,56 @@ pub fn reads(rel: &str) -> bool {
     match crate::lang::for_path(rel) {
         Some((_, l)) => !l.skips(rel),
         None => crate::lang::LANGUAGES.iter().any(|l| l.resource(rel) && !l.skips(rel)),
+    }
+}
+
+/// A package of the project.
+#[derive(Default)]
+pub(crate) struct Package {
+    pub folder: String,
+    pub name: String,
+    /// The files its `package.json` gives for a path in it: (`.` or `./routes`, `./src/routes.ts`).
+    exports: Vec<(String, String)>,
+}
+
+impl Package {
+    pub(crate) fn new(rel: &str, text: &str) -> Self {
+        fn files(v: &serde_json::Value, path: &str, out: &mut Vec<(String, String)>) {
+            match v {
+                serde_json::Value::String(file) => out.push((path.to_string(), file.clone())),
+                serde_json::Value::Array(all) => all.iter().for_each(|v| files(v, path, out)),
+                // By path, or by condition: `{ "import": .., "types": .. }`.
+                serde_json::Value::Object(all) => all.iter().for_each(|(k, v)| files(v, if k.starts_with('.') { k } else { path }, out)),
+                _ => {}
+            }
+        }
+        let json: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let mut exports = Vec::new();
+        match json.get("exports") {
+            Some(all) => files(all, ".", &mut exports),
+            None => ["main", "module", "types", "typings", "source"].iter().filter_map(|k| json.get(*k)).for_each(|v| files(v, ".", &mut exports)),
+        }
+        let name = json.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        Package { folder: rel.trim_end_matches("package.json").to_string(), name: name.to_string(), exports }
+    }
+
+    /// The files a path in the package stands for, without their endings.
+    pub(crate) fn entries(&self, inside: &str) -> Vec<String> {
+        let wanted = if inside.is_empty() { ".".to_string() } else { format!("./{inside}") };
+        let file = |(path, file): &(String, String)| {
+            let file = match path.split_once('*') {
+                _ if *path == wanted => file.clone(),
+                Some((start, end)) => file.replace('*', wanted.strip_prefix(start)?.strip_suffix(end)?),
+                None => return None,
+            };
+            let file = file.trim_start_matches("./").trim_end_matches('/');
+            let stem = [".d.ts", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cjs", ".cts"].iter().find_map(|x| file.strip_suffix(x));
+            Some(format!("{}{}", self.folder, stem.unwrap_or(file)))
+        };
+        let mut all: Vec<String> = self.exports.iter().filter_map(file).collect();
+        all.sort();
+        all.dedup();
+        all
     }
 }
 

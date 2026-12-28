@@ -241,6 +241,7 @@ mod tests {
         let ws = crate::source::Workspace {
             files,
             npm_dependencies: Default::default(),
+            packages: Vec::new(),
             has_package_json: true,
             schemas: Vec::new(),
             sql: Vec::new(),
@@ -273,6 +274,7 @@ mod tests {
         let ws = crate::source::Workspace {
             files,
             npm_dependencies: Default::default(),
+            packages: Vec::new(),
             has_package_json: true,
             schemas: Vec::new(),
             sql: Vec::new(),

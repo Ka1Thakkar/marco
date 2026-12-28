@@ -5,62 +5,79 @@ use marco_graph::{Confidence, Edge, EdgeKind, Graph, Node as GraphNode, NodeKind
 use serde_json::json;
 use tree_sitter::Node;
 
-use crate::angular::{Names, hidden, reassigned};
+use crate::angular::{Names, reassigned};
 use crate::callers::CallIndex;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
 use crate::syntax::{args, is_function, loc, named_children, property_name, text, unwrap_expr, walk};
 
+/// What a scope declares by itself, each with its name: variables, functions,
+/// classes, parameters and imports, but not what a scope inside of it does.
+pub(crate) fn declared<'a>(scope: Node<'a>, src: &'a str, found: &mut dyn FnMut(&'a str, Node<'a>)) {
+    fn visit<'a>(n: Node<'a>, root: Node<'a>, src: &'a str, found: &mut dyn FnMut(&'a str, Node<'a>)) {
+        if n != root && (is_function(n) || matches!(n.kind(), "statement_block" | "class_declaration")) {
+            if let Some(name) = n.child_by_field_name("name") {
+                found(text(name, src), n);
+            }
+            return;
+        }
+        match n.kind() {
+            "variable_declarator" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    found(text(name, src), n);
+                }
+                return;
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(name) = n.child_by_field_name("pattern") {
+                    found(text(name, src), n);
+                }
+            }
+            "identifier" if n.parent().is_some_and(|p| p.kind() == "formal_parameters") => found(text(n, src), n),
+            "import_statement" => {
+                for c in named_children(n).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children) {
+                    match c.kind() {
+                        "identifier" => found(text(c, src), n),
+                        "namespace_import" => named_children(c).last().iter().for_each(|i| found(text(**i, src), n)),
+                        "named_imports" => {
+                            for i in named_children(c) {
+                                if let Some(name) = i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")) {
+                                    found(text(name, src), n);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in named_children(n) {
+            visit(c, root, src, found);
+        }
+    }
+    visit(scope, scope, src, found);
+}
+
+/// Does a node have names of its own?
+pub(crate) fn is_scope(n: Node) -> bool {
+    matches!(n.kind(), "program" | "statement_block") || is_function(n)
+}
+
 /// Find the nearest lexical binding, including parameters that shadow constants.
-pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &'a str) -> Option<Node<'a>> {
     let mut scope = at.parent();
     while let Some(s) = scope {
-        if matches!(s.kind(), "program" | "statement_block") || is_function(s) {
+        if is_scope(s) {
             if is_function(s) && s.child_by_field_name("parameter").is_some_and(|p| text(p, src) == name) {
                 return Some(s);
             }
             let mut found = None;
-            fn visit<'a>(n: Node<'a>, root: Node<'a>, name: &str, src: &str, found: &mut Option<Node<'a>>) {
-                if n != root && (is_function(n) || matches!(n.kind(), "statement_block" | "class_declaration")) {
-                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
-                        *found = Some(n);
-                    }
-                    return;
+            declared(s, src, &mut |n, d| {
+                if n == name {
+                    found = Some(d);
                 }
-                if n.kind() == "variable_declarator" {
-                    if n.child_by_field_name("name").is_some_and(|v| text(v, src) == name) {
-                        *found = Some(n);
-                    }
-                    return;
-                }
-                if matches!(n.kind(), "required_parameter" | "optional_parameter")
-                    && n.child_by_field_name("pattern").is_some_and(|v| text(v, src) == name)
-                {
-                    *found = Some(n);
-                    return;
-                }
-                if n.kind() == "identifier" && text(n, src) == name && n.parent().is_some_and(|p| p.kind() == "formal_parameters") {
-                    *found = Some(n);
-                    return;
-                }
-                if n.kind() == "import_statement"
-                    && named_children(n).into_iter().filter(|c| c.kind() == "import_clause").flat_map(named_children).any(|c| match c.kind() {
-                        "identifier" => text(c, src) == name,
-                        "namespace_import" => named_children(c).last().is_some_and(|i| text(*i, src) == name),
-                        "named_imports" => named_children(c)
-                            .iter()
-                            .any(|i| i.child_by_field_name("alias").or_else(|| i.child_by_field_name("name")).is_some_and(|v| text(v, src) == name)),
-                        _ => false,
-                    })
-                {
-                    *found = Some(n);
-                    return;
-                }
-                for c in named_children(n) {
-                    visit(c, root, name, src, found);
-                }
-            }
-            visit(s, s, name, src, &mut found);
+            });
             if found.is_some() {
                 return found;
             }
@@ -70,18 +87,21 @@ pub(crate) fn binding<'a>(at: Node<'a>, name: &str, src: &str) -> Option<Node<'a
     None
 }
 
-fn constant<'a>(n: Node<'a>, src: &str) -> Option<Node<'a>> {
+fn constant<'a>(n: Node<'a>, src: &'a str) -> Option<Node<'a>> {
     if !matches!(n.kind(), "identifier" | "shorthand_property_identifier") {
         return None;
     }
-    let b = binding(n, text(n, src), src)?;
+    constant_at(binding(n, text(n, src), src)?, src)
+}
+
+fn constant_at<'a>(b: Node<'a>, src: &str) -> Option<Node<'a>> {
     if b.kind() != "variable_declarator" || !b.parent().is_some_and(|p| text(p, src).starts_with("const ")) {
         return None;
     }
     b.child_by_field_name("value")
 }
 
-fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> {
+fn resolve_object<'a>(n: Node<'a>, src: &'a str, depth: usize) -> Option<Node<'a>> {
     if depth > 16 {
         return None;
     }
@@ -89,7 +109,7 @@ fn resolve_object<'a>(n: Node<'a>, src: &str, depth: usize) -> Option<Node<'a>> 
     if n.kind() == "object" { Some(n) } else { resolve_object(constant(n, src)?, src, depth + 1) }
 }
 
-pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
+pub(crate) fn property<'a>(n: Node<'a>, key: &str, src: &'a str) -> Option<Node<'a>> {
     let obj = resolve_object(n, src, 0)?;
     let mut value = None;
     for p in named_children(obj) {
@@ -135,8 +155,13 @@ pub(crate) fn value_in<'a>(n: Node<'a>, src: &'a str, depth: usize, bound: &Hash
         "number" => text(n, src).to_string(),
         "identifier" | "shorthand_property_identifier" => match bound.get(text(n, src)) {
             Some(v) => v.clone(),
-            None if names.is_some() && hidden(n, src) => "{?}".into(),
-            None => constant(n, src).map(|v| value_in(v, src, depth + 1, &HashMap::new(), names)).unwrap_or_else(elsewhere),
+            None if names.is_some_and(|(names, fi)| names.hidden(fi, n)) => "{?}".into(),
+            None => match names {
+                Some((names, fi)) => names.binding(fi, n, text(n, src)).and_then(|b| constant_at(b, src)),
+                None => constant(n, src),
+            }
+            .map(|v| value_in(v, src, depth + 1, &HashMap::new(), names))
+            .unwrap_or_else(elsewhere),
         },
         "template_string" => {
             let mut out = String::new();
@@ -203,7 +228,7 @@ fn axios_root(n: Node<'_>, src: &str) -> bool {
 }
 
 /// A client is axios itself, or a const initialized by axios.create(config).
-fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
+fn client<'a>(n: Node<'a>, src: &'a str) -> Option<Option<Node<'a>>> {
     if axios_root(n, src) {
         return Some(None);
     }
@@ -218,7 +243,39 @@ fn client<'a>(n: Node<'a>, src: &str) -> Option<Option<Node<'a>>> {
     Some(args(init).first().copied())
 }
 
-pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, calls: &CallIndex) {
+/// The config files of Next.js apps served under a `basePath`, and that path. The code
+/// of an app writes it in front of the app's own routes.
+fn base_paths<'a>(files: &'a [SourceFile], names: &Names<'a>) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (fi, file) in files.iter().enumerate() {
+        if !file.rel.rsplit('/').next().is_some_and(|name| name.starts_with("next.config.")) {
+            continue;
+        }
+        walk(file.tree_root(), &mut |n| {
+            let set = match n.kind() {
+                "pair" if n.child_by_field_name("key").is_some_and(|k| property_name(k, &file.text) == "basePath") => n.child_by_field_name("value"),
+                "shorthand_property_identifier" if text(n, &file.text) == "basePath" => Some(n),
+                _ => None,
+            };
+            // One of the config itself, not `env: { basePath }` in it.
+            let inner = n.parent().and_then(|o| o.parent()).is_some_and(|p| matches!(p.kind(), "pair" | "array"));
+            let path = set.filter(|_| !inner).map(|v| names.value(fi, v)).unwrap_or_default();
+            if path.len() > 1 && path.starts_with('/') && !path.contains('{') {
+                out.push((fi, path));
+            }
+        });
+    }
+    out
+}
+
+pub(crate) fn append(
+    graph: &mut Graph,
+    files: &[SourceFile],
+    facts: &Facts,
+    calls: &CallIndex,
+    installed: &BTreeSet<String>,
+    packages: &[crate::source::Package],
+) {
     // Most calls are unrelated to HTTP. Filter their receiver names before doing
     // lexical lookup, which would otherwise repeatedly scan large module scopes.
     let candidates: Vec<BTreeSet<String>> = files
@@ -246,7 +303,8 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             names
         })
         .collect();
-    let angular_names = Names::new(files, calls);
+    let shared = Names::new(files, calls, installed, packages);
+    let base_paths = base_paths(files, &shared);
     for (fi, range, library) in &facts.http {
         let file = &files[*fi];
         let src = &file.text;
@@ -259,8 +317,9 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         let mut base = None;
         let mut default_method = None;
         let mut angular = false;
+        shared.take_guessed();
         let (url, method, config) = if library == "fetch" {
-            if binding(f, "fetch", src).is_some() {
+            if shared.binding(*fi, f, "fetch").is_some() {
                 continue;
             }
             let config = arguments.get(1).copied();
@@ -271,9 +330,8 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             } else {
                 (f, None)
             };
-            angular_names.take_guessed();
             let verb = matches!(method, Some("get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "jsonp" | "request"));
-            angular = verb && angular_names.is_client(*fi, receiver);
+            angular = verb && shared.is_client(*fi, receiver);
             if !angular && (receiver.kind() != "identifier" || !candidates[*fi].contains(text(receiver, src))) {
                 continue;
             }
@@ -286,7 +344,7 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             base = defaults.and_then(|c| property(c, "baseURL", src));
             match method {
                 Some("request") if angular => {
-                    let Some((method, url)) = angular_names.request(*fi, call) else { continue };
+                    let Some((method, url)) = shared.request(*fi, call) else { continue };
                     (Some(url), Some(if method.contains('{') { "{?}".into() } else { method }), None)
                 }
                 _ if angular => (arguments.first().copied(), method.map(|m| if m == "jsonp" { "GET".into() } else { m.to_uppercase() }), None),
@@ -311,14 +369,12 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
             default_method.map(|m| value(m, src, 0).to_uppercase()).unwrap_or_else(|| "GET".into())
         });
         let library = if angular { "angular" } else { library.as_str() };
-        // Only Angular's names are followed into classes and other files.
-        let within = |fi: usize| angular.then_some((&angular_names, fi));
-        let read = |fi: usize, n| value_in(n, &files[fi].text, 0, &HashMap::new(), within(fi));
+        let read = |fi: usize, n| shared.value(fi, n);
         let raw = url.or(config).map(|n| text(n, src)).unwrap_or("{?}");
         if library == "axios" {
             base = config.and_then(|c| property(c, "baseURL", src)).or(base);
         }
-        let base = base.map(|b| value(b, src, 0));
+        let base = base.map(|b| read(*fi, b));
         // Inside a wrapper (`const api = (path) => fetch(`/api${path}`)`), each caller names
         // its own URL: the first parameter the URL uses is bound to what each caller passes.
         let mut sites = Vec::new();
@@ -336,23 +392,31 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                 }
                 let mut passed = calls.passed(*fi, ident);
                 if angular {
-                    passed.extend(angular_names.passed(*fi, ident));
+                    passed.extend(shared.passed(*fi, ident));
                 }
                 if passed.is_empty() {
                     continue;
                 }
                 // Only callers whose value is known; the wrapper keeps its own reading for the rest.
                 let mut unknown = false;
+                let own = read(*fi, u);
                 for (cf, c, a) in passed {
                     let v = read(cf, a);
                     if v.contains("{?}") {
                         unknown = true;
                         continue;
                     }
-                    sites.push((cf, c, value_in(u, src, 0, &HashMap::from([(name, v)]), within(*fi))));
+                    let partly = v.contains('{');
+                    let url = value_in(u, src, 0, &HashMap::from([(name, v)]), Some((&shared, *fi)));
+                    // What is known of it is lost on the way: `encodeURIComponent(name)`.
+                    if partly && url == own && url.contains("{?}") {
+                        unknown = true;
+                        continue;
+                    }
+                    sites.push((cf, c, url));
                 }
                 if unknown && !sites.is_empty() {
-                    sites.push((*fi, call, read(*fi, u)));
+                    sites.push((*fi, call, own));
                 }
                 break;
             }
@@ -360,12 +424,20 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
         if sites.is_empty() {
             sites.push((*fi, call, url.map(|n| read(*fi, n)).unwrap_or_else(|| "{?}".into())));
         }
-        let guessed = angular_names.take_guessed();
+        let guessed = shared.take_guessed();
         for (site, at, mut url) in sites {
             if let Some(base) = base.as_ref().filter(|_| !url.contains("://") && !url.starts_with("//")) {
                 url = format!("{}/{}", base.trim_end_matches('/'), url.trim_start_matches('/'));
             }
             let file = &files[site];
+            if let Some((_, path)) = base_paths.iter().find(|(config, _)| shared.in_app(*config, site))
+                && let Some(rest) = url.strip_prefix(path.as_str()).filter(|r| r.is_empty() || r.starts_with(['/', '?', '{']))
+            {
+                url = format!("{{basePath}}{rest}");
+            }
+            if !url.is_empty() && url.replace("{?}", "").is_empty() {
+                url = "{?}".into();
+            }
             let confidence = if url == "{?}" || method == "{?}" {
                 Confidence::Low
             } else if url.contains('{') || guessed {
