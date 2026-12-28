@@ -375,9 +375,10 @@ pub(crate) fn append(graph: &mut Graph, files: &[SourceFile], facts: &Facts, cal
                         unknown = true;
                         continue;
                     }
+                    let partly = v.contains('{');
                     let url = value_in(u, src, 0, &HashMap::from([(name, v)]), Some((&shared, *fi)));
-                    // What the caller passes is lost on the way: `encodeURIComponent(name)`.
-                    if url == own && url.contains("{?}") {
+                    // What is known of it is lost on the way: `encodeURIComponent(name)`.
+                    if partly && url == own && url.contains("{?}") {
                         unknown = true;
                         continue;
                     }

@@ -836,7 +836,7 @@ The URLs of `fetch` and axios are now read with the same names as Angular's: con
 
 * **What stays unknown.** A name that is given another value (also `page++`), one of an npm package, and one a parameter or local hides. A file found through an alias (`@/config`) is a guess, so the call is medium at most.
 * **Next.js.** Code writes the `basePath` of `next.config` in front of the app's own routes, which do not have it. It is shown as `{basePath}`, so those calls still find their route.
-* **Wrappers.** A caller of a wrapper only gets a request of its own when what it passes shows in the URL.
+* **Wrappers.** A caller of a wrapper that passes a partly known value only gets a request of its own when that shows in the URL.
 
 | Repository | What changed |
 | --- | --- |

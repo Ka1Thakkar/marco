@@ -7678,11 +7678,14 @@ fn a_counter_in_a_url_and_a_name_lost_in_a_wrapper_stay_unknown() {
     let code = r#"
 export async function pages() { let page = 1; while (true) { await fetch(`/api/all?page=${page}`); page++; } }
 const send = (name: string) => fetch(`/api/${encodeURIComponent(name)}`);
-export function one() { return send("one"); }
-export function two() { return send("two"); }
+export function one(id: string) { return send(`one/${id}`); }
+const list = (name: string) => fetch(`/list?name=${encodeURIComponent(name)}`);
+export function two() { return list("two"); }
 "#;
     let g = index_sources(&[("a.ts", code)], &[]).unwrap();
-    let mut to: Vec<&str> = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests).map(|e| e.to.as_str()).collect();
-    to.sort();
-    assert_eq!(to, ["endpoint:http:GET /api/all?page={page}", "endpoint:http:GET /api/{?}"]);
+    let requests = g.edges.iter().filter(|e| e.kind == marco_graph::EdgeKind::Requests);
+    let mut found: Vec<String> = requests.map(|e| format!("{} {}", e.from.rsplit(':').next().unwrap(), &e.to["endpoint:http:".len()..])).collect();
+    found.sort();
+    // A caller that passes a known text is shown, though the URL does not tell it.
+    assert_eq!(found, ["pages GET /api/all?page={page}", "send GET /api/{?}", "two GET /list?name={?}"]);
 }
