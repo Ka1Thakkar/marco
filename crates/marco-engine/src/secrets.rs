@@ -172,8 +172,18 @@ fn known(text: &str, found: &mut Vec<Range<usize>>) {
     }
     let mut done = 0;
     for (i, sign) in text.match_indices("PRIVATE KEY-----") {
+        // In the body of the one before.
+        if i < done {
+            continue;
+        }
         let Some(begin) = text[done..i].rfind("-----BEGIN ").map(|b| done + b).filter(|b| i - b < 40) else { continue };
         let body = i + sign.len();
+        // `x.startsWith("-----BEGIN PRIVATE KEY-----")` has no key.
+        let key: String = text[body..].chars().take(64).collect::<String>().replace("\\r", " ").replace("\\n", " ");
+        let key = key.trim_start_matches(|c: char| c.is_whitespace() || "\"'`+,\\".contains(c));
+        if key.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/')).count() < 16 {
+            continue;
+        }
         done = text[body..].find("-----END ").map_or(text.len(), |e| body + e);
         found.push(begin..done);
         if done == text.len() {

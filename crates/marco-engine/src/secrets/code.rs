@@ -28,7 +28,7 @@ fn plain(name: &str) -> String {
 }
 
 fn secret(name: &str) -> bool {
-    const ALSO: [&str; 5] = ["authorization", "passphrase", "signingkey", "encryptionkey", "authkey"];
+    const ALSO: [&str; 6] = ["authorization", "passphrase", "passwordhash", "signingkey", "encryptionkey", "authkey"];
     names_secret(name) || ALSO.iter().any(|w| plain(name).ends_with(w))
 }
 
@@ -39,6 +39,12 @@ fn key(text: &str) -> bool {
 
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80
+}
+
+/// Does a name hold texts to show, `errors.password = "Required"`?
+fn is_label(name: &str) -> bool {
+    let name = plain(name);
+    ["error", "message", "label", "placeholder"].iter().any(|w| name.trim_end_matches('s').ends_with(w))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,8 +72,18 @@ struct Frame<'a> {
     /// The name or text read last, and what it is a member of.
     last: &'a str,
     of: &'a str,
+    /// The name before `last`.
+    prior: &'a str,
+    /// Was a text read before an `if`: `"x" if password else "y"`?
+    picked: bool,
     /// Every argument is a secret.
     all: bool,
+    /// But not after a variable was given: `setToken(token, "session")`.
+    one: bool,
+    /// All but the first are: `basicAuth("user", "x")`.
+    pair: bool,
+    /// The values are texts to show, whatever their names are.
+    labels: bool,
     /// Only a text that stands alone is: `apiKey={"x"}`.
     lone: bool,
     /// Names and values take turns: `set("password", "x")`.
@@ -75,6 +91,10 @@ struct Frame<'a> {
     /// The call reads a setting, for a secret or not: `getenv("X", "default")`.
     reads: bool,
     wanted: bool,
+    /// The call finds what its first text names: `headers.get("X-Api-Key")`.
+    gets: bool,
+    /// It only changes the type of a value.
+    same: bool,
     /// The call compares its arguments.
     compares: bool,
     /// `x["name"]`
@@ -85,11 +105,23 @@ struct Frame<'a> {
     /// The text read last, and one that is compared with what follows.
     text: Range<usize>,
     other: Option<Range<usize>>,
+    /// Which of the values between commas have a secret's name, those of the list
+    /// before, and whether `VALUES` follows it: `(user, password) VALUES ('u', 'x')`.
+    position: u32,
+    names: u64,
+    columns: u64,
+    values: bool,
+    row: bool,
 }
 
 impl<'a> Frame<'a> {
     fn value(&mut self, assigned: bool) {
         (self.assigned, self.compared, self.typed) = (assigned, None, false);
+    }
+
+    /// Is the value at `position` one of a secret column?
+    fn column(&self) -> bool {
+        self.row && self.columns.checked_shr(self.position).is_some_and(|c| c & 1 == 1)
     }
 
     fn hides(&self) -> bool {
@@ -109,7 +141,7 @@ impl<'a> Frame<'a> {
     /// The call of `last`; `on_text` when it is a method of a text.
     fn call(&self, on_text: bool) -> Frame<'a> {
         // What makes the same value of another type.
-        const SAME: [&str; 23] = [
+        const SAME: [&str; 24] = [
             "some",
             "ok",
             "from",
@@ -123,6 +155,7 @@ impl<'a> Frame<'a> {
             "secretstr",
             "just",
             "bytes",
+            "byte",
             "encode",
             "b64encode",
             "btoa",
@@ -157,19 +190,29 @@ impl<'a> Frame<'a> {
             "insert",
             "get",
         ];
-        const READS: [&str; 5] = ["env", "config", "propert", "setting", "viper"];
+        const READS: [&str; 6] = ["env", "config", "propert", "setting", "viper", "ordefault"];
         const EQUAL: [&str; 3] = ["equal", "compare", "strcmp"];
-        const DEFAULT: [&str; 5] = ["unwrapor", "orelse", "ordefault", "ifempty", "ifblank"];
+        const DEFAULT: [&str; 4] = ["unwrapor", "orelse", "ifempty", "ifblank"];
+        const GETS: [&str; 7] = ["get", "header", "param", "cookie", "var", "env", "field"];
+        const HASH: [&str; 4] = ["crypt", "md5", "sha", "hash"];
 
         let (name, of) = (plain(self.last), plain(self.of));
         let any = |words: &[&str]| words.iter().any(|w| name.contains(w));
-        let compares = any(&EQUAL) || name == "eq";
+        // SQL's `COALESCE(token, 'x')` gives one or the other.
+        let compares = any(&EQUAL) || ["eq", "eql", "coalesce", "ifnull", "nvl"].contains(&name.as_str());
         let takes = secret(self.last) && (ALONE.contains(&name.as_str()) || TAKES.iter().any(|w| name.starts_with(w)));
-        let all = takes || (secret(self.of) && (compares || any(&DEFAULT)));
+        let store = name == "auth" && ["redis", "client", "conn", "jedis", "rdb"].iter().any(|w| of.ends_with(w));
+        let all = takes || store || name.contains("bearerauth") || (secret(self.of) && (compares || any(&DEFAULT)));
+        let same = SAME.contains(&name.as_str());
         Frame {
             open: "(",
             all,
-            assigned: all || (self.hides() && (SAME.contains(&name.as_str()) || any(&DEFAULT))),
+            one: takes && ["set", "with", "add", "use"].iter().any(|w| name.starts_with(w)),
+            pair: name.contains("basicauth") || name == "auth" || (name == "basic" && of == "credentials"),
+            assigned: all || (self.hides() && (same || any(&DEFAULT) || HASH.iter().any(|w| name.starts_with(w)))),
+            same,
+            gets: any(&GETS),
+            labels: self.labels,
             keyed: name == "of" || any(&KEYED),
             reads: READS.iter().any(|w| name.contains(w) || of.contains(w)),
             wanted: self.hides(),
@@ -191,6 +234,8 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
     let (mut i, mut prev) = (0, Prev::Start);
     // After a `.`, and whether a text is before it.
     let (mut member, mut on_text) = (false, false);
+    // The signs around Rust's `r#"x"#`.
+    let mut hashes = 0;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -199,24 +244,42 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
         }
         let f = frames.last_mut().expect("a frame");
 
+        // A comment is read on its own: quotes in it have no end.
+        if depth == 0 && matches!(c, b'/' | b'#' | b'-') {
+            let rest = &text[i..];
+            let spaced = i == 0 || b[i - 1].is_ascii_whitespace();
+            let line = rest.starts_with("//") || (spaced && (rest.starts_with("# ") || rest.starts_with("-- ")));
+            let end = if line {
+                Some(rest.find('\n').unwrap_or(rest.len()))
+            } else {
+                rest.strip_prefix("/*").map(|inside| inside.find("*/").map_or(rest.len(), |e| e + 4))
+            };
+            if let Some(end) = end {
+                in_text(&rest[..end], at + i, found);
+                scan(&rest[..end], at + i, depth + 1, false, found);
+                i += end;
+                continue;
+            }
+        }
+
         // In a text, the quotes of another may be escaped.
         let escaped = depth > 0 && c == b'\\' && matches!(b.get(i + 1), Some(b'"' | b'\''));
         // Rust's lifetimes have no end.
         let lifetime = c == b'\'' && i > 0 && matches!(b[i - 1], b'&' | b'<');
         if escaped || (matches!(c, b'"' | b'`' | b'\'') && !lifetime) {
             let triple = text[i..].starts_with("\"\"\"") || text[i..].starts_with("'''");
-            let start = i + if escaped {
-                2
-            } else if triple {
-                3
-            } else {
-                1
-            };
-            let end = closing(text, start, &text[i..start]);
+            let start = i + if escaped || triple { 2 + usize::from(triple) } else { 1 };
+            let raw = std::mem::take(&mut hashes);
+            let quote = format!("{}{}", &text[i..start], "#".repeat(raw));
+            let end = closing(text, start, &quote, raw > 0);
             let content = &text[start..end];
-            i = (end + start - i).min(b.len());
+            i = (end + quote.len()).min(b.len());
             f.text = start..end;
             f.first.get_or_insert(content);
+            // SQL's `PASSWORD 'x'`.
+            if prev == Prev::Name && ["password", "identified"].iter().any(|w| f.last.eq_ignore_ascii_case(w)) {
+                f.value(true);
+            }
             f.last = content;
             (prev, member, on_text) = (Prev::Text, false, true);
             if f.index {
@@ -237,28 +300,53 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
             let name = &text[i..end];
             i = end;
             if let Some(b'"' | b'\'') = b.get(end) {
-                // The letters before a text: `f"x"`, `rb'x'`.
-                if name.len() < 3 && name.chars().all(|c| "frbucnFRBUCN$".contains(c)) {
+                // The letters before a text: `f"x"`, `rb'x'`, SQL's `E'x'`.
+                if name.len() < 3 && name.chars().all(|c| "frbucnexFRBUCNEX$".contains(c)) {
                     continue;
                 }
-                // `don't`
-                let rest = &b[end + 1..];
-                let letters = rest.iter().take_while(|c| is_word(**c)).count();
-                if b[end] == b'\'' && (1..3).contains(&letters) && rest.get(letters) != Some(&b'\'') {
-                    i = end + 1 + letters;
+                // `don't`, `users'`
+                let keyword = ["case", "return", "in", "of", "typeof", "else", "or", "and", "not", "is", "from", "import"].contains(&name);
+                if b[end] == b'\'' && !keyword {
+                    i = end + 1;
+                }
+            }
+            if matches!(name, "r" | "br" | "cr") {
+                let signs = b[end..].iter().take_while(|c| **c == b'#').count();
+                if signs > 0 && b.get(end + signs) == Some(&b'"') {
+                    (i, hashes) = (end + signs, signs);
                     continue;
                 }
             }
             if !member {
                 let operator = match name {
-                    "or" | "OR" | "else" => {
+                    "or" | "OR" => {
+                        f.or_else(prev);
+                        true
+                    }
+                    "else" if std::mem::take(&mut f.picked) => {
+                        f.value(f.assigned);
+                        true
+                    }
+                    "else" => {
                         f.or_else(prev);
                         true
                     }
                     "and" | "AND" | "if" => {
+                        f.picked = name == "if" && prev == Prev::Text;
                         f.compared = None;
                         true
                     }
+                    // `token not in ("x")`
+                    "not" if matches!(prev, Prev::Name | Prev::Close) => continue,
+                    "in" | "IN" if matches!(prev, Prev::Name | Prev::Close) => {
+                        f.compared = Some(f.prior != "for" && secret(f.last));
+                        true
+                    }
+                    "values" | "VALUES" if prev == Prev::Close => {
+                        f.values = true;
+                        true
+                    }
+                    "by" | "BY" if f.last.eq_ignore_ascii_case("identified") => continue,
                     // Kotlin's pairs.
                     "to" if prev == Prev::Text => {
                         f.value(key(f.last));
@@ -275,15 +363,18 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                     continue;
                 }
                 // The next statement.
-                if matches!(prev, Prev::Text | Prev::Close) || matches!(name, "return" | "const" | "let" | "var" | "val" | "where" | "WHERE") {
+                let starts = matches!(name, "return" | "const" | "let" | "var" | "val" | "where" | "WHERE") && prev != Prev::Operator;
+                if matches!(prev, Prev::Text | Prev::Close) || starts {
                     f.value(false);
                 }
+                f.values = false;
                 f.type_of = name == "typeof" || (f.type_of && prev == Prev::Name);
                 on_text = false;
             }
             // Go's `password string = "x"`.
             if member || name != "string" || prev != Prev::Name {
                 f.of = if member { f.last } else { "" };
+                f.prior = if prev == Prev::Name { f.last } else { "" };
                 f.last = name;
             }
             (prev, member) = (Prev::Name, false);
@@ -301,11 +392,16 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
         }
         // `"x" == password`
         if matches!(prev, Prev::Name | Prev::Close)
+            && !matches!(sign, "(" | "[")
             && let Some(r) = f.other.take().filter(|_| secret(f.last))
         {
             give(&text[r.clone()], at + r.start, depth, found);
         }
         let was = prev;
+        if matches!(sign, "," | ")") && f.position < 64 {
+            let named = matches!(was, Prev::Name | Prev::Text) && key(f.last);
+            f.names |= u64::from(named) << f.position;
+        }
         (prev, member) = (Prev::Operator, false);
         match sign {
             "(" | "[" | "{" => {
@@ -314,10 +410,16 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                 } else {
                     let index = sign == "[" && matches!(was, Prev::Name | Prev::Close);
                     let hides = !index && f.hides();
+                    let columns = if sign == "(" && f.values { f.columns } else { 0 };
                     Frame {
                         open: sign,
-                        assigned: hides && sign != "{",
-                        all: hides && sign == "[",
+                        assigned: (hides && sign != "{") || columns & 1 == 1,
+                        all: hides && sign != "{",
+                        // `auth=("user", "x")`
+                        pair: sign == "(" && was == Prev::Operator && f.last == "auth",
+                        labels: f.labels || is_label(f.last),
+                        row: columns != 0,
+                        columns,
                         lone: hides && sign == "{" && was == Prev::Operator,
                         keyed: sign != "{",
                         index,
@@ -335,8 +437,16 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                     frames.push(Frame::default());
                 }
                 let f = frames.last_mut().expect("a frame");
+                if sign == "]" && was == Prev::Start && !closed.index {
+                    // The start of a type: `[]byte("x")`, `[]const u8`.
+                    continue;
+                }
+                if !f.values {
+                    f.columns = closed.names;
+                }
                 f.last = match closed.first {
-                    Some(first) if closed.index || closed.reads => first,
+                    Some(first) if closed.index || closed.reads || (closed.gets && key(first)) => first,
+                    _ if closed.same && was != Prev::Text && secret(closed.last) => closed.last,
                     _ if closed.index && secret(closed.last) => closed.last,
                     // `(token)`
                     _ if closed.open == "(" && closed.result.is_empty() => closed.last,
@@ -348,7 +458,13 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                 let text = was == Prev::Text;
                 // In a list, `["password", "email"]` are only names.
                 let named = f.keyed && text && key(f.last) && (f.open == "(" || plain(f.last) == "authorization");
-                f.value(f.all || named || f.setting() || (f.compares && !text && secret(f.last)));
+                // `header(HttpHeaders.AUTHORIZATION, "x")`
+                let constant = f.keyed && was == Prev::Name && plain(f.last) == "authorization";
+                let formats = f.first.is_some_and(|t| scheme(t) > 0 && t.ends_with("%s"));
+                f.all &= !(f.one && !text && secret(f.last));
+                f.position += 1;
+                let value = f.all || f.pair || named || constant || formats || f.setting() || f.column() || (f.compares && !text && secret(f.last));
+                f.value(value);
                 f.other = (f.compares && text).then(|| f.text.clone());
                 f.ternaries = 0;
             }
@@ -361,16 +477,16 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
                 f.other = (was == Prev::Text).then(|| f.text.clone());
             }
             "=" | ":=" | "+=" | "||=" | "??=" => {
-                let a_type = f.last.starts_with(char::is_uppercase) || ["str", "string", "null", "undefined", "any"].contains(&f.last);
+                let a_type = f.last.starts_with(char::is_uppercase) || ["str", "string", "null", "undefined", "any", "u8"].contains(&f.last);
                 let default = matches!(plain(f.last).as_str(), "default" | "defaultvalue" | "fallback") && f.setting();
-                f.value((f.typed && a_type) || default || secret(f.last));
+                f.value((f.typed && a_type) || default || (secret(f.last) && !f.labels && !is_label(f.of)));
             }
             ":" if f.ternaries > 0 => {
                 f.ternaries -= 1;
-                f.compared = None;
+                f.or_else(was);
             }
             ":" | "?:" => {
-                let named = if was == Prev::Text { key(f.last) } else { secret(f.last) };
+                let named = !f.labels && if was == Prev::Text { key(f.last) } else { secret(f.last) };
                 f.value(named || (sign == "?:" && f.assigned));
                 f.typed = named;
             }
@@ -389,14 +505,14 @@ fn scan(text: &str, at: usize, depth: usize, given: bool, found: &mut Vec<Range<
         }
     }
     let f = frames.last_mut().expect("a frame");
-    if let Some(r) = f.other.take().filter(|_| prev == Prev::Name && secret(f.last)) {
+    if let Some(r) = f.other.take().filter(|_| matches!(prev, Prev::Name | Prev::Close) && secret(f.last)) {
         give(&text[r.clone()], at + r.start, depth, found);
     }
 }
 
 /// Where the text that starts at `start` after this quote ends. The end of a
-/// snippet that was cut ends it too.
-fn closing(text: &str, start: usize, quote: &str) -> usize {
+/// snippet that was cut ends it too. A `raw` one has no escapes.
+fn closing(text: &str, start: usize, quote: &str, raw: bool) -> usize {
     let b = text.as_bytes();
     let (mut i, mut depth, mut plain) = (start, 0, None);
     while i < b.len() {
@@ -408,7 +524,7 @@ fn closing(text: &str, start: usize, quote: &str) -> usize {
             plain = Some(i);
         }
         match b[i] {
-            b'\\' => i += 1,
+            b'\\' if !raw => i += 1,
             // `${..}` holds code, with quotes of its own.
             b'$' if b.get(i + 1) == Some(&b'{') => {
                 depth += 1;
@@ -428,7 +544,10 @@ fn closing(text: &str, start: usize, quote: &str) -> usize {
 fn give(text: &str, at: usize, depth: usize, found: &mut Vec<Range<usize>>) {
     let from = scheme(text);
     let value = &text[from..];
-    if filled_in(value.trim()) || !value.contains(char::is_alphanumeric) {
+    // What a type, a default or a check may be.
+    const NONE: [&str; 14] =
+        ["string", "str", "text", "uuid", "number", "boolean", "undefined", "null", "none", "true", "false", "required", "optional", "hidden"];
+    if filled_in(value.trim()) || !value.contains(char::is_alphanumeric) || NONE.iter().any(|w| value.eq_ignore_ascii_case(w)) {
         return;
     }
     let (mut inside, mut open, mut start, mut fixed) = (Vec::new(), 0, 0, false);
@@ -488,7 +607,7 @@ fn in_text(text: &str, at: usize, found: &mut Vec<Range<usize>>) {
         let start = b[..i].iter().rposition(|c| !is_word(*c) && !matches!(c, b'-' | b'.')).map_or(0, |n| n + 1);
         start..i
     };
-    let mut done = 0;
+    let (mut done, mut stop) = (0, 0);
     for (i, sign) in text.match_indices(['=', ':']) {
         if i < done {
             continue;
@@ -505,12 +624,17 @@ fn in_text(text: &str, at: usize, found: &mut Vec<Range<usize>>) {
             let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
             found.extend(default_of(inside).map(|d| at + name.start + d..at + name.start + inside.len()));
         } else if sign == "=" {
-            let end = rest.find(stops).unwrap_or(rest.len());
+            // The next one is the same for all names before it.
+            if stop < start {
+                stop = start + rest.find(stops).unwrap_or(rest.len());
+            }
+            let end = stop - start;
             let value = &rest[..end];
             // A placeholder of SQL, or another column.
             let other = value.starts_with(['?', '$', ':', '@', '%', '{', '<', '(', '=']) || names_secret(value);
-            if !other && value.contains(char::is_alphanumeric) && !filled_in(value) {
+            if !other && value.contains(char::is_alphanumeric) && value != "***" {
                 found.push(at + start..at + start + end);
+                done = stop;
             }
         } else if name.start == 0 && rest.starts_with(' ') && (text[name.clone()].contains('-') || plain(&text[name]) == "authorization") {
             // A whole header.
@@ -611,6 +735,40 @@ mod tests {
             "send(\"X-Api-Key: LEAK LEAK\")",
             "get(url, \"Bearer LEAK12345678\")",
             "`${user}:${process.env.PASSWORD || \"LEAK\"}`",
+            "INSERT INTO users (state, password) VALUES ('shown', 'LEAK'), ('shown', 'LEAK') RETURNING 'shown'",
+            "UPDATE users SET state = 'shown', password = crypt('LEAK', gen_salt('bf'))",
+            "SELECT COALESCE(api_key, 'LEAK'), 'shown'",
+            "CREATE USER a WITH PASSWORD 'LEAK'",
+            "ALTER USER a IDENTIFIED BY 'LEAK'",
+            // Headers, and helpers for them.
+            "if (req.get(\"x-api-key\") !== \"LEAK\") return",
+            "request.headers.get(\"X-Api-Key\") != \"LEAK\"",
+            "r.Header.Get(\"X-Api-Key\") != \"LEAK\"",
+            "\"LEAK\".equals(request.getHeader(\"X-Api-Key\"))",
+            "x.header(HttpHeaders.AUTHORIZATION, \"Bearer LEAK\").header(ACCEPT, \"shown\")",
+            "x.header(reqwest::header::AUTHORIZATION, \"LEAK\")",
+            "x.bearer_auth(\"LEAK\")",
+            "headers.setBearerAuth(\"LEAK\")",
+            "req.SetBasicAuth(\"shown\", \"LEAK\")",
+            "x.basic_auth(\"shown\", Some(\"LEAK\"))",
+            "Credentials.basic(\"shown\", \"LEAK\")",
+            "requests.get(url, auth=(\"shown\", \"LEAK\"))",
+            "redis.auth(\"LEAK\")",
+            "fmt.Sprintf(\"Bearer %s\", \"LEAK\")",
+            // Bytes, and raw texts.
+            "var secretKey = []byte(\"LEAK\")",
+            "const password: []const u8 = \"LEAK\";",
+            "subtle.ConstantTimeCompare([]byte(token), []byte(\"LEAK\"))",
+            "std.mem.eql(u8, password, \"LEAK\")",
+            ".body(r#\"{\"user\":\"shown\",\"password\":\"LEAK\"}\"#)",
+            "password = map.getOrDefault(\"shown\", \"LEAK\")",
+            "if token not in (\"LEAK\", \"LEAK\")",
+            "opts.token ? opts.token : \"LEAK\"",
+            // Comments.
+            "{\n// don't log the users' data\nuser: 'shown',\npassword: 'LEAK' }",
+            "{ /* users' login */ name: 'shown', password: 'LEAK' }",
+            "f(\n  # the users' \"own\n  password='LEAK', name='shown')",
+            "// password: \"LEAK\"\nx",
             // Cut, or with a stray quote before it.
             "login({ password: \"LEAK LEAK",
             "// don't\nlogin({ password: \"LEAK\" })",
@@ -665,6 +823,16 @@ mod tests {
             "fn f<'a>(token: &'a str, state: &'a str) { g(\"open\") }",
             "TOKEN_URL = \"https://a.example.com/token\"",
             "maxTokens: \"100\"",
+            "password = System.getenv().getOrDefault(\"DB_PASSWORD\", other)",
+            "errors.password = \"Too short\"",
+            "{ errors: { password: \"Too short\" } }",
+            "{ password: \"string\", token: \"uuid\" }",
+            "setAuthToken(token, \"session\")",
+            "\"Change password\" if user.password else \"Set password\"",
+            "for token in [\"a\", \"b\"]",
+            "INSERT INTO users (state, password) VALUES ('open', $1)",
+            "INSERT INTO users (state, name) VALUES ('open', 'a')",
+            "a = \"http://x\" // users' password",
             "case \"password\": state = \"open\"",
             "é = \"ü\"; 'é",
             "",
@@ -683,10 +851,16 @@ mod tests {
             (format!("clone(\"ghp_{}\")", "a1B2".repeat(9)), "clone(\"***\")"),
             (format!("aws(\"AKIA{}\", region)", "A1B2".repeat(4)), "aws(\"***\", region)"),
             (format!("x('eyJ{0}.eyJ{0}.{0}')", "a1B2".repeat(5)), "x('***')"),
-            ("k = \"-----BEGIN RSA PRIVATE KEY----- MIIE -----END RSA PRIVATE KEY-----\"".into(), "k = \"***-----END RSA PRIVATE KEY-----\""),
+            (
+                format!("k = \"-----BEGIN RSA PRIVATE KEY----- {} -----END RSA PRIVATE KEY-----\"", "a1B2".repeat(9)),
+                "k = \"***-----END RSA PRIVATE KEY-----\"",
+            ),
         ] {
             assert_eq!(hide_in_code(&code), want);
         }
+        // Only the marks of a key, or a key that is filled in.
+        let marks = "a(\"-----BEGIN RSA PRIVATE KEY-----\") || a(\"-----BEGIN PRIVATE KEY-----\") ? k : `-----BEGIN PRIVATE KEY-----\\n${k}\\n-----END PRIVATE KEY-----`";
+        assert_eq!(hide_in_code(marks), marks);
         for code in ["class=\"sk-loading-spinner-with-a-long-name\"", "\"AKIA\"", "task_live_a1B2a1B2a1B2a1B2a1B2", "eyJhbGciOiJIUzI1NiJ9"] {
             assert_eq!(hide_in_code(code), code);
         }
@@ -761,8 +935,32 @@ export function reset(db: any, order: Order) { db.orders.update({ password: "LEA
 
     #[test]
     fn long_code_takes_no_longer_than_it_is() {
-        for part in ["\"", "'", "`", "${", "\"${", "(", "a(\"", "password=", "\\\"", "Bearer ", "a.", "token: \"a\", ", "ghp_", "eyJ.", "-----BEGIN "]
-        {
+        for part in [
+            "x=password=x",
+            "password=x",
+            "password=$",
+            "password:",
+            "//",
+            "/*",
+            "# ",
+            "r#\"",
+            "-----BEGIN PRIVATE KEY-----",
+            "\"",
+            "'",
+            "`",
+            "${",
+            "\"${",
+            "(",
+            "a(\"",
+            "password=",
+            "\\\"",
+            "Bearer ",
+            "a.",
+            "token: \"a\", ",
+            "ghp_",
+            "eyJ.",
+            "-----BEGIN ",
+        ] {
             let start = std::time::Instant::now();
             hide_in_code(&part.repeat(20_000));
             assert!(start.elapsed().as_secs() < 5, "{part} {:?}", start.elapsed());
