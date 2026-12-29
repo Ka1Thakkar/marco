@@ -868,10 +868,10 @@ Not followed: a client kept in a class (`this.http = axios.create()`), one passe
 
 ### Compose files in `build` folders, 2026-12-29
 
-A compose file in a folder named `build` is now read, with the `.env` files in or under its folder. Folders of that name were skipped as build output, and still are for everything else.
+A compose file in a folder named `build` is now read, with the `.env` files in or under its folder and those its `env_file` names. Folders of that name were skipped as build output, and still are for everything else.
 
-* **Copies.** When the workspace has a compose file of the same name outside `build` folders, the one inside may be a copy a build made, and is left out. A file that git ignores was never read.
-* **Images built from a build's output.** `build: ./orders/target` with a `pom.xml` in `orders`, or `./orders/build/libs` with a `build.gradle`, is the service whose code is in `orders`. This holds for every compose file.
+* **Copies.** When a compose file of the same name outside `build` folders declares one of its services, the one inside may be a copy a build made, and is left out with the files beside it. A file that git ignores was never read.
+* **Images built from a build's output.** `build: ./orders/target` with a `pom.xml` in `orders`, or `./orders/build/libs` with a `build.gradle`, is the service whose code is in `orders`. A folder like `build/nginx`, which Gradle does not write to, stays the service's own. This holds for every compose file.
 
 | Repository | What changed |
 | --- | --- |

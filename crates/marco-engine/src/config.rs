@@ -57,19 +57,19 @@ const MANIFESTS: [&str; 11] = [
 ];
 
 pub(crate) fn kind(rel: &str) -> Option<Kind> {
-    if crate::source::is_excluded(rel) {
-        // A `build` folder may also hold what the project is deployed with (`drop_copies`).
-        let outside: Vec<&str> = rel.split('/').filter(|p| !p.eq_ignore_ascii_case("build")).collect();
-        return kind_outside(&outside.join("/")).filter(|k| matches!(k, Kind::Compose | Kind::Env));
+    if !crate::source::is_excluded(rel) {
+        return named(rel);
     }
-    kind_outside(rel)
-}
-
-/// `kind`, for a path without its `build` folders.
-fn kind_outside(rel: &str) -> Option<Kind> {
-    if crate::source::is_excluded(rel) {
+    // A `build` folder may also hold what the project is deployed with (`drop_copies`).
+    let outside = rel.split('/').filter(|p| !p.eq_ignore_ascii_case("build")).collect::<Vec<_>>().join("/");
+    if crate::source::is_excluded(&outside) {
         return None;
     }
+    named(&outside).filter(|k| matches!(k, Kind::Compose | Kind::Env))
+}
+
+/// `kind`, for a path that is not excluded.
+fn named(rel: &str) -> Option<Kind> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let lower = name.to_ascii_lowercase();
     let yaml = lower.ends_with(".yml") || lower.ends_with(".yaml");
@@ -115,30 +115,44 @@ fn kind_outside(rel: &str) -> Option<Kind> {
     (yaml && !test && !rel.contains("src/main/resources/") && lower != "pnpm-lock.yaml").then_some(Kind::Yaml)
 }
 
-/// Leave out what a build put in its `build` folder. A compose file there is
-/// written by hand unless one of that name is also outside: then it may be a copy.
-/// An `.env` file there is only read for such a compose file in or above its folder.
+/// Leave out what a build put in its `build` folder. The compose files of a folder
+/// there are written by hand, unless one may be a copy: a file of its name outside
+/// declares one of its services. An `.env` file there is only read when it is in
+/// or under the folder of such compose files, or one of them names it.
 pub(crate) fn drop_copies(files: &mut Vec<ConfigFile>) {
     let output = |f: &ConfigFile| crate::source::is_excluded(&f.rel);
-    let split = |rel: &str| rel.rsplit_once('/').map_or((String::new(), rel.to_string()), |(d, n)| (d.to_string(), n.to_string()));
-    let composes = || files.iter().filter(|f| kind(&f.rel) == Some(Kind::Compose));
-    let outside: BTreeSet<String> = composes().filter(|f| !output(f)).map(|f| split(&f.rel).1).collect();
-    let folders: BTreeSet<String> = composes()
-        .filter(|f| output(f) && !kubernetes(&f.text))
-        .map(|f| split(&f.rel))
-        .filter(|(_, name)| !outside.contains(name))
-        .map(|(folder, _)| folder)
-        .collect();
+    if !files.iter().any(output) {
+        return;
+    }
+    let name = |f: &ConfigFile| f.rel.rsplit('/').next().unwrap_or_default().to_string();
+    let services = |f: &ConfigFile| -> BTreeSet<String> {
+        yaml(&f.text).iter().filter_map(|doc| doc.get("services")).flat_map(Yaml::entries).map(|(k, _)| k.clone()).collect()
+    };
+    let (inside, outside): (Vec<&ConfigFile>, Vec<&ConfigFile>) =
+        files.iter().filter(|f| kind(&f.rel) == Some(Kind::Compose)).partition(|f| output(f));
+    let copied: BTreeSet<&str> =
+        inside.iter().filter(|f| outside.iter().any(|o| name(o) == name(f) && !services(o).is_disjoint(&services(f)))).map(|f| dir(&f.rel)).collect();
+    let kept: Vec<&ConfigFile> = inside.into_iter().filter(|f| !copied.contains(dir(&f.rel)) && !kubernetes(&f.text)).collect();
+    let folders: BTreeSet<String> = kept.iter().map(|f| format!("{}/", dir(&f.rel))).collect();
+    let mut wanted: BTreeSet<String> = kept.iter().map(|f| f.rel.clone()).collect();
+    for f in &kept {
+        for doc in yaml(&f.text) {
+            for (_, service) in doc.get("services").map(Yaml::entries).unwrap_or_default() {
+                wanted.extend(env_files(service).into_iter().filter_map(|path| join(dir(&f.rel), path)));
+            }
+        }
+    }
     files.retain(|f| {
-        if !output(f) {
-            return true;
-        }
-        let (folder, name) = split(&f.rel);
-        match kind(&f.rel) {
-            Some(Kind::Compose) => !outside.contains(&name) && !kubernetes(&f.text),
-            _ => folders.iter().any(|d| folder.strip_prefix(d.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))),
-        }
+        let env = || kind(&f.rel) == Some(Kind::Env) && folders.iter().any(|d| f.rel.starts_with(d));
+        !output(f) || wanted.contains(&f.rel) || env()
     });
+}
+
+/// The files a compose service's `env_file` names, as written.
+pub(crate) fn env_files(service: &Yaml) -> Vec<&str> {
+    let Some(named) = service.get("env_file") else { return Vec::new() };
+    let list = if named.str().is_some() { std::slice::from_ref(named) } else { named.items() };
+    list.iter().filter_map(|f| f.str().or_else(|| f.get("path").and_then(Yaml::str))).collect()
 }
 
 /// Does a YAML file hold Kubernetes objects? A Helm template does not until it is
@@ -948,13 +962,23 @@ mod tests {
             drop_copies(&mut files);
             files.into_iter().map(|f| f.rel).collect::<Vec<_>>()
         };
-        // Written by hand, with the settings under its folder.
-        let own = [("build/docker/docker-compose.yml", ""), ("build/docker/.env", ""), ("build/docker/env/api.env", "")];
+        let api = "services:\n  api:\n    image: api\n    env_file: [../env/api.env]\n";
+        // Written by hand, with the settings under its folder and those it names.
+        let own = [("build/docker/docker-compose.yml", api), ("build/docker/.env", ""), ("build/docker/env/x.env", ""), ("build/env/api.env", "")];
         assert_eq!(kept(&own), own.map(|f| f.0));
-        assert_eq!(kept(&[("build/.env", ""), ("build/dockers/.env", ""), own[0]]), [own[0].0]);
-        // What Gradle copied from the resources, and settings beside it.
+        assert_eq!(kept(&[("build/.env", ""), ("build/dockers/.env", ""), ("build/env/other.env", ""), own[0]]), [own[0].0]);
+        // What Gradle copied from the resources, and what is beside it.
         let source = "api/src/main/resources/docker-compose.yml";
-        assert_eq!(kept(&[(source, ""), ("api/build/resources/main/docker-compose.yml", ""), ("api/build/resources/main/.env", "")]), [source]);
+        let copies = [
+            (source, api),
+            ("api/build/resources/main/docker-compose.yml", api),
+            ("api/build/resources/main/docker-compose.override.yml", api),
+            ("api/build/resources/main/.env", ""),
+        ];
+        assert_eq!(kept(&copies), [source]);
+        // The same name for other services.
+        let dev = ("dev/docker-compose.yml", "services:\n  mail:\n    image: mailhog\n");
+        assert_eq!(kept(&[dev, own[0]]), [dev.0, own[0].0]);
         // Manifests in a file named like a compose file.
         assert!(kept(&[("build/compose-api.yaml", "apiVersion: v1\nkind: Service\n"), ("build/.env", "")]).is_empty());
     }

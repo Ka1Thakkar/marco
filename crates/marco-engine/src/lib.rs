@@ -90,6 +90,12 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         })
         .map(|(rel, text)| SourceFile::parse(rel, text.to_string()))
         .collect();
+    let mut configs = sources
+        .iter()
+        .filter(|(rel, _)| config::kind(rel).is_some())
+        .map(|(rel, text)| config::ConfigFile { rel: rel.to_string(), text: text.to_string() })
+        .collect();
+    config::drop_copies(&mut configs);
     let ws = Workspace {
         files,
         npm_dependencies: npm.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>(),
@@ -102,11 +108,7 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         schemas,
         sql,
         langs,
-        configs: sources
-            .iter()
-            .filter(|(rel, _)| config::kind(rel).is_some())
-            .map(|(rel, text)| config::ConfigFile { rel: rel.to_string(), text: text.to_string() })
-            .collect(),
+        configs,
     };
     analyze("(memory)".into(), ws, &types::TypeIndex::default())
 }
