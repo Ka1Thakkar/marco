@@ -5430,6 +5430,7 @@ export const wrongVerb = (s) => api.put(`/book_store/${s}`, {});
 export const word = () => api.get("/book_store/search/shelves");
 export const bare = (s) => fetch(`/book_store/${s}/owner`);
 export const other = (s) => fetch(`https://api.example.com/api/v1/book_store/${s}/shelves`);
+export const cdn = (s) => fetch(`//cdn.example.com/api/v1/book_store/${s}/shelves`);
 "#;
     let run = |settings: &str| {
         let files = [
@@ -5483,6 +5484,7 @@ export const other = (s) => fetch(`https://api.example.com/api/v1/book_store/${s
         // A path from the root is the whole path: the API's own part is missing.
         ("bare", "-"),
         ("bulk", "POST ~/operations"),
+        ("cdn", "-"),
         ("deep", "GET ~/book_store/:book_storeId/shelves/:shelfId/store"),
         ("full", "GET ~/book_store/:book_storeId/owner"),
         ("hidden", "-"),
@@ -5497,6 +5499,81 @@ export const other = (s) => fetch(`https://api.example.com/api/v1/book_store/${s
     // Not turned on, or at a path that is not known.
     assert!(run("elide.json-api.path=/api/v1\n").0.is_empty());
     assert!(run("elide.json-api.path=${API_PATH}\nelide.json-api.enabled=true\n").0.is_empty());
+}
+
+#[test]
+fn elide_versions_packages_and_java_clients() {
+    let model = |package: &str, marks: &str, class: &str, body: &str| {
+        format!(
+            "package {package};\nimport com.yahoo.elide.annotation.*;\nimport javax.persistence.*;\n{marks}\npublic class {class} {{\n{body}\n}}\n"
+        )
+    };
+    let on = "elide.json-api.path=/api/v1\nelide.json-api.enabled=true\n";
+    let client = r#"
+package shop.orders;
+
+@FeignClient(name = "books", url = "${books.url}")
+interface BookClient {
+    @GetMapping("/api/v1/book/{id}/pages")
+    List<Page> pages(@PathVariable("id") String id);
+}
+@Service
+class Reader {
+    private final BookClient books;
+    Reader(BookClient books) { this.books = books; }
+    public void read(String id) { books.pages(id); }
+}
+"#;
+    let run = |page: &str, more: &[(&str, &str)]| {
+        let book = model("shop.books", "@Include", "Book", "@OneToMany private List<Page> pages;");
+        let page = model("shop.books", page, "Page", "");
+        let mut files = vec![
+            ("api/src/main/java/shop/books/Book.java", book.as_str()),
+            ("api/src/main/java/shop/books/Page.java", page.as_str()),
+            ("api/src/main/resources/application.properties", on),
+            ("orders/src/main/java/shop/orders/Reader.java", client),
+        ];
+        files.extend(more);
+        let g = crate::index_sources(&files, &[]).unwrap();
+        let served = g.nodes.iter().filter(|n| n.attrs.get("framework").is_some_and(|f| f == "elide"));
+        let routes: Vec<String> = served.filter(|n| n.name.starts_with("GET")).map(|n| n.name.clone()).collect();
+        let linked = g.edges.iter().any(|e| e.kind == marco_graph::EdgeKind::Requests && e.to.ends_with("/book/:bookId/pages"));
+        (routes, linked)
+    };
+    let (all, one, nested) = ("GET /api/v1/book", "GET /api/v1/book/:bookId", "GET /api/v1/book/:bookId/pages");
+    // A model is a root by default, and a Feign client's call counts.
+    let (routes, linked) = run("@Include(rootLevel = false)", &[]);
+    assert_eq!((routes, linked), (vec![all.into(), one.into(), nested.into()], true));
+    // Elide 4: only the models that say so.
+    let (routes, linked) = run("@Include(rootLevel = true)", &[]);
+    assert_eq!((routes, linked), (vec!["GET /api/v1/page".into(), "GET /api/v1/page/:pageId".into()], false));
+    // A model of another version is not served with the others.
+    let (routes, linked) = run("@Include(rootLevel = false)\n@ApiVersion(version = \"2\")", &[]);
+    assert_eq!((routes, linked), (vec![all.into(), one.into()], false));
+    // The package gives its models a prefix (`shop_book`).
+    let prefix = "@Include(name = \"shop\")\npackage shop.books;\nimport com.yahoo.elide.annotation.Include;\n";
+    assert!(run("@Include", &[("api/src/main/java/shop/books/package-info.java", prefix)]).0.is_empty());
+}
+
+#[test]
+fn a_java_client_does_not_replace_the_route_it_calls() {
+    let code = r#"
+package shop;
+
+@RestController
+class Items {
+    private final WebClient client = WebClient.builder().baseUrl("/api").build();
+
+    @GetMapping("/api/items")
+    public List<Item> items() { return null; }
+
+    @Scheduled(cron = "0 0 * * * *")
+    public void sync() { client.get().uri("/items").retrieve(); }
+}
+"#;
+    let g = crate::index_sources(&[("api/src/main/java/shop/Items.java", code)], &[]).unwrap();
+    let route = g.nodes.iter().find(|n| n.id == "endpoint:http:GET /api/items").unwrap();
+    assert_eq!(route.attrs["framework"], "spring");
 }
 
 #[test]

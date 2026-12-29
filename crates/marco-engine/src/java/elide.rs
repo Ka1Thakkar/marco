@@ -20,6 +20,7 @@ use crate::source::{SourceFile, TextFile};
 use crate::syntax::{loc, named_children, text};
 
 /// A route an Elide API serves.
+#[derive(Clone)]
 pub(super) struct Route<'f> {
     pub verb: &'static str,
     pub path: String,
@@ -40,58 +41,95 @@ struct Model {
 const TO_MANY: [&str; 3] = ["OneToMany", "ManyToMany", "ToMany"];
 const TO_ONE: [&str; 3] = ["ManyToOne", "OneToOne", "ToOne"];
 
-/// The routes of every module whose settings turn an Elide API on and give it a path. `calls`
-/// are the requests clients make: (method, URL).
-pub(super) fn routes<'f>(
-    files: &'f [SourceFile],
-    resources: &[TextFile],
-    classes: &[Class],
-    consts: &Constants,
-    calls: &BTreeSet<(String, String)>,
-) -> Vec<Route<'f>> {
-    let mut out = Vec::new();
-    let modules: BTreeSet<Option<&str>> = files.iter().filter(|f| f.text.contains("Include")).map(|f| service(&f.rel)).collect();
-    for module in modules {
-        let settings = settings(resources, module);
-        let on = |api: &str| settings.get(&format!("elide.{api}.enabled")).is_some_and(|v| v.0 == "true");
-        let path = |api: &str| settings.get(&format!("elide.{api}.path")).filter(|_| on(api));
-        let mut add = |verb, path: String, at: &Location, base| out.push(Route { verb, path, at: at.clone(), module, base });
-        let own = |c: &Class| service(&files[c.file].rel) == module;
-        let models = models(files, classes, consts, own);
-        if models.is_empty() {
-            continue;
-        }
-        if let Some((path, at)) = path("graphql") {
-            add("POST", format!("/{}", path.trim_matches('/')), at, 0);
-        }
-        let Some((base, at)) = path("jsonapi") else { continue };
-        let base: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
-        let under = |rest: &str| base.iter().map(|b| format!("/{b}")).collect::<String>() + rest;
-        for m in models.values().filter(|m| m.root) {
-            let (all, one) = (format!("/{}", m.name), format!("/{0}/:{0}Id", m.name));
-            for (verb, path) in [("GET", &all), ("POST", &all), ("GET", &one), ("PATCH", &one), ("DELETE", &one)] {
-                add(verb, under(path), &m.at, base.len());
+/// The Elide API of one module.
+struct Api<'f> {
+    module: Option<&'f str>,
+    /// The path it is served at, and the setting that says so.
+    path: Vec<String>,
+    at: Location,
+    models: BTreeMap<usize, Model>,
+}
+
+/// The Elide APIs of the workspace, and where GraphQL is served.
+pub(super) struct Apis<'f> {
+    json: Vec<Api<'f>>,
+    graphql: Vec<Route<'f>>,
+}
+
+impl<'f> Apis<'f> {
+    /// The APIs of every module whose settings turn one on and give it a path.
+    pub fn new(files: &'f [SourceFile], resources: &[TextFile], classes: &[Class], consts: &Constants) -> Self {
+        let mut out = Apis { json: Vec::new(), graphql: Vec::new() };
+        let modules: BTreeSet<Option<&str>> = files.iter().filter(|f| f.text.contains("@Include")).map(|f| service(&f.rel)).collect();
+        for module in modules {
+            let mut settings = settings(resources, module);
+            let mut path = |api: &str| {
+                let on = settings.get(&format!("elide.{api}.enabled")).is_some_and(|v| v.0 == "true");
+                settings.remove(&format!("elide.{api}.path")).filter(|_| on)
+            };
+            let (json, graphql) = (path("jsonapi"), path("graphql"));
+            if json.is_none() && graphql.is_none() {
+                continue;
+            }
+            let models = models(files, classes, consts, module);
+            if models.is_empty() {
+                continue;
+            }
+            out.graphql.extend(graphql.map(|(p, at)| Route { verb: "POST", path: format!("/{}", p.trim_matches('/')), at, module, base: 0 }));
+            if let Some((p, at)) = json {
+                out.json.push(Api { module, path: p.split('/').filter(|p| !p.is_empty()).map(String::from).collect(), at, models });
             }
         }
-        // Elide 7, which moved to `jakarta.persistence`, takes several changes in one request.
-        if modern(files, module) {
-            add("POST", under("/operations"), at, base.len());
+        out
+    }
+
+    /// The modules that serve one.
+    pub fn modules(&self) -> impl Iterator<Item = Option<&'f str>> {
+        self.json.iter().map(|a| a.module).chain(self.graphql.iter().map(|r| r.module))
+    }
+
+    /// The routes that are there whoever calls them.
+    pub fn roots(&self, files: &[SourceFile]) -> Vec<Route<'f>> {
+        let mut out = self.graphql.clone();
+        for api in &self.json {
+            for m in api.models.values().filter(|m| m.root) {
+                let (all, one) = (format!("/{}", m.name), format!("/{0}/:{0}Id", m.name));
+                for (verb, path) in [("GET", &all), ("POST", &all), ("GET", &one), ("PATCH", &one), ("DELETE", &one)] {
+                    out.push(api.route(verb, path, &m.at));
+                }
+            }
+            // Elide 7, which moved to `jakarta.persistence`, takes several changes in one request.
+            if modern(files, api.module) {
+                out.push(api.route("POST", "/operations", &api.at));
+            }
         }
+        out
+    }
+
+    /// The routes below them that clients call. `calls` are (method, URL).
+    pub fn called(&self, calls: &BTreeSet<(String, String)>) -> Vec<Route<'f>> {
+        let mut out = Vec::new();
         for (method, url) in calls {
             let Some(path) = links::own_path(url) else { continue };
-            let inside = path.len() >= base.len() && path.iter().zip(&base).all(|(p, b)| p == b);
-            let rest = match inside {
-                true => &path[base.len()..],
-                // The unknown start of the URL (`{?}/organization`) may hold the API's path.
-                false if url.starts_with('{') => &path[..],
-                false => continue,
-            };
-            if let Some((verb, path, m)) = walk(&models, rest, method) {
-                add(verb, under(&path), &m.at, base.len());
+            for api in &self.json {
+                let rest = match path.strip_prefix(api.path.as_slice()) {
+                    Some(rest) => rest,
+                    // The unknown start of the URL (`{?}/organization`) may hold the API's path.
+                    None if url.starts_with('{') => &path[..],
+                    None => continue,
+                };
+                out.extend(walk(&api.models, rest, method).map(|(verb, path, m)| api.route(verb, &path, &m.at)));
             }
         }
+        out
     }
-    out
+}
+
+impl<'f> Api<'f> {
+    fn route(&self, verb: &'static str, path: &str, at: &Location) -> Route<'f> {
+        let own: String = self.path.iter().map(|p| format!("/{p}")).collect();
+        Route { verb, path: own + path, at: at.clone(), module: self.module, base: self.path.len() }
+    }
 }
 
 /// The module's own `elide.*` settings that hold in every profile: name without
@@ -113,10 +151,28 @@ fn modern(files: &[SourceFile], module: Option<&str>) -> bool {
     files.iter().any(|f| service(&f.rel) == module && f.text.contains("import jakarta.persistence"))
 }
 
-/// The models among the module's `own` classes, by class.
-fn models(files: &[SourceFile], classes: &[Class], consts: &Constants, own: impl Fn(&Class) -> bool) -> BTreeMap<usize, Model> {
+/// The models among the module's classes, by class. One of a version of its own
+/// (`@ApiVersion`) is served to clients that ask for it, and one in a package with
+/// marks of its own (`package-info.java`) goes by another name: both are left out.
+fn models(files: &[SourceFile], classes: &[Class], consts: &Constants, module: Option<&str>) -> BTreeMap<usize, Model> {
+    let within = || files.iter().filter(|f| service(&f.rel) == module);
+    let marked: Vec<String> = within()
+        .filter(|f| f.rel.ends_with("package-info.java") && ["@Include", "@Exclude", "@ApiVersion"].iter().any(|m| f.text.contains(m)))
+        .map(package_of)
+        .collect();
+    let plain = |p: &str| !marked.iter().any(|m| p.strip_prefix(m.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
+    let own = |c: &Class| service(&files[c.file].rel) == module && plain(&c.package);
     let named: Vec<(&str, &str)> = classes.iter().map(|c| (c.package.as_str(), c.name.as_str())).collect();
     let mut out = BTreeMap::new();
+    let root_level = |include: Option<Node>, src: &str| arguments(include, &["rootLevel"], src).first().map(|v| text(*v, src) == "true");
+    // A model is a root unless it says not. In Elide 4 it had to say so: a model that does, in
+    // a module from before `jakarta.persistence`, may be from then.
+    let says_so = |c: &Class| {
+        let src = files[c.file].text.as_str();
+        let marks = declaration(&files[c.file], c).map(|d| annotations(d, src)).unwrap_or_default();
+        marks.iter().any(|(n, a)| n == "Include" && root_level(*a, src) == Some(true))
+    };
+    let by_default = modern(files, module) || !classes.iter().any(|c| own(c) && files[c.file].text.contains("rootLevel") && says_so(c));
     for (i, class) in classes.iter().enumerate().filter(|(_, c)| own(c) && files[c.file].text.contains("@Include")) {
         let file = &files[class.file];
         let src = file.text.as_str();
@@ -124,7 +180,7 @@ fn models(files: &[SourceFile], classes: &[Class], consts: &Constants, own: impl
         let marks = annotations(decl, src);
         let given = |mark: &str| marks.iter().find(|(n, _)| n == mark).map(|(_, a)| *a);
         let Some(include) = given("Include") else { continue };
-        if !src.contains("elide.annotation") || given("Exclude").is_some() {
+        if !src.contains("elide.annotation") || given("Exclude").is_some() || given("ApiVersion").is_some() {
             continue;
         }
         let value = |args: Option<Node>, key: &str| arguments(args, &[key], src).first().and_then(|v| consts.value(class.file, *v));
@@ -133,11 +189,7 @@ fn models(files: &[SourceFile], classes: &[Class], consts: &Constants, own: impl
             .or_else(|| given("Entity").and_then(|a| value(a, "name")))
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| uncapitalized(&class.name));
-        // Before Elide 6 a model was a root only when it said so.
-        let root = match arguments(include, &["rootLevel"], src).first() {
-            Some(v) => text(*v, src) == "true",
-            None => src.contains("import jakarta.persistence"),
-        };
+        let root = root_level(include, src).unwrap_or(by_default);
         let mut relations = HashMap::new();
         let mut next = Some(i);
         let mut seen = BTreeSet::new();

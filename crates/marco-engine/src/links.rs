@@ -469,8 +469,7 @@ pub(crate) fn client_call(n: &GraphNode) -> Option<(String, String)> {
 /// The path of a client URL that may be of this workspace: not one of another
 /// site (`https://api.example.com/books`); `http://books:8080` may be a service.
 pub(crate) fn own_path(url: &str) -> Option<Vec<String>> {
-    let host = url.split_once("://").map_or("", |(_, r)| r.split(['/', '?', '#', '{']).next().unwrap_or(""));
-    if names_host(url) && host.contains('.') {
+    if names_host(url) && host(url).is_some_and(|h| h.contains('.')) {
         return None;
     }
     client_path(url)
@@ -1302,12 +1301,17 @@ pub(crate) fn append(
 /// The HTTP routes servers declare, in every language, for clients to be matched to.
 pub(crate) struct Routes(Vec<Route>);
 
+/// The host of a URL, without user and port.
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.rsplit('@').next().unwrap_or(host).split(':').next()
+}
+
 /// A URL with a literal host (`https://api.example.com/books`) may be another
 /// service's API; a local or unresolved one (`{API_URL}`, `localhost`) is ours.
 fn names_host(url: &str) -> bool {
-    let Some(rest) = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//")) else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
+    let Some(host) = host(url) else { return false };
     !(host.is_empty() || host.contains('{') || matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0"))
 }
 
