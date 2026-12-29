@@ -84,6 +84,8 @@ struct Route {
     path: Vec<String>,
     endpoint: String,
     at: Location,
+    /// Segments a client's unknown base may hold (`lang::HttpRoute`).
+    base: usize,
 }
 
 #[derive(Default)]
@@ -458,6 +460,22 @@ fn client_path(url: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// The method and URL of a call a client makes, from its node.
+pub(crate) fn client_call(n: &GraphNode) -> Option<(String, String)> {
+    let given = |k: &str| n.attrs.get(k)?.as_str().map(String::from);
+    (n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:")).then(|| Some((given("method")?, given("url")?))).flatten()
+}
+
+/// The path of a client URL that may be of this workspace: not one of another
+/// site (`https://api.example.com/books`); `http://books:8080` may be a service.
+pub(crate) fn own_path(url: &str) -> Option<Vec<String>> {
+    let host = url.split_once("://").map_or("", |(_, r)| r.split(['/', '?', '#', '{']).next().unwrap_or(""));
+    if names_host(url) && host.contains('.') {
+        return None;
+    }
+    client_path(url)
+}
+
 /// Can a segment with unknown parts (`report-{id}.pdf`) be this one?
 fn may_be(partial: &str, segment: &str) -> bool {
     let mut rest = segment;
@@ -560,7 +578,7 @@ fn add_route(links: &mut Links, method: &str, path: &str, location: Location, ha
     let route = format!("{method} {path}");
     let attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
     let id = endpoint(links, "http", &route, route.clone(), location.clone(), attrs, handler);
-    links.routes.push(Route { method, path: segments(path), endpoint: id, at: location });
+    links.routes.push(Route { method, path: segments(path), endpoint: id, at: location, base: 0 });
 }
 
 /// Express-style routers (Express, Fastify, Hono, Koa Router): `app.get("/x", handler)`,
@@ -1182,7 +1200,8 @@ pub(crate) fn append(
 ) -> Routes {
     // Routes other languages declare take clients too.
     for r in other {
-        links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone(), at: r.location.clone() });
+        let (method, endpoint, at) = (r.method.clone(), r.endpoint.clone(), r.location.clone());
+        links.routes.push(Route { method, path: segments(&r.path), endpoint, at, base: r.base });
     }
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut entries: HashMap<usize, BTreeMap<Range, String>> = HashMap::new();
@@ -1306,7 +1325,8 @@ fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &s
         r.method == "*" || method == "{?}" || method == "*" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD")
     };
     for r in routes.filter(|r| accepts(r)) {
-        if let Some((exact, certain)) = fit(&r.path, &path) {
+        let based = || (r.base > 0 && url.starts_with('{')).then(|| fit(&r.path[r.base..], &path)).flatten();
+        if let Some((exact, certain)) = fit(&r.path, &path).or_else(based) {
             match best.first().map(|b| b.0) {
                 Some(e) if e > exact => {}
                 Some(e) if e == exact => best.push((exact, certain, r)),

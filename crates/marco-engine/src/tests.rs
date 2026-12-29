@@ -5398,6 +5398,108 @@ public class Clients {
 }
 
 #[test]
+fn elide_models_serve_the_routes_clients_call() {
+    let model = |marks: &str, class: &str, body: &str| {
+        format!(
+            "package shop.models;\nimport com.yahoo.elide.annotation.*;\nimport jakarta.persistence.*;\n{marks}\npublic class {class} {{\n@Id private UUID id;\n{body}\n}}\n"
+        )
+    };
+    let store = model(
+        "@Include\n@Entity(name = \"book_store\")",
+        "BookStore extends Base",
+        "@OneToMany(mappedBy = \"store\") private List<shop.models.Shelf> shelves;\n@Exclude @OneToMany private List<Shelf> hidden;\n@OneToMany private List<Audit> audits;",
+    );
+    let base = "package shop.models;\n@MappedSuperclass\npublic abstract class Base {\n@ManyToOne public Person getOwner() { return owner; }\n}\n";
+    let shelf = model("@Include(rootLevel = false)", "Shelf", "@ManyToOne private BookStore store;");
+    let person = model("@Include(name = \"people\")", "Person", "private String name;");
+    let audit = model("@Entity", "Audit", "");
+    let on = "elide.json-api.path=/api/v1\nelide.json-api.enabled=true\nelide.graphql.path=/graphql\nelide.graphql.enabled=false\n";
+    let client = r#"
+import axios from "axios";
+const api = axios.create({ baseURL: window.env.API_URL });
+export const deep = (s, id) => api.get(`/book_store/${s}/shelves/${id}/store?include=owner`);
+export const add = (s) => api.post(`book_store/${s}/shelves`, {});
+export const owner = (s) => api.patch(`/book_store/${s}/relationships/owner`, {});
+export const full = (s) => fetch(`/api/v1/book_store/${s}/owner`);
+export const bulk = () => api.post("/operations", {});
+export const people = () => api.get("/people");
+export const hidden = (s) => api.get(`/book_store/${s}/hidden`);
+export const audits = (s) => api.get(`/book_store/${s}/audits`);
+export const notRoot = (id) => api.get(`/shelf/${id}`);
+export const wrongVerb = (s) => api.put(`/book_store/${s}`, {});
+export const word = () => api.get("/book_store/search/shelves");
+export const bare = (s) => fetch(`/book_store/${s}/owner`);
+export const other = (s) => fetch(`https://api.example.com/api/v1/book_store/${s}/shelves`);
+"#;
+    let run = |settings: &str| {
+        let files = [
+            ("api/src/main/java/shop/models/BookStore.java", store.as_str()),
+            ("api/src/main/java/shop/models/Base.java", base),
+            ("api/src/main/java/shop/models/Shelf.java", shelf.as_str()),
+            ("api/src/main/java/shop/models/Person.java", person.as_str()),
+            ("api/src/main/java/shop/models/Audit.java", audit.as_str()),
+            ("api/src/main/resources/application.properties", settings),
+            ("ui/src/client.ts", client),
+        ];
+        let g = crate::index_sources(&files, &["axios"]).unwrap();
+        let routes: Vec<String> =
+            g.nodes.iter().filter(|n| n.attrs.get("framework").is_some_and(|f| f == "elide")).map(|n| n.name.replace("/api/v1/", "~/")).collect();
+        let mut links: Vec<(String, String)> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == marco_graph::EdgeKind::Requests)
+            .map(|e| {
+                let to = g.nodes.iter().find(|n| n.id == e.to).unwrap();
+                let to = if to.attrs.contains_key("url") { "-".to_string() } else { to.name.replace("/api/v1/", "~/") };
+                (e.from.rsplit(':').next().unwrap().to_string(), to)
+            })
+            .collect();
+        links.sort();
+        (routes, links)
+    };
+    let (routes, links) = run(on);
+    let root = |name: &str| {
+        let one = format!("~/{name}/:{name}Id");
+        [format!("DELETE {one}"), format!("GET {one}"), format!("GET ~/{name}"), format!("PATCH {one}"), format!("POST ~/{name}")]
+    };
+    let mut want: Vec<String> = root("book_store").into_iter().chain(root("people")).collect();
+    want.extend(
+        [
+            "GET ~/book_store/:book_storeId/owner",
+            "GET ~/book_store/:book_storeId/shelves/:shelfId/store",
+            "PATCH ~/book_store/:book_storeId/relationships/owner",
+            "POST ~/book_store/:book_storeId/shelves",
+            "POST ~/operations",
+        ]
+        .map(String::from),
+    );
+    want.sort();
+    let mut routes = routes;
+    routes.sort();
+    assert_eq!(routes, want);
+    let want = [
+        ("add", "POST ~/book_store/:book_storeId/shelves"),
+        ("audits", "-"),
+        // A path from the root is the whole path: the API's own part is missing.
+        ("bare", "-"),
+        ("bulk", "POST ~/operations"),
+        ("deep", "GET ~/book_store/:book_storeId/shelves/:shelfId/store"),
+        ("full", "GET ~/book_store/:book_storeId/owner"),
+        ("hidden", "-"),
+        ("notRoot", "-"),
+        ("other", "-"),
+        ("owner", "PATCH ~/book_store/:book_storeId/relationships/owner"),
+        ("people", "GET ~/people"),
+        ("word", "-"),
+        ("wrongVerb", "-"),
+    ];
+    assert_eq!(links, want.map(|(a, b)| (a.to_string(), b.to_string())));
+    // Not turned on, or at a path that is not known.
+    assert!(run("elide.json-api.path=/api/v1\n").0.is_empty());
+    assert!(run("elide.json-api.path=${API_PATH}\nelide.json-api.enabled=true\n").0.is_empty());
+}
+
+#[test]
 fn java_rest_repositories_zuul_routes_and_url_helpers() {
     let items = r#"
 package shop.items;

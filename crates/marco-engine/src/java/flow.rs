@@ -15,6 +15,7 @@ use tree_sitter::Node;
 
 use super::constants::Constants;
 use super::domains::{enclosing_method, package_of, trigger_of};
+use super::elide;
 use super::gateway::{self, Forward};
 use super::http::Http;
 use super::{annotations, arguments};
@@ -33,7 +34,7 @@ pub(super) struct Class<'t> {
     pub name: String,
     pub interface: bool,
     /// Simple names of the superclass and the interfaces.
-    supers: Vec<String>,
+    pub supers: Vec<String>,
     /// Field name → simple type name.
     pub fields: HashMap<String, String>,
     /// Method name → declarations with a body.
@@ -58,7 +59,7 @@ pub(super) fn simple_type(ty: &str) -> Option<String> {
     name.chars().next().filter(|c| c.is_ascii_uppercase()).map(|_| name.to_string())
 }
 
-fn body_members(decl: Node) -> Vec<Node> {
+pub(super) fn body_members(decl: Node) -> Vec<Node> {
     let Some(body) = decl.child_by_field_name("body") else { return Vec::new() };
     let mut out = Vec::new();
     for c in named_children(body) {
@@ -245,6 +246,7 @@ fn routes<'f>(
     classes: &[Class],
     consts: &Constants,
     gateways: &'f [(Forward, Location, String)],
+    graph: &Graph,
     flow: &mut Flow,
 ) {
     // (verb, path, location, handler, module, framework, forwarded URL) for every route, before the ids are named.
@@ -318,11 +320,21 @@ fn routes<'f>(
             }
         }
     }
+    let calls: BTreeSet<(String, String)> = graph.nodes.iter().chain(flow.nodes.values()).filter_map(crate::links::client_call).collect();
+    // Segments that are the API's own path, by route.
+    let mut under: HashMap<(Option<&str>, String), usize> = HashMap::new();
+    for r in elide::routes(files, resources, classes, consts, &calls) {
+        under.insert((r.module, r.path.clone()), r.base);
+        found.push((r.verb.to_string(), r.path, r.at, String::new(), r.module, "elide", None));
+    }
     // Several services in one repository each serve their own routes.
     let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).collect();
     let qualify = services.len() > 1;
     for (verb, path, at, id, service, framework, forward) in found {
         let route = flow.http_route(&verb, &path, at.clone(), &id, framework, service.filter(|_| qualify));
+        if let Some(base) = under.get(&(service, path)).filter(|_| framework == "elide") {
+            flow.under(&route, *base);
+        }
         if let Some((method, url)) = forward {
             flow.http_forward(&route, &method, &url, at);
         }
@@ -706,10 +718,10 @@ pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) 
     let http = Http::new(files, &classes, &consts);
     let mut gateways: Vec<(Forward, Location, String)> = gateway::configured(resources).into_iter().map(|(f, at)| (f, at, String::new())).collect();
     gateways.extend(http.gateway_routes(&mut flow));
-    routes(files, resources, &classes, &consts, &gateways, &mut flow);
+    http.clients(&mut flow);
+    routes(files, resources, &classes, &consts, &gateways, graph, &mut flow);
     let (events, topics) = listeners(files, &classes, &consts, &mut flow);
     publishers(files, &events, &topics, &consts, &mut flow);
-    http.clients(&mut flow);
     calls(files, &classes, &http, &mut flow);
     flow.prune(graph);
     flow

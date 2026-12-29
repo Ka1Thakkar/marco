@@ -114,6 +114,9 @@ pub(crate) struct HttpRoute {
     pub endpoint: String,
     /// Where it is declared: the same route in two services is two declarations.
     pub location: Location,
+    /// How many segments of the path its clients may keep in the base of their
+    /// URLs (`/api/v1`): `{?}/orders` can be `/api/v1/orders`.
+    pub base: usize,
 }
 
 /// What an adapter adds to the flow graph.
@@ -236,9 +239,16 @@ impl Flow {
         };
         let id = self.endpoint("http", &key, name, location.clone(), attrs, handler);
         if !self.routes.iter().any(|r| r.endpoint == id && r.location.file == location.file) {
-            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id.clone(), location });
+            self.routes.push(HttpRoute { method: method.into(), path: path.into(), endpoint: id.clone(), location, base: 0 });
         }
         id
+    }
+
+    /// The first `base` segments of this route's path are its API's own.
+    pub fn under(&mut self, route: &str, base: usize) {
+        for r in self.routes.iter_mut().filter(|r| r.endpoint == route) {
+            r.base = base;
+        }
     }
 
     /// A route that forwards what it receives (a gateway route): a request

@@ -879,6 +879,23 @@ A compose file in a folder named `build` is now read, with the `.env` files in o
 
 Its ground truth lists 14 of these 15 links; the other, the gateway's `depends_on` on Logstash, is in the compose file. Of its 34 connections, 13 are with the monitoring tool Scope, which finds the containers by itself and is not linked. The other 48 evaluation projects give the same graphs. The rule was written for this project, the only one with such a file, so this is not an independent measurement. The table of the whole dataset above was not computed again.
 
+### Routes Elide serves, 2026-12-29
+
+Elide makes a JSON:API from annotated Java models: `Organization` with a `@OneToMany List<Workspace> workspace` gives `/organization/{id}/workspace`. Those routes are now endpoints that client calls link to.
+
+* **Which routes.** The list and item routes of every root model are always there. The ones below them have no end, since models refer back to each other, so one is listed when a call seen by then uses it: calls in JavaScript, TypeScript and Java. The relation has to be one the models declare, with the method Elide takes there.
+* **Names.** A model goes by the name in `@Include`, else the one in `@Entity`, else its class name.
+* **When.** The module's Spring settings must turn the API on and give its path (`elide.json-api.enabled`, `elide.json-api.path`). With `elide.graphql` on, its path is an endpoint too. `/operations`, which takes several changes at once, is one in Elide 7, told by `jakarta.persistence`.
+* **An unknown base.** `{?}/organization` can be `/api/v1/organization`: the unknown start of a URL may hold the API's own path. This is only done for Elide's routes. Such a link has medium confidence at most.
+
+| Repository | What changed |
+| --- | --- |
+| terrakube | 252 more calls are linked, 34 to 286 of 353, and 206 endpoints are added |
+
+The repository has a list of its routes that Elide generated for an older version. 108 of the 206 endpoints are in it, every one with the right method; the others could not be checked that way. Of the 67 calls still not linked, 44 are in the Java code, to other sites or addresses that are not known, and 23 in the UI, most with an address that is not known. The other 48 evaluation projects give the same graphs. The rules were written while reading terrakube, the only one that uses Elide, so this is not an independent measurement.
+
+Not read: models in another module than the settings, models in Kotlin, Elide without Spring, and what a model's permissions forbid.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
