@@ -58,6 +58,16 @@ const MANIFESTS: [&str; 11] = [
 
 pub(crate) fn kind(rel: &str) -> Option<Kind> {
     if crate::source::is_excluded(rel) {
+        // A `build` folder may also hold what the project is deployed with (`drop_copies`).
+        let outside: Vec<&str> = rel.split('/').filter(|p| !p.eq_ignore_ascii_case("build")).collect();
+        return kind_outside(&outside.join("/")).filter(|k| matches!(k, Kind::Compose | Kind::Env));
+    }
+    kind_outside(rel)
+}
+
+/// `kind`, for a path without its `build` folders.
+fn kind_outside(rel: &str) -> Option<Kind> {
+    if crate::source::is_excluded(rel) {
         return None;
     }
     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -103,6 +113,32 @@ pub(crate) fn kind(rel: &str) -> Option<Kind> {
     }
     let test = rel.split('/').any(|p| p == "test" || p == "testdata");
     (yaml && !test && !rel.contains("src/main/resources/") && lower != "pnpm-lock.yaml").then_some(Kind::Yaml)
+}
+
+/// Leave out what a build put in its `build` folder. A compose file there is
+/// written by hand unless one of that name is also outside: then it may be a copy.
+/// An `.env` file there is only read for such a compose file in or above its folder.
+pub(crate) fn drop_copies(files: &mut Vec<ConfigFile>) {
+    let output = |f: &ConfigFile| crate::source::is_excluded(&f.rel);
+    let split = |rel: &str| rel.rsplit_once('/').map_or((String::new(), rel.to_string()), |(d, n)| (d.to_string(), n.to_string()));
+    let composes = || files.iter().filter(|f| kind(&f.rel) == Some(Kind::Compose));
+    let outside: BTreeSet<String> = composes().filter(|f| !output(f)).map(|f| split(&f.rel).1).collect();
+    let folders: BTreeSet<String> = composes()
+        .filter(|f| output(f) && !kubernetes(&f.text))
+        .map(|f| split(&f.rel))
+        .filter(|(_, name)| !outside.contains(name))
+        .map(|(folder, _)| folder)
+        .collect();
+    files.retain(|f| {
+        if !output(f) {
+            return true;
+        }
+        let (folder, name) = split(&f.rel);
+        match kind(&f.rel) {
+            Some(Kind::Compose) => !outside.contains(&name) && !kubernetes(&f.text),
+            _ => folders.iter().any(|d| folder.strip_prefix(d.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))),
+        }
+    });
 }
 
 /// Does a YAML file hold Kubernetes objects? A Helm template does not until it is
@@ -882,6 +918,12 @@ mod tests {
         assert_eq!(kind("svc/api.Dockerfile"), Some(Kind::Dockerfile));
         assert_eq!(kind("svc/pyproject.toml"), Some(Kind::Manifest));
         assert_eq!(kind("tests/fixtures/docker-compose.yml"), None);
+        assert_eq!(kind("build/docker/docker-compose.yml"), Some(Kind::Compose));
+        assert_eq!(kind("build/docker/.env"), Some(Kind::Env));
+        assert_eq!(kind("build/docker/Dockerfile"), None);
+        assert_eq!(kind("build/values.yaml"), None);
+        assert_eq!(kind("tests/build/docker-compose.yml"), None);
+        assert_eq!(kind("dist/build/docker-compose.yml"), None);
         assert_eq!(join("deploy", "../services/order"), Some("services/order".into()));
         assert_eq!(join("", "../x"), None);
         assert_eq!(kind("orders/src/main/resources/application.yml"), Some(Kind::Spring));
@@ -897,6 +939,24 @@ mod tests {
         assert_eq!(kind("config/src/main/resources/shared/application.yml"), Some(Kind::Spring));
         assert_eq!(kind("orders/src/main/resources/db/changelog/001.yaml"), None);
         assert_eq!(spring_profile("a/application-docker.yml"), Some("docker"));
+    }
+
+    #[test]
+    fn copies_in_build_folders_are_left_out() {
+        let kept = |list: &[(&str, &str)]| {
+            let mut files: Vec<ConfigFile> = list.iter().map(|(rel, text)| ConfigFile { rel: rel.to_string(), text: text.to_string() }).collect();
+            drop_copies(&mut files);
+            files.into_iter().map(|f| f.rel).collect::<Vec<_>>()
+        };
+        // Written by hand, with the settings under its folder.
+        let own = [("build/docker/docker-compose.yml", ""), ("build/docker/.env", ""), ("build/docker/env/api.env", "")];
+        assert_eq!(kept(&own), own.map(|f| f.0));
+        assert_eq!(kept(&[("build/.env", ""), ("build/dockers/.env", ""), own[0]]), [own[0].0]);
+        // What Gradle copied from the resources, and settings beside it.
+        let source = "api/src/main/resources/docker-compose.yml";
+        assert_eq!(kept(&[(source, ""), ("api/build/resources/main/docker-compose.yml", ""), ("api/build/resources/main/.env", "")]), [source]);
+        // Manifests in a file named like a compose file.
+        assert!(kept(&[("build/compose-api.yaml", "apiVersion: v1\nkind: Service\n"), ("build/.env", "")]).is_empty());
     }
 
     #[test]

@@ -272,6 +272,22 @@ fn plain(name: &str) -> String {
     name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// The module whose build writes to `folder`: `orders` for `orders/target` with a
+/// `pom.xml` in `orders`, and for `orders/build/libs` with a `build.gradle`. `None`
+/// for the root of a build of several modules, whose output is no single one's.
+fn output_of<'a>(folder: &str, builds: &BTreeMap<&'a str, BTreeSet<&str>>) -> Option<&'a str> {
+    let writes = |module: &str, files: &BTreeSet<&str>| {
+        let inside = if module.is_empty() { Some(folder) } else { folder.strip_prefix(module).and_then(|r| r.strip_prefix('/')) };
+        match inside.and_then(|i| i.split('/').next()) {
+            Some("target") => files.contains("pom.xml"),
+            Some("build") => files.iter().any(|f| f.starts_with("build.gradle")),
+            _ => false,
+        }
+    };
+    let module = builds.iter().filter(|(m, files)| writes(m, files)).map(|(m, _)| *m).max_by_key(|m| m.len())?;
+    (!module.is_empty() || builds.len() == 1).then_some(module)
+}
+
 /// The folder of the module a Dockerfile at `folder` packages. A folder that
 /// only holds build files (`orders/docker`, `orders/src/main/docker`) belongs to
 /// the module around it. `None` for one at the root of a Maven or Gradle build of
@@ -416,6 +432,10 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
     // service keeps its base file's location.
     // Dockerfiles a compose `build` names, so they are not services a second time.
     let mut built: BTreeSet<String> = BTreeSet::new();
+    let mut jvm: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for f in of_kind(Kind::Manifest).filter(|f| config::jvm_build(&f.rel)) {
+        jvm.entry(dir(&f.rel)).or_default().insert(basename(&f.rel));
+    }
     let mut composes: Vec<&ConfigFile> = of_kind(Kind::Compose).collect();
     composes.sort_by_key(|f| (f.rel.contains("override"), f.rel.clone()));
     for file in composes {
@@ -429,9 +449,11 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
             for (key, svc) in services.entries() {
                 let build = svc.get("build");
                 let context = build.and_then(|b| b.str().or_else(|| b.get("context").and_then(Yaml::str)));
-                let root = context.and_then(|c| join(base, &config::interpolate(c, &lookup)));
+                let context = context.and_then(|c| join(base, &config::interpolate(c, &lookup)));
+                // An image built from a build's output (`./orders/target`) runs that module's code.
+                let root = context.as_deref().map(|c| output_of(c, &jvm).unwrap_or(c).to_string());
                 let mut own = None;
-                if let Some(r) = &root {
+                if let Some(r) = &context {
                     let dockerfile = build.and_then(|b| b.get("dockerfile")).and_then(Yaml::str).unwrap_or("Dockerfile");
                     own = join(r, dockerfile);
                     built.extend(own.clone());
@@ -542,7 +564,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
 
     // A folder with a Dockerfile that no compose service builds.
     let modules: BTreeSet<&str> = of_kind(Kind::Manifest).map(|f| dir(&f.rel)).collect();
-    let builds: BTreeSet<&str> = of_kind(Kind::Manifest).filter(|f| config::jvm_build(&f.rel)).map(|f| dir(&f.rel)).collect();
+    let builds: BTreeSet<&str> = jvm.keys().copied().collect();
     for file in of_kind(Kind::Dockerfile) {
         let Some(root) = packaged(dir(&file.rel), &modules, &builds) else { continue };
         if built.contains(&file.rel) {
@@ -1964,6 +1986,28 @@ services:
 
     fn roots(s: &Services) -> Vec<(&str, Option<&str>)> {
         s.list.iter().map(|s| (s.name.as_str(), s.root.as_deref())).collect()
+    }
+
+    #[test]
+    fn an_image_built_from_a_builds_output_runs_that_module() {
+        let roots = |list: &[(&str, &str)]| discover(&files(list)).list.into_iter().map(|s| (s.name, s.root)).collect::<Vec<_>>();
+        let of = |name: &str, root: &str| (name.to_string(), Some(root.to_string()));
+        let compose = "services:\n  one:\n    build: ../../orders/target\n  two:\n    build:\n      context: ../../stock/build/libs\n  three:\n    build: ../../web/build\n";
+        let got = roots(&[
+            ("build/docker/docker-compose.yml", compose),
+            ("orders/pom.xml", ""),
+            ("orders/src/main/docker/Dockerfile", "FROM openjdk\n"),
+            ("pom.xml", ""),
+            ("stock/build.gradle.kts", ""),
+            ("web/pom.xml", ""),
+        ]);
+        // Maven does not write to `build`: that one is the project's own folder.
+        assert_eq!(got[..3], [of("one", "orders"), of("two", "stock"), of("three", "web/build")]);
+        assert!(!got[3..].iter().any(|(_, root)| matches!(root.as_deref(), Some("orders" | "stock"))), "{got:?}");
+
+        let compose = "services:\n  app:\n    build: ./target\n";
+        assert_eq!(roots(&[("docker-compose.yml", compose), ("pom.xml", "")])[0], of("app", ""));
+        assert_eq!(roots(&[("docker-compose.yml", compose), ("pom.xml", ""), ("a/pom.xml", "")])[0], of("app", "target"));
     }
 
     #[test]

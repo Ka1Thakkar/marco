@@ -866,6 +866,19 @@ Most of the 300 have no route to link to: the server makes those routes from its
 
 Not followed: a client kept in a class (`this.http = axios.create()`), one passed through a function (`withRetry(axios.create())`), and URLs changed by an interceptor.
 
+### Compose files in `build` folders, 2026-12-29
+
+A compose file in a folder named `build` is now read, with the `.env` files in or under its folder. Folders of that name were skipped as build output, and still are for everything else.
+
+* **Copies.** When the workspace has a compose file of the same name outside `build` folders, the one inside may be a copy a build made, and is left out. A file that git ignores was never read.
+* **Images built from a build's output.** `build: ./orders/target` with a `pom.xml` in `orders`, or `./orders/build/libs` with a `build.gradle`, is the service whose code is in `orders`. This holds for every compose file.
+
+| Repository | What changed |
+| --- | --- |
+| microservices-sample | 10 more services, 4 database links and 11 links to a broker, registry or logs |
+
+Its ground truth lists 14 of these 15 links; the other, the gateway's `depends_on` on Logstash, is in the compose file. Of its 34 connections, 13 are with the monitoring tool Scope, which finds the containers by itself and is not linked. The other 48 evaluation projects give the same graphs. The rule was written for this project, the only one with such a file, so this is not an independent measurement. The table of the whole dataset above was not computed again.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned
