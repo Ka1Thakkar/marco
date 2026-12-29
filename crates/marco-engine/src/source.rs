@@ -162,6 +162,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     ws.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.sql.sort_by(|a, b| a.rel.cmp(&b.rel));
+    crate::config::drop_copies(&mut ws.configs);
     ws.configs.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut ws.langs {
         files.sources.sort_by(|a, b| a.rel.cmp(&b.rel));
