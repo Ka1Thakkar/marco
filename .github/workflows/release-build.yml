@@ -65,9 +65,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          # Built on an Intel Mac: GitHub often has no Apple silicon one free,
+          # which cancels the job and leaves the release a draft.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             bundles: app,dmg
+            cross: true
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             bundles: app,dmg
@@ -94,6 +97,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev build-essential
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
+      - if: matrix.cross
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
       - name: Stamp and verify release versions without committing
         run: |
           node scripts/release-version.mjs stamp "$TAG"
@@ -103,8 +110,12 @@ jobs:
       - run: npm --prefix ui test
       - run: npm --prefix ui run build
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # These check the runner's own architecture, which for a cross build is
+      # the job of the other build on the same runner.
+      - if: '!matrix.cross'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: '!matrix.cross'
+        run: cargo test --workspace --locked
       - name: Build CLI
         env:
           TARGET: ${{ matrix.target }}
@@ -121,7 +132,17 @@ jobs:
           # Ad-hoc macOS signing. No Developer ID, notarization or updater keys.
           APPLE_SIGNING_IDENTITY: '-'
           NO_STRIP: 'true'
-        run: cargo tauri build --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked
+        # On macOS the disk image can stay busy and fail to eject. Another try
+        # starts a new image and compiles nothing again.
+        run: |
+          tries=1
+          if [[ "$RUNNER_OS" == macOS ]]; then tries=3; fi
+          until cargo tauri build --ci --target "$TARGET" --bundles "$BUNDLES" -- --locked; do
+            tries=$((tries - 1))
+            if [[ "$tries" -eq 0 ]]; then exit 1; fi
+            echo "::warning::Bundling failed, trying again"
+            sleep 30
+          done
       - name: Package CLI and collect desktop assets
         env:
           TARGET: ${{ matrix.target }}
