@@ -15,6 +15,7 @@ use tree_sitter::Node;
 
 use super::constants::Constants;
 use super::domains::{enclosing_method, package_of, trigger_of};
+use super::elide::{self, Apis};
 use super::gateway::{self, Forward};
 use super::http::Http;
 use super::{annotations, arguments};
@@ -33,7 +34,7 @@ pub(super) struct Class<'t> {
     pub name: String,
     pub interface: bool,
     /// Simple names of the superclass and the interfaces.
-    supers: Vec<String>,
+    pub supers: Vec<String>,
     /// Field name → simple type name.
     pub fields: HashMap<String, String>,
     /// Method name → declarations with a body.
@@ -58,7 +59,7 @@ pub(super) fn simple_type(ty: &str) -> Option<String> {
     name.chars().next().filter(|c| c.is_ascii_uppercase()).map(|_| name.to_string())
 }
 
-fn body_members(decl: Node) -> Vec<Node> {
+pub(super) fn body_members(decl: Node) -> Vec<Node> {
     let Some(body) = decl.child_by_field_name("body") else { return Vec::new() };
     let mut out = Vec::new();
     for c in named_children(body) {
@@ -239,14 +240,16 @@ fn repository_routes<'t>(
 /// Spring MVC routes: `@RequestMapping` on the class gives the prefix, a
 /// mapping annotation on a method gives the method and path.
 /// Spring Cloud Gateway routes are routes too, each forwarding to a URL.
+/// Returns whether routes name their service.
 fn routes<'f>(
     files: &'f [SourceFile],
     resources: &[TextFile],
     classes: &[Class],
     consts: &Constants,
     gateways: &'f [(Forward, Location, String)],
+    elide: &Apis,
     flow: &mut Flow,
-) {
+) -> bool {
     // (verb, path, location, handler, module, framework, forwarded URL) for every route, before the ids are named.
     #[allow(clippy::type_complexity)]
     let mut found: Vec<(String, String, Location, String, Option<&str>, &str, Option<(String, String)>)> = Vec::new();
@@ -319,13 +322,23 @@ fn routes<'f>(
         }
     }
     // Several services in one repository each serve their own routes.
-    let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).collect();
+    let services: BTreeSet<Option<&str>> = found.iter().map(|r| r.4).chain(elide.modules()).collect();
     let qualify = services.len() > 1;
     for (verb, path, at, id, service, framework, forward) in found {
         let route = flow.http_route(&verb, &path, at.clone(), &id, framework, service.filter(|_| qualify));
         if let Some((method, url)) = forward {
             flow.http_forward(&route, &method, &url, at);
         }
+    }
+    elide_routes(elide.roots(files), qualify, flow);
+    qualify
+}
+
+/// `qualify` names the service in each route: more than one serves some.
+fn elide_routes(routes: Vec<elide::Route>, qualify: bool, flow: &mut Flow) {
+    for r in routes {
+        let id = flow.http_route(r.verb, &r.path, r.at, "", "elide", r.module.filter(|_| qualify));
+        flow.under(&id, r.base);
     }
 }
 
@@ -706,11 +719,14 @@ pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) 
     let http = Http::new(files, &classes, &consts);
     let mut gateways: Vec<(Forward, Location, String)> = gateway::configured(resources).into_iter().map(|(f, at)| (f, at, String::new())).collect();
     gateways.extend(http.gateway_routes(&mut flow));
-    routes(files, resources, &classes, &consts, &gateways, &mut flow);
+    let elide = Apis::new(files, resources, &classes, &consts);
+    let qualify = routes(files, resources, &classes, &consts, &gateways, &elide, &mut flow);
     let (events, topics) = listeners(files, &classes, &consts, &mut flow);
     publishers(files, &events, &topics, &consts, &mut flow);
     http.clients(&mut flow);
     calls(files, &classes, &http, &mut flow);
+    let requests = graph.nodes.iter().chain(flow.nodes.values()).filter_map(crate::links::client_call).collect();
+    elide_routes(elide.called(&requests), qualify, &mut flow);
     flow.prune(graph);
     flow
 }

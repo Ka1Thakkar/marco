@@ -84,6 +84,8 @@ struct Route {
     path: Vec<String>,
     endpoint: String,
     at: Location,
+    /// Segments a client's unknown base may hold (`lang::HttpRoute`).
+    base: usize,
 }
 
 #[derive(Default)]
@@ -458,6 +460,21 @@ fn client_path(url: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// The method and URL of a call a client makes, from its node.
+pub(crate) fn client_call(n: &GraphNode) -> Option<(String, String)> {
+    let given = |k: &str| n.attrs.get(k)?.as_str().map(String::from);
+    (n.kind == NodeKind::Endpoint && n.id.starts_with("endpoint:http:")).then(|| Some((given("method")?, given("url")?))).flatten()
+}
+
+/// The path of a client URL that may be of this workspace: not one of another
+/// site (`https://api.example.com/books`); `http://books:8080` may be a service.
+pub(crate) fn own_path(url: &str) -> Option<Vec<String>> {
+    if names_host(url) && host(url).is_some_and(|h| h.contains('.')) {
+        return None;
+    }
+    client_path(url)
+}
+
 /// Can a segment with unknown parts (`report-{id}.pdf`) be this one?
 fn may_be(partial: &str, segment: &str) -> bool {
     let mut rest = segment;
@@ -560,7 +577,7 @@ fn add_route(links: &mut Links, method: &str, path: &str, location: Location, ha
     let route = format!("{method} {path}");
     let attrs = BTreeMap::from([("method".into(), json!(method)), ("path".into(), json!(path)), ("framework".into(), json!(framework))]);
     let id = endpoint(links, "http", &route, route.clone(), location.clone(), attrs, handler);
-    links.routes.push(Route { method, path: segments(path), endpoint: id, at: location });
+    links.routes.push(Route { method, path: segments(path), endpoint: id, at: location, base: 0 });
 }
 
 /// Express-style routers (Express, Fastify, Hono, Koa Router): `app.get("/x", handler)`,
@@ -1182,7 +1199,8 @@ pub(crate) fn append(
 ) -> Routes {
     // Routes other languages declare take clients too.
     for r in other {
-        links.routes.push(Route { method: r.method.clone(), path: segments(&r.path), endpoint: r.endpoint.clone(), at: r.location.clone() });
+        let (method, endpoint, at) = (r.method.clone(), r.endpoint.clone(), r.location.clone());
+        links.routes.push(Route { method, path: segments(&r.path), endpoint, at, base: r.base });
     }
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut entries: HashMap<usize, BTreeMap<Range, String>> = HashMap::new();
@@ -1283,12 +1301,17 @@ pub(crate) fn append(
 /// The HTTP routes servers declare, in every language, for clients to be matched to.
 pub(crate) struct Routes(Vec<Route>);
 
+/// The host of a URL, without user and port.
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.rsplit('@').next().unwrap_or(host).split(':').next()
+}
+
 /// A URL with a literal host (`https://api.example.com/books`) may be another
 /// service's API; a local or unresolved one (`{API_URL}`, `localhost`) is ours.
 fn names_host(url: &str) -> bool {
-    let Some(rest) = url.split_once("://").map(|(_, r)| r).or_else(|| url.strip_prefix("//")) else { return false };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host).split(':').next().unwrap_or(host);
+    let Some(host) = host(url) else { return false };
     !(host.is_empty() || host.contains('{') || matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0"))
 }
 
@@ -1306,7 +1329,8 @@ fn best_route<'r>(routes: impl Iterator<Item = &'r Route>, method: &str, url: &s
         r.method == "*" || method == "{?}" || method == "*" || r.method == method || (r.method == "ACTION" && method != "GET" && method != "HEAD")
     };
     for r in routes.filter(|r| accepts(r)) {
-        if let Some((exact, certain)) = fit(&r.path, &path) {
+        let based = || (r.base > 0 && url.starts_with('{')).then(|| fit(&r.path[r.base..], &path)).flatten();
+        if let Some((exact, certain)) = fit(&r.path, &path).or_else(based) {
             match best.first().map(|b| b.0) {
                 Some(e) if e > exact => {}
                 Some(e) if e == exact => best.push((exact, certain, r)),
