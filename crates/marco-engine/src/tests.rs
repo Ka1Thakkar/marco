@@ -8780,3 +8780,102 @@ public class Cart extends shop.CartServiceGrpc.CartServiceImplBase {
     let e = g.nodes.iter().find(|n| n.id == "endpoint:grpc:shop.CartService/GetCart").unwrap();
     assert_eq!(e.locations[0].line, 5);
 }
+
+#[test]
+fn only_generated_clients_are_grpc_clients() {
+    let own = r#"
+// grpc
+import { Payments } from "./pay";
+import { CartService } from "./grpc/cart";
+const pay = new Payments(config.credentials.apiKey);
+const carts = new CartService("x");
+export function a() { return pay.charge(1); }
+export function b() { return carts.getCart(1); }
+"#;
+    let files =
+        [("own.ts", own), ("pay.ts", "export class Payments { charge(n) {} }\n"), ("grpc/cart.ts", "export class CartService { getCart(n) {} }\n")];
+    assert_eq!(grpc_calls(&files), [] as [&str; 0]);
+
+    let loader = "import * as grpc from '@grpc/grpc-js';\nexport async function load() { return grpc.loadPackageDefinition(d).shop; }\n";
+    let uses = r#"
+import { load } from "./load"; // grpc
+let kept;
+export async function once(cb) { const shop = await load(); const c = new shop.CartService("a", creds); c.getCart({}, cb); }
+export async function lazy(cb) { const shop = await load(); kept = kept || new shop.Payments("a", creds); kept.charge({}, cb); }
+export async function lazier(cb) { const shop = await load(); let c; c ??= new shop.CartService("a", creds); c.addItem({}, cb); }
+const shop = load();
+const client = new shop.CartService("a", creds);
+export function standard(x = client) { client.getCart({}); }
+"#;
+    assert_eq!(
+        grpc_calls(&[("load.ts", loader), ("uses.ts", uses)]),
+        [
+            "fn:uses.ts:lazier > shop.CartService/AddItem",
+            "fn:uses.ts:lazy > shop.Payments/Charge",
+            "fn:uses.ts:once > shop.CartService/GetCart",
+            "fn:uses.ts:standard > shop.CartService/GetCart",
+        ]
+    );
+}
+
+#[test]
+fn java_grpc_names_by_package() {
+    let call = |imports: &str| {
+        format!("package web;\n{imports}\nclass Web {{ private CartServiceGrpc.CartServiceBlockingStub s; void get() {{ s.getCart(null); }} }}\n")
+    };
+    assert_eq!(grpc_calls(&[("Web.java", &call("import com.vendor.billing.*;"))]), [] as [&str; 0]);
+    let expected = ["fn:Web.java:Web.get > shop.CartService/GetCart"];
+    assert_eq!(grpc_calls(&[("Web.java", &call("import java.util.*;\nimport com.example.shop.*;"))]), expected);
+    assert_eq!(grpc_calls(&[("Web.java", &call("import static shop.CartServiceGrpc.newBlockingStub;"))]), expected);
+
+    let java = r#"
+package shop;
+class Base extends CartServiceGrpc.CartServiceImplBase {
+    @Override public void getCart(Id a, StreamObserver<Cart> o) { }
+}
+class Impl extends Base { private Cart getCart(String id) { return null; } }
+class Only extends CartServiceGrpc.CartServiceImplBase { private Item addItem(String id) { return null; } }
+"#;
+    let g = index_sources(&[("shop.proto", SHOP_PROTO), ("Base.java", java)], &[]).unwrap();
+    assert_eq!(grpc_links(&g), ["fn:Base.java:Base.getCart < shop.CartService/GetCart"]);
+}
+
+#[test]
+fn python_grpc_stub_names() {
+    let code = r#"
+from gen.shop_pb2_grpc import (
+    CartServiceStub,
+)
+
+stub = CartServiceStub(channel)
+seen = {}
+
+def used():
+    seen[stub] = 1
+    return stub.GetCart(1)
+
+def matched(v):
+    match v:
+        case [stub]:
+            stub.GetCart(2)
+
+def local():
+    from fakes import stub
+    stub.GetCart(3)
+"#;
+    assert_eq!(grpc_calls(&[("a.py", code)]), ["fn:a.py:used > shop.CartService/GetCart"]);
+}
+
+#[test]
+fn go_grpc_packages_with_a_version() {
+    let proto = "package shop.v1; service Carts { rpc Get(A) returns (B); }";
+    let go = r#"
+package main
+
+import shopv1 "buf.build/gen/go/acme/shopv1"
+
+func get(ctx context.Context) { shopv1.NewCartsClient(conn).Get(ctx, nil) }
+"#;
+    let g = index_sources(&[("shop.proto", proto), ("go.mod", "module example.com/app\n"), ("main.go", go)], &[]).unwrap();
+    assert_eq!(grpc_links(&g), ["fn:main.go:get > shop.v1.Carts/Get"]);
+}

@@ -57,7 +57,10 @@ impl Service {
     pub fn is_go(&self, path: &str) -> bool {
         let words: BTreeSet<&str> = path.split(|c: char| !c.is_alphanumeric()).collect();
         let generated = words.iter().any(|w| ["gen", "generated", "grpc"].contains(w) || w.ends_with("pb") || w.contains("proto"));
-        self.go_packages.contains(path) || (generated && !self.package.is_empty() && self.package.split(['.', '_']).all(|w| words.contains(w)))
+        // `shop.v1` is `shop/v1` in some paths and `shopv1` in others.
+        let parts: Vec<&str> = self.package.split(['.', '_']).collect();
+        let named = parts.iter().all(|w| words.contains(w)) || (parts.len() > 1 && words.contains(parts.concat().as_str()));
+        self.go_packages.contains(path) || (generated && !self.package.is_empty() && named)
     }
 
     pub fn endpoint(&self, rpc: &Rpc) -> String {
@@ -154,7 +157,7 @@ impl Protos {
     pub fn find_java(&self, name: &str, package: &str) -> Option<&Service> {
         let of = |s: &Service| {
             let own = !s.package.is_empty() && (package == s.package || package.ends_with(&format!(".{}", s.package)));
-            own || s.java_packages.contains(package)
+            own || s.java_packages.contains(package) || (package.is_empty() && s.package.is_empty() && s.java_packages.is_empty())
         };
         let mut named = self.services.iter().filter(|s| s.name == name && of(s));
         named.next().filter(|_| named.next().is_none())

@@ -17,16 +17,28 @@ use crate::syntax::{loc, one_line, text, walk};
 /// The generated stub types, the longest ending first.
 const STUBS: [&str; 5] = ["BlockingV2Stub", "BlockingStub", "FutureStub", "AsyncStub", "Stub"];
 
-/// The service called `name`; its package is where the file imports `{name}Grpc` from, or the
-/// file's own. An import from elsewhere is the generated code of another product.
+/// The service called `name`, by the package its `{name}Grpc` is of: the one the file imports it
+/// from or writes before it, else its own or one it imports all of. Another product's generated
+/// code can have the same name.
 fn service<'p>(protos: &'p Protos, file: &SourceFile, name: &str) -> Option<&'p Service> {
     let outer = format!("{name}Grpc");
-    let words = |l: &str| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == outer);
-    let Some(import) = file.text.lines().find(|l| l.starts_with("import ") && words(l)) else {
-        return protos.find(name, &package_of(file));
-    };
-    let path = import.trim_start_matches("import ").trim_start().trim_start_matches("static ").trim();
-    protos.find_java(name, path.split(&format!(".{outer}")).next()?)
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let imports = file.text.lines().filter_map(|l| Some(l.strip_prefix("import ")?.trim_start().trim_start_matches("static ").trim()));
+    let mut packages = BTreeSet::new();
+    for (i, _) in file.text.match_indices(&outer).filter(|(i, _)| !file.text[i + outer.len()..].starts_with(word)) {
+        let before = &file.text[..i];
+        let start = before.rfind(|c: char| !word(c) && c != '.').map_or(0, |n| n + before[n..].chars().next().map_or(1, char::len_utf8));
+        if let Some(package) = before[start..].strip_suffix('.').filter(|p| !p.is_empty()) {
+            packages.insert(package.to_string());
+        }
+    }
+    if packages.is_empty() {
+        packages.insert(package_of(file));
+        packages.extend(imports.filter_map(|l| l.trim_end_matches(';').trim_end().strip_suffix(".*")).map(String::from));
+    }
+    let mut found = packages.iter().filter_map(|p| protos.find_java(name, p));
+    let first = found.next()?;
+    found.all(|s| s.full() == first.full()).then_some(first)
 }
 
 pub(super) fn grpc(files: &[SourceFile], classes: &[Class], protos: &Protos, flow: &mut Flow) {
@@ -53,18 +65,21 @@ pub(super) fn grpc(files: &[SourceFile], classes: &[Class], protos: &Protos, flo
         }
         let bases = family.iter().flat_map(|c| c.supers.iter().map(|s| (c.file, s)));
         let services = bases.filter_map(|(file, s)| service(protos, &files[file], s.strip_suffix("ImplBase")?));
-        // gRPC's own method takes an observer for the answers; a helper can have its name.
-        let answers =
-            |m: &&Node, file: usize| m.child_by_field_name("parameters").is_some_and(|p| text(p, &files[file].text).contains("StreamObserver"));
+        // gRPC's own method takes an observer for the answers, or is one of a reactive
+        // generator's; a helper can have its name.
+        let answers = |m: &&Node, file: usize| {
+            let end = m.child_by_field_name("body").map_or(m.end_byte(), |b| b.start_byte());
+            let head = &files[file].text[m.start_byte()..end];
+            ["StreamObserver", "Mono<", "Flux<", "Uni<", "Multi<"].iter().any(|t| head.contains(t))
+        };
         for service in services.collect::<Vec<_>>() {
             for rpc in &service.rpcs {
                 // The nearest class of the family that has the method.
                 let found = family.iter().find_map(|c| {
                     let named = c.methods.iter().filter(|(name, _)| service.rpc(name).is_some_and(|r| r.name == rpc.name));
-                    named
-                        .min_by_key(|(name, _)| name.as_str())
-                        .and_then(|(_, m)| m.iter().find(|m| answers(m, c.file)).or(m.first()))
-                        .map(|m| (c.file, *m))
+                    let mut named: Vec<_> = named.collect();
+                    named.sort_by_key(|(name, _)| name.as_str());
+                    named.into_iter().flat_map(|(_, m)| m).find(|m| answers(m, c.file)).map(|m| (c.file, *m))
                 });
                 let Some((file, m)) = found else { continue };
                 let (id, name) = fn_id(&files[file], m);

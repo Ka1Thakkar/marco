@@ -26,9 +26,28 @@ fn generated(file: &SourceFile) -> bool {
 
 /// The import statements of a file that bring in `name`, which say what package it is of.
 fn imported(file: &SourceFile, name: &str) -> String {
+    let src = file.text.as_str();
     let root = name.split('.').next().unwrap_or(name);
-    let words = |l: &str| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == root);
-    file.text.lines().filter(|l| (l.starts_with("import ") || l.starts_with("from ")) && words(l)).collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    walk(file.tree_root(), &mut |n| {
+        if matches!(n.kind(), "import_statement" | "import_from_statement") {
+            let code = text(n, src);
+            if code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == root) {
+                out.push_str(code);
+                out.push(' ');
+            }
+        }
+    });
+    out
+}
+
+/// The names a target gives a value to, not those in `seen[stub]` or `stub.attr`.
+fn names<'t>(target: Node<'t>, out: &mut Vec<Node<'t>>) {
+    match target.kind() {
+        "identifier" => out.push(target),
+        "attribute" | "subscript" | "call" => {}
+        _ => named_children(target).into_iter().for_each(|c| names(c, out)),
+    }
 }
 
 /// The service `{name}{suffix}` in `path` (`shop_pb2_grpc.CartServiceStub`) is generated for.
@@ -92,21 +111,22 @@ impl<'t> Cx<'_, 't> {
         for (fi, file) in self.ix.files.iter().enumerate().filter(|(_, f)| !generated(f) && f.text.contains("_pb2_grpc")) {
             let src = file.text.as_str();
             walk(file.tree_root(), &mut |n| {
-                // Names that loops, `with .. as`, `except .. as`, `:=` and unpacking bind hold something else.
+                // Names that loops, `with .. as`, `except .. as`, `:=`, unpacking, `case`,
+                // imports and `def` bind hold something else.
                 let bound = match n.kind() {
                     "for_statement" | "for_in_clause" => n.child_by_field_name("left"),
                     "as_pattern" => n.child_by_field_name("alias"),
                     "named_expression" => n.child_by_field_name("name"),
-                    "assignment" => n.child_by_field_name("left").filter(|l| !matches!(l.kind(), "identifier" | "attribute")),
+                    "assignment" => n.child_by_field_name("left").filter(|l| l.kind() != "identifier"),
+                    "case_pattern" | "import_statement" | "import_from_statement" => Some(n),
+                    "function_definition" => n.child_by_field_name("name"),
                     _ => None,
                 };
                 if let Some(bound) = bound {
                     let place = function(n).or_else(|| enclosing(n, "class_definition").map(|c| c.id()));
-                    walk(bound, &mut |x| {
-                        if x.kind() == "identifier" {
-                            out.insert(((fi, place), text(x, src).to_string()), None);
-                        }
-                    });
+                    let mut found = Vec::new();
+                    names(bound, &mut found);
+                    out.extend(found.into_iter().map(|x| (((fi, place), text(x, src).to_string()), None)));
                 }
                 let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
                 if n.kind() != "assignment" {

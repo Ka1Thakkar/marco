@@ -1563,7 +1563,7 @@ impl<'a> Names<'a> {
 
 /// What a pattern or the left side of an assignment gives a value to:
 /// `a` and `this.b` in `[a, { c: this.b }]`.
-fn targets(left: Node) -> Vec<Node> {
+pub(crate) fn targets(left: Node) -> Vec<Node> {
     match left.kind() {
         "array_pattern" | "object_pattern" | "rest_pattern" => named_children(left).into_iter().flat_map(targets).collect(),
         "pair_pattern" => left.child_by_field_name("value").map(targets).unwrap_or_default(),
