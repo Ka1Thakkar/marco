@@ -46,6 +46,10 @@ fn names<'t>(target: Node<'t>, out: &mut Vec<Node<'t>>) {
     match target.kind() {
         "identifier" => out.push(target),
         "attribute" | "subscript" | "call" => {}
+        // `import a.b as c` binds `c`, `import a.b` binds `a`, and `from a import b` only `b`.
+        "aliased_import" => target.child_by_field_name("alias").into_iter().for_each(|c| names(c, out)),
+        "dotted_name" => out.extend(target.named_child(0)),
+        "import_from_statement" => target.children_by_field_name("name", &mut target.walk()).for_each(|c| names(c, out)),
         _ => named_children(target).into_iter().for_each(|c| names(c, out)),
     }
 }

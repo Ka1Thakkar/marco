@@ -8838,6 +8838,9 @@ class Only extends CartServiceGrpc.CartServiceImplBase { private Item addItem(St
 "#;
     let g = index_sources(&[("shop.proto", SHOP_PROTO), ("Base.java", java)], &[]).unwrap();
     assert_eq!(grpc_links(&g), ["fn:Base.java:Base.getCart < shop.CartService/GetCart"]);
+    let vertx = "package shop;\nclass V extends CartServiceGrpc.CartServiceImplBase { public Future<Cart> getCart(Id id) { return null; } }\n";
+    let g = index_sources(&[("shop.proto", SHOP_PROTO), ("V.java", vertx)], &[]).unwrap();
+    assert_eq!(grpc_links(&g), ["fn:V.java:V.getCart < shop.CartService/GetCart"]);
 }
 
 #[test]
@@ -8846,6 +8849,8 @@ fn python_grpc_stub_names() {
 from gen.shop_pb2_grpc import (
     CartServiceStub,
 )
+from app.stub import settings
+import tools.stub
 
 stub = CartServiceStub(channel)
 seen = {}
@@ -8862,6 +8867,10 @@ def matched(v):
 def local():
     from fakes import stub
     stub.GetCart(3)
+
+def renamed():
+    from fakes import fake as stub
+    stub.GetCart(4)
 "#;
     assert_eq!(grpc_calls(&[("a.py", code)]), ["fn:a.py:used > shop.CartService/GetCart"]);
 }

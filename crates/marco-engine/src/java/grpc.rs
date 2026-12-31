@@ -70,7 +70,9 @@ pub(super) fn grpc(files: &[SourceFile], classes: &[Class], protos: &Protos, flo
         let answers = |m: &&Node, file: usize| {
             let end = m.child_by_field_name("body").map_or(m.end_byte(), |b| b.start_byte());
             let head = &files[file].text[m.start_byte()..end];
-            ["StreamObserver", "Mono<", "Flux<", "Uni<", "Multi<"].iter().any(|t| head.contains(t))
+            ["StreamObserver", "Mono<", "Flux<", "Uni<", "Multi<", "Future<", "Promise<", "Single<", "Maybe<", "Flowable<"]
+                .iter()
+                .any(|t| head.contains(t))
         };
         for service in services.collect::<Vec<_>>() {
             for rpc in &service.rpcs {
