@@ -13,15 +13,19 @@
 //! (`app.post("/books", async (req) => ...)`) get entry names (`POST /books`)
 //! that the writes inside them share.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
 use serde_json::{Value, json};
 use tree_sitter::Node;
 
+use crate::angular::targets;
 use crate::callers::CallIndex;
 use crate::flow::owner;
-use crate::http::static_string;
+use crate::grpc::{Protos, Service};
+use crate::http::{declared, is_scope, static_string};
 use crate::model::Domain;
 use crate::recognize::Facts;
 use crate::source::SourceFile;
@@ -64,6 +68,8 @@ struct Endpoint {
     name: String,
     protocol: &'static str,
     location: Location,
+    /// Where other servers are given a gRPC method.
+    more: Vec<Location>,
     attrs: BTreeMap<String, Value>,
     /// One per declaration: an HTTP route several services declare has each one's handler.
     handlers: Vec<Handler>,
@@ -98,6 +104,8 @@ pub(crate) struct Links {
 /// The syntax the link passes look at, collected in one walk per file.
 struct Nodes<'t> {
     calls: Vec<Node<'t>>,
+    /// `new Thing(...)`.
+    news: Vec<Node<'t>>,
     /// Outermost member chains (`api.books.add`, not `api.books`).
     members: Vec<Node<'t>>,
     /// String literals passed directly as call arguments.
@@ -108,9 +116,10 @@ struct Nodes<'t> {
 
 impl<'t> Nodes<'t> {
     fn new(file: &'t SourceFile) -> Self {
-        let mut nodes = Nodes { calls: Vec::new(), members: Vec::new(), strings: Vec::new(), imports: import_sources(file) };
+        let mut nodes = Nodes { calls: Vec::new(), news: Vec::new(), members: Vec::new(), strings: Vec::new(), imports: import_sources(file) };
         walk(file.tree_root(), &mut |n| match n.kind() {
             "call_expression" => nodes.calls.push(n),
+            "new_expression" => nodes.news.push(n),
             "member_expression" if n.parent().is_none_or(|p| p.kind() != "member_expression") => nodes.members.push(n),
             "string" if n.parent().is_some_and(|p| p.kind() == "arguments") => nodes.strings.push(n),
             _ => {}
@@ -121,7 +130,7 @@ impl<'t> Nodes<'t> {
 
 /// Find endpoints and the code that requests them, and name anonymous handlers
 /// as entries in `facts`.
-pub(crate) fn discover(files: &[SourceFile], facts: &mut Facts, calls: &CallIndex) -> Links {
+pub(crate) fn discover(files: &[SourceFile], facts: &mut Facts, calls: &CallIndex, protos: &Protos) -> Links {
     let mut links = Links::default();
     let mut entries: Vec<(usize, Range, String)> = Vec::new();
     let nodes: Vec<Nodes> = files.iter().map(Nodes::new).collect();
@@ -133,6 +142,7 @@ pub(crate) fn discover(files: &[SourceFile], facts: &mut Facts, calls: &CallInde
     ipc(files, &nodes, calls, &mut links, &mut entries);
     tauri(files, &nodes, calls, &mut links);
     trpc(files, &nodes, calls, &mut links, &mut entries);
+    grpc(files, &nodes, calls, protos, &mut links, &mut entries);
     for (file, range, name) in entries {
         facts.add_entry(file, range, name);
     }
@@ -152,9 +162,16 @@ fn endpoint(
     match links.endpoints.get_mut(&id) {
         // The same route in another service (or file) keeps its own handler.
         Some(e) if protocol == "http" => e.handlers.extend(handler),
+        Some(e) if protocol == "grpc" => {
+            e.handlers.extend(handler);
+            e.more.push(location);
+        }
         Some(_) => {}
         None => {
-            links.endpoints.insert(id.clone(), Endpoint { id: id.clone(), name, protocol, location, attrs, handlers: handler.into_iter().collect() });
+            links.endpoints.insert(
+                id.clone(),
+                Endpoint { id: id.clone(), name, protocol, location, more: Vec::new(), attrs, handlers: handler.into_iter().collect() },
+            );
         }
     }
     id
@@ -1173,6 +1190,373 @@ fn trpc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, links: &mut Li
     }
 }
 
+// gRPC ------------------------------------------------------------------------
+
+/// The service a generated name (`shop.CartService`, `CartServiceClient`) is for.
+fn grpc_service<'p>(protos: &'p Protos, name: &str, suffixes: &[&str]) -> Option<&'p Service> {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    protos.find(last, name).or_else(|| suffixes.iter().find_map(|s| last.strip_suffix(s).and_then(|n| protos.find(n, name))))
+}
+
+/// The function a gRPC handler is: `h`, `h.bind(this)`, `Server.h`.
+fn grpc_handler(fi: usize, file: &SourceFile, value: Node, calls: &CallIndex) -> Option<Handler> {
+    let src = file.text.as_str();
+    let mut value = unwrap_expr(value);
+    if value.kind() == "call_expression" {
+        value = method_call(value, src).filter(|(_, m)| *m == "bind")?.0;
+    }
+    handler_of(fi, value, calls).or_else(|| {
+        // A method of a class in this file, by its name when only one has it.
+        let name = text(value.child_by_field_name("property")?, src);
+        let mut found = Vec::new();
+        walk(file.tree_root(), &mut |n| {
+            if n.kind() == "method_definition" && n.child_by_field_name("name").is_some_and(|x| text(x, src) == name) {
+                found.push(n);
+            }
+        });
+        let [one] = found.as_slice() else { return None };
+        let body = one.child_by_field_name("body")?;
+        Some(Handler::Code { file: fi, at: (body.start_byte(), body.end_byte()) })
+    })
+}
+
+/// The names a file's scopes declare, each scope read once.
+struct Bound<'t> {
+    src: &'t str,
+    scopes: RefCell<HashMap<usize, Rc<HashMap<&'t str, Node<'t>>>>>,
+}
+
+impl<'t> Bound<'t> {
+    fn new(file: &'t SourceFile) -> Self {
+        Bound { src: &file.text, scopes: RefCell::default() }
+    }
+
+    /// What a scope declares by itself, by name. Of several, a variable first.
+    fn scope(&self, s: Node<'t>) -> Rc<HashMap<&'t str, Node<'t>>> {
+        if let Some(known) = self.scopes.borrow().get(&s.id()) {
+            return known.clone();
+        }
+        let (mut variables, mut others) = (HashMap::new(), HashMap::new());
+        declared(s, self.src, &mut |name, d| match d.child_by_field_name("name").filter(|_| d.kind() == "variable_declarator") {
+            Some(pattern) => {
+                for t in targets(pattern) {
+                    variables.entry(text(t, self.src)).or_insert(d);
+                }
+            }
+            None => _ = others.entry(name).or_insert(d),
+        });
+        others.extend(variables);
+        let scope = Rc::new(others);
+        self.scopes.borrow_mut().insert(s.id(), scope.clone());
+        scope
+    }
+
+    /// What declares `name` where `n` uses it: the nearest declarator, parameter, import,
+    /// pattern, loop or `catch` that binds it.
+    fn of(&self, n: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let binds = |p: &Node| targets(p.child_by_field_name("pattern").unwrap_or(*p)).iter().any(|t| text(*t, self.src) == name);
+        let mut at = n.parent();
+        while let Some(s) = at {
+            let taken = match s.kind() {
+                "for_in_statement" => s.child_by_field_name("left").filter(binds),
+                "catch_clause" => s.child_by_field_name("parameter").filter(binds),
+                _ if is_function(s) => match s.child_by_field_name("parameters") {
+                    Some(all) => named_children(all).into_iter().find(binds),
+                    None => s.child_by_field_name("parameter").filter(binds),
+                },
+                _ => None,
+            };
+            let taken = taken.or_else(|| is_scope(s).then(|| self.scope(s).get(name).copied()).flatten());
+            if taken.is_some() {
+                return taken;
+            }
+            at = s.parent();
+        }
+        None
+    }
+
+    /// Whether a declaration brings its name in from another module.
+    fn imports(&self, d: Node) -> bool {
+        d.kind() == "import_statement" || (d.kind() == "variable_declarator" && text(d, self.src).contains("require("))
+    }
+}
+
+/// What holds a client: the declaration of the variable (or the class, for `this.client`)
+/// an expression starts with, and the expression.
+type Holder = (usize, usize, String);
+
+fn holder<'t>(fi: usize, n: Node<'t>, names: &Bound<'t>) -> Option<Holder> {
+    let root = root_of(n);
+    let of = match root.kind() {
+        "identifier" => names.of(root, text(root, names.src))?.id(),
+        "this" => class_of(root),
+        _ => return None,
+    };
+    Some((fi, of, text(n, names.src).to_string()))
+}
+
+/// What a member expression starts with.
+fn root_of(n: Node) -> Node {
+    let mut root = n;
+    while let Some(o) = root.child_by_field_name("object").filter(|_| root.kind() == "member_expression") {
+        root = o;
+    }
+    root
+}
+
+/// `b` of `a || b` and `a ?? b`, with `a`.
+fn fallback(n: Node) -> Option<(Node, Node)> {
+    let operator = n.child_by_field_name("operator").filter(|_| n.kind() == "binary_expression")?;
+    matches!(operator.kind(), "||" | "??").then(|| Some((n.child_by_field_name("left")?, n.child_by_field_name("right")?))).flatten()
+}
+
+/// The class around a node; 0 when there is none.
+fn class_of(n: Node) -> usize {
+    let mut at = n.parent();
+    while let Some(p) = at.filter(|p| !matches!(p.kind(), "class_declaration" | "class" | "abstract_class_declaration")) {
+        at = p.parent();
+    }
+    at.map_or(0, |p| p.id())
+}
+
+/// The files, as the search for clients looks at them.
+struct Grpc<'t, 'c> {
+    files: &'t [SourceFile],
+    nodes: &'c [Nodes<'t>],
+    calls: &'c CallIndex<'t>,
+    protos: &'c Protos,
+}
+
+impl<'t, 'c> Grpc<'t, 'c> {
+    /// The file of the project a name declared by `d` comes from.
+    fn source(&self, fi: usize, d: Node, name: &str, names: &Bound<'t>) -> Option<usize> {
+        self.nodes[fi].imports.get(name).filter(|_| names.imports(d)).and_then(|m| self.calls.relative_file(fi, m))
+    }
+
+    /// Is `name` a module of generated code, or an object grpc-js loaded from a `.proto` file?
+    fn loaded(&self, fi: usize, at: Node<'t>, name: &str, names: &Bound<'t>, depth: usize) -> bool {
+        let Some(d) = names.of(at, name).filter(|_| depth < 5) else { return false };
+        let loads = |code: &str| code.contains("loadPackageDefinition(") || code.contains("grpc.load(");
+        if loads(text(d, names.src)) {
+            return true;
+        }
+        if let Some(module) = self.nodes[fi].imports.get(name).filter(|_| names.imports(d)) {
+            let words = |w: &str| ["gen", "generated", "pb", "grpc", "proto", "protos"].contains(&w) || w.ends_with("pb");
+            return module.split(|c: char| !c.is_alphanumeric()).any(|w| words(&w.to_lowercase()))
+                || self.source(fi, d, name, names).is_some_and(|f| loads(&self.files[f].text));
+        }
+        let Some(value) = d.child_by_field_name("value").filter(|_| d.kind() == "variable_declarator") else { return false };
+        // `const shop = loaded.shop`, `const shop = loadProto(path).shop`: what the value starts with.
+        let mut root = unwrap_expr(value);
+        loop {
+            let next = match root.kind() {
+                "member_expression" | "subscript_expression" => root.child_by_field_name("object"),
+                "call_expression" => root.child_by_field_name("function"),
+                "await_expression" => named_children(root).into_iter().next(),
+                _ => None,
+            };
+            match next {
+                Some(n) => root = unwrap_expr(n),
+                None => break,
+            }
+        }
+        root.kind() == "identifier" && self.loaded(fi, root, text(root, names.src), names, depth + 1)
+    }
+
+    /// Is a constructor a class the project wrote itself, in this file or the one it is imported from?
+    fn own_class(&self, fi: usize, constructor: Node<'t>, names: &Bound<'t>) -> bool {
+        let root = root_of(constructor);
+        let Some(d) = names.of(root, text(root, names.src)).filter(|_| root.kind() == "identifier") else { return false };
+        if d.kind() == "class_declaration" {
+            return true;
+        }
+        let Some(from) = self.source(fi, d, text(root, names.src), names) else { return false };
+        let code = self.files[from].text.as_str();
+        let class = format!("class {}", text(constructor, names.src).rsplit('.').next().unwrap_or(""));
+        let declares = code.match_indices(&class).any(|(i, _)| !code[i + class.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        // How the usual generators mark their files, or write their classes.
+        let generated = ["protoc", "@generated", "GENERATED CODE", "grpcWeb", "extends grpc.", "ClientConstructor"];
+        declares && !generated.iter().any(|g| code.contains(g))
+    }
+
+    /// The service that `new shop.CartService(address, credentials)` or a generated
+    /// `new CartServiceClient(..)` makes a client of. A class of the project's own can have the
+    /// name of a service, so something has to say it is gRPC's.
+    fn client(&self, fi: usize, n: Node<'t>, names: &Bound<'t>) -> Option<&'c Service> {
+        let constructor = n.child_by_field_name("constructor")?;
+        let service = grpc_service(self.protos, text(constructor, names.src), &["Client"])?;
+        let given = args(n);
+        let credentials = given.iter().any(|a| ["createInsecure(", "createSsl("].iter().any(|c| text(*a, names.src).contains(c)));
+        let root = root_of(constructor);
+        let loaded = || match root.kind() {
+            "identifier" => self.loaded(fi, root, text(root, names.src), names, 0),
+            "this" => names.src.contains("loadPackageDefinition("),
+            _ => false,
+        };
+        (!given.is_empty() && (credentials || loaded()) && !self.own_class(fi, constructor, names)).then_some(service)
+    }
+}
+
+/// Services a grpc-js server is given (`server.addService(shop.CartService.service,
+/// { getCart })`), and calls through clients (`new shop.CartService(address, ..)`,
+/// or a generated `new CartServiceClient(..)`), kept in a variable, `this.client`
+/// or an exported constant.
+fn grpc(files: &[SourceFile], nodes: &[Nodes], calls: &CallIndex, protos: &Protos, links: &mut Links, entries: &mut Vec<(usize, Range, String)>) {
+    if protos.is_empty() {
+        return;
+    }
+    let cx = Grpc { files, nodes, calls, protos };
+    let bound: Vec<Bound> = files.iter().map(Bound::new).collect();
+    // What holds a client → its service; `None` when it holds something else too.
+    let mut clients: HashMap<Holder, Option<&Service>> = HashMap::new();
+    // Those declared at the top of a file, which others can import.
+    let mut top: HashMap<(usize, String), Holder> = HashMap::new();
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        for &n in &nodes[fi].calls {
+            let Some((_, "addService")) = method_call(n, src) else { continue };
+            let given = args(n);
+            let [definition, implementation, ..] = given.as_slice() else { continue };
+            let definition = text(*definition, src).trim_end_matches(".service");
+            let Some(service) = grpc_service(protos, definition, &["Service", "Definition"]) else { continue };
+            let mut object = unwrap_expr(*implementation);
+            if object.kind() == "identifier"
+                && let Some(value) = file.declarations(text(object, src)).find_map(|d| d.child_by_field_name("value"))
+            {
+                object = unwrap_expr(value);
+            }
+            let mut found: HashMap<&str, (Node, Option<Handler>)> = HashMap::new();
+            for p in named_children(object).into_iter().filter(|_| object.kind() == "object") {
+                let (key, handler) = match p.kind() {
+                    "pair" => {
+                        let (Some(k), Some(v)) = (p.child_by_field_name("key"), p.child_by_field_name("value")) else { continue };
+                        (property_name(k, src), grpc_handler(fi, file, v, calls))
+                    }
+                    "shorthand_property_identifier" => {
+                        let body = file.function_body(text(p, src)).map(|b| Handler::Code { file: fi, at: (b.start_byte(), b.end_byte()) });
+                        (text(p, src).to_string(), body)
+                    }
+                    "method_definition" => {
+                        let (Some(k), Some(b)) = (p.child_by_field_name("name"), p.child_by_field_name("body")) else { continue };
+                        (property_name(k, src), Some(Handler::Code { file: fi, at: (b.start_byte(), b.end_byte()) }))
+                    }
+                    _ => continue,
+                };
+                if let Some(rpc) = service.rpc(&key) {
+                    if let Some(Handler::Code { file, at }) = &handler
+                        && *file == fi
+                        && p.start_byte() <= at.0
+                        && at.1 <= p.end_byte()
+                    {
+                        entries.push((fi, *at, format!("rpc {}", service.shown(rpc))));
+                    }
+                    found.insert(&rpc.name, (p, handler));
+                }
+            }
+            for rpc in &service.rpcs {
+                let (at, handler) = found.remove(rpc.name.as_str()).unwrap_or((n, None));
+                endpoint(links, "grpc", &service.key(rpc), service.shown(rpc), loc(file, at), service.attrs(rpc), handler);
+            }
+        }
+        if !file.text.contains("grpc") {
+            continue;
+        }
+        for &n in &nodes[fi].news {
+            let Some(service) = cx.client(fi, n, &bound[fi]) else { continue };
+            let mut parent = n.parent();
+            // `client || new ..`: what may be there already has to be the client itself.
+            let mut before = None;
+            while let Some(p) = parent {
+                match fallback(p) {
+                    Some((left, _)) if left.end_byte() <= n.start_byte() => before = Some(text(left, src)),
+                    _ if matches!(p.kind(), "as_expression" | "satisfies_expression" | "parenthesized_expression") => {}
+                    _ => break,
+                }
+                parent = p.parent();
+            }
+            let Some(parent) = parent else { continue };
+            let key = match parent.kind() {
+                "variable_declarator" => {
+                    parent.child_by_field_name("name").filter(|n| n.kind() == "identifier").map(|n| (fi, parent.id(), text(n, src).to_string()))
+                }
+                "assignment_expression" | "augmented_assignment_expression" => {
+                    parent.child_by_field_name("left").and_then(|l| holder(fi, l, &bound[fi]))
+                }
+                "public_field_definition" | "field_definition" => {
+                    let name = parent.child_by_field_name("name").or_else(|| parent.child_by_field_name("property"));
+                    name.map(|n| (fi, class_of(n), format!("this.{}", text(n, src))))
+                }
+                _ => None,
+            };
+            let Some(key) = key.filter(|k| before.is_none_or(|b| b == k.2)) else { continue };
+            clients
+                .entry(key)
+                .and_modify(|s| {
+                    if s.map(Service::full) != Some(service.full()) {
+                        *s = None;
+                    }
+                })
+                .or_insert(Some(service));
+        }
+        if clients.keys().all(|k| k.0 != fi) {
+            continue;
+        }
+        walk(file.tree_root(), &mut |n| match n.kind() {
+            // Another value it may hold.
+            "assignment_expression" => {
+                let (Some(left), Some(mut right)) = (n.child_by_field_name("left"), n.child_by_field_name("right").map(unwrap_expr)) else {
+                    return;
+                };
+                if let Some((_, after)) = fallback(right).filter(|(b, _)| text(*b, src) == text(left, src)) {
+                    right = unwrap_expr(after);
+                }
+                let same = matches!(right.kind(), "null" | "undefined")
+                    || text(right, src) == "undefined"
+                    || (right.kind() == "new_expression" && cx.client(fi, right, &bound[fi]).is_some());
+                if !same && let Some(held) = holder(fi, left, &bound[fi]).and_then(|h| clients.get_mut(&h)) {
+                    *held = None;
+                }
+            }
+            "variable_declarator" => {
+                let outer = n.parent().and_then(|p| p.parent()).is_some_and(|p| matches!(p.kind(), "program" | "export_statement"));
+                if let Some(name) = n.child_by_field_name("name").filter(|_| outer) {
+                    let key = (fi, n.id(), text(name, src).to_string());
+                    if clients.contains_key(&key) {
+                        top.insert((fi, key.2.clone()), key);
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+    // What the clients are called, to look no further into calls on anything else.
+    let called: BTreeSet<String> = clients.keys().map(|k| k.2.clone()).collect();
+    for (fi, file) in files.iter().enumerate() {
+        let src = file.text.as_str();
+        for &n in &nodes[fi].calls {
+            let Some((object, method)) = method_call(n, src) else { continue };
+            if !called.contains(text(object, src)) || !protos.has(method) {
+                continue;
+            }
+            let Some(key) = holder(fi, object, &bound[fi]) else { continue };
+            let imported = || {
+                let d = bound[fi].of(object, &key.2).filter(|_| object.kind() == "identifier")?;
+                let from = cx.source(fi, d, &key.2, &bound[fi])?;
+                clients.get(top.get(&(from, key.2.clone()))?)
+            };
+            let Some(Some(service)) = clients.get(&key).or_else(imported) else { continue };
+            let Some(rpc) = service.rpc(method) else { continue };
+            links.requests.push(Request {
+                file: fi,
+                at: (n.start_byte(), n.end_byte()),
+                endpoint: service.endpoint(rpc),
+                via: "grpc".into(),
+                confidence: Confidence::High,
+            });
+        }
+    }
+}
+
 // Graph -----------------------------------------------------------------------
 
 fn provenance(rule: String, confidence: Confidence, reason: &str) -> Provenance {
@@ -1220,7 +1604,7 @@ pub(crate) fn append(
                 id: e.id.clone(),
                 kind: NodeKind::Endpoint,
                 name: e.name.clone(),
-                locations: vec![e.location.clone()],
+                locations: std::iter::once(&e.location).chain(&e.more).cloned().collect(),
                 attrs: {
                     let mut a = e.attrs.clone();
                     a.insert("protocol".into(), json!(e.protocol));
@@ -1261,7 +1645,9 @@ pub(crate) fn append(
     }
 
     let mut seen = BTreeSet::new();
-    for r in links.requests.iter().filter(|r| links.endpoints.contains_key(&r.endpoint) || declared.contains(r.endpoint.as_str())) {
+    for r in links.requests.iter().filter(|r| {
+        links.endpoints.contains_key(&r.endpoint) || declared.contains(r.endpoint.as_str()) || r.endpoint.starts_with(crate::grpc::PREFIX)
+    }) {
         let Some((from, name, location, kind)) = owner_at(r.file, r.at) else { continue };
         let file = &files[r.file];
         let Some(at) = file.tree_root().descendant_for_byte_range(r.at.0, r.at.1) else { continue };
@@ -1289,7 +1675,15 @@ pub(crate) fn append(
             to: r.endpoint.clone(),
             locations: vec![loc(file, at)],
             attrs: BTreeMap::from([("via".into(), json!(r.via)), ("code".into(), json!(crate::syntax::one_line(text(at, &file.text), 100)))]),
-            provenance: provenance(format!("links/{protocol}"), r.confidence, "the name matches an endpoint the server declares"),
+            provenance: provenance(
+                format!("links/{protocol}"),
+                r.confidence,
+                if protocol == "grpc" {
+                    "calls a method of a gRPC client, declared in a .proto file"
+                } else {
+                    "the name matches an endpoint the server declares"
+                },
+            ),
         });
     }
 

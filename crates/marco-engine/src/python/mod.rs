@@ -5,6 +5,7 @@
 
 mod domains;
 mod flow;
+mod grpc;
 mod http;
 mod langgraph;
 mod messaging;
@@ -53,7 +54,7 @@ impl Language for Python {
         found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
-        flow::flow(&files.sources, graph)
+        flow::flow(&files.sources, &files.protos, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         n.kind() == "function_definition"

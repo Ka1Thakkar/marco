@@ -19,6 +19,7 @@ use serde_json::json;
 use tree_sitter::Node;
 
 use super::domains::{Index, enclosing, keyword, last, name_of, string};
+use crate::grpc::Protos;
 use crate::lang::{Flow, join};
 use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
@@ -45,7 +46,7 @@ pub(super) fn fn_id(file: &SourceFile, def: &Def) -> String {
     crate::lang::fn_id(&file.rel, crate::syntax::owner_type(def.node, &file.text).as_deref(), &def.name)
 }
 
-pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
+pub(super) fn flow(files: &[SourceFile], protos: &Protos, graph: &Graph) -> Flow {
     let mut flow = Flow::default();
     let ix = Index::new(files);
     let defs = defs(&ix);
@@ -69,6 +70,7 @@ pub(super) fn flow(files: &[SourceFile], graph: &Graph) -> Flow {
     cx.calls(&tasks, &mut flow);
     cx.http_clients(&mut flow);
     cx.messaging(&mut flow);
+    cx.grpc(protos, &mut flow);
     flow.prune(graph);
     flow
 }

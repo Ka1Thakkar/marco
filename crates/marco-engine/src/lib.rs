@@ -14,6 +14,7 @@ pub mod export;
 mod feign;
 mod flow;
 mod go;
+mod grpc;
 mod http;
 mod java;
 mod lang;
@@ -76,6 +77,7 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     let text = |(rel, text): &&(&str, &str)| source::TextFile { rel: rel.to_string(), text: text.to_string() };
     let schemas = sources.iter().filter(|(rel, _)| rel.ends_with(".prisma")).map(|s| text(&s)).collect();
     let sql = sources.iter().filter(|(rel, _)| rel.ends_with(".sql")).map(|s| text(&s)).collect();
+    let protos = sources.iter().filter(|(rel, _)| rel.ends_with(".proto")).map(|s| text(&s)).collect();
     let mut langs = lang::files();
     let mut claimed = BTreeSet::new();
     for (rel, text) in sources {
@@ -86,7 +88,12 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
     let files = sources
         .iter()
         .filter(|(rel, _)| {
-            !rel.ends_with(".prisma") && !rel.ends_with(".rs") && !rel.ends_with(".sql") && !claimed.contains(rel) && config::kind(rel).is_none()
+            !rel.ends_with(".prisma")
+                && !rel.ends_with(".rs")
+                && !rel.ends_with(".sql")
+                && !rel.ends_with(".proto")
+                && !claimed.contains(rel)
+                && config::kind(rel).is_none()
         })
         .map(|(rel, text)| SourceFile::parse(rel, text.to_string()))
         .collect();
@@ -107,13 +114,14 @@ pub fn index_sources(sources: &[(&str, &str)], npm: &[&str]) -> Result<Graph> {
         has_package_json: !npm.is_empty(),
         schemas,
         sql,
+        protos,
         langs,
         configs,
     };
     analyze("(memory)".into(), ws, &types::TypeIndex::default())
 }
 
-fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Graph> {
+fn analyze(root: String, mut ws: Workspace, types: &types::TypeIndex) -> Result<Graph> {
     // `MARCO_TIMINGS=1` prints how long each phase took, to stderr.
     let timings = std::env::var_os("MARCO_TIMINGS").is_some();
     let mut last = std::time::Instant::now();
@@ -123,6 +131,10 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
         }
         last = std::time::Instant::now();
     };
+    let protos = std::sync::Arc::new(grpc::Protos::new(&ws.protos));
+    for l in &mut ws.langs {
+        l.protos = protos.clone();
+    }
     let recognizers = recognize::builtin_for(&ws.npm_dependencies, ws.has_package_json)?;
     let mut facts = recognize::run(&recognizers, &ws.files);
     lap("recognize");
@@ -137,7 +149,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     lap("domains");
     let calls = callers::CallIndex::new(&ws.files);
     lap("calls");
-    let links = links::discover(&ws.files, &mut facts, &calls);
+    let links = links::discover(&ws.files, &mut facts, &calls, &protos);
     lap("links");
     writes::collect_writes(&ws.files, &facts, &mut domains, types, &calls);
     defaults::apply(&ws.files, &facts, &mut domains);
@@ -166,6 +178,7 @@ fn analyze(root: String, ws: Workspace, types: &types::TypeIndex) -> Result<Grap
     links::split_shared_routes(&mut graph, &mut routes, &services);
     links::link_http_calls(&mut graph, &routes, &services);
     topics::resolve(&mut graph, &services);
+    grpc::resolve(&mut graph, &protos, &services);
     services.append(&mut graph, &services::zuul::Gateways::find(ws.langs.iter().flat_map(|l| &l.sources)));
     links::mirrors(&mut graph, &domains);
     lap("graph");

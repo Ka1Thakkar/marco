@@ -561,7 +561,7 @@ pub(super) struct TypeRef {
     built_here: bool,
 }
 
-fn type_ref(t: &str) -> TypeRef {
+pub(super) fn type_ref(t: &str) -> TypeRef {
     let t = t.trim_start_matches(['*', '&', '[', ']']);
     let t = t.split(['{', '(', '[']).next().unwrap_or(t).trim();
     match t.rsplit_once('.') {
@@ -967,6 +967,12 @@ impl Packages {
             names: files.iter().map(package).collect(),
             modules,
         }
+    }
+
+    /// Is an import path one of the project's own packages, whether or not its code is there?
+    /// Without `go.mod` files, a path ending in one of its directories is.
+    pub(super) fn own(&self, path: &str) -> bool {
+        if self.modules.is_empty() { self.dirs.iter().any(|d| import_reaches(path, d)) } else { self.resolve(path).is_some() }
     }
 
     /// The repository directory an import path names, through the `go.mod` whose module path

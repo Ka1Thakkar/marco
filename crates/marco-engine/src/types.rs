@@ -245,6 +245,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             sql: Vec::new(),
+            protos: Vec::new(),
             langs: Vec::new(),
             configs: Vec::new(),
         };
@@ -278,6 +279,7 @@ mod tests {
             has_package_json: true,
             schemas: Vec::new(),
             sql: Vec::new(),
+            protos: Vec::new(),
             langs: Vec::new(),
             configs: Vec::new(),
         };

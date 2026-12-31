@@ -4,6 +4,7 @@
 
 mod domains;
 mod flow;
+mod grpc;
 
 use ast_grep_language::SupportLang;
 use tree_sitter::Node;
@@ -42,7 +43,7 @@ impl Language for Go {
         domains::domains(&files.sources, &files.resources)
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
-        flow::flow(&files.sources, &files.resources, graph)
+        flow::flow(files, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         matches!(n.kind(), "function_declaration" | "method_declaration")

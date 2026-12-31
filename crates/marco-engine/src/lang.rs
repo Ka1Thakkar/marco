@@ -10,12 +10,14 @@
 //! use, so a call or endpoint lands on the function that writes the state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use ast_grep_language::SupportLang;
 use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
 use serde_json::{Value, json};
 use tree_sitter::Node;
 
+use crate::grpc::{Protos, Rpc, Service};
 use crate::model::Domain;
 use crate::source::{SourceFile, TextFile};
 
@@ -55,6 +57,8 @@ pub(crate) const LANGUAGES: &[&dyn Language] =
 pub(crate) struct LangFiles {
     pub sources: Vec<SourceFile>,
     pub resources: Vec<TextFile>,
+    /// The gRPC services the workspace declares, the same for every language.
+    pub protos: Arc<Protos>,
 }
 
 /// Empty file lists, one per adapter.
@@ -225,6 +229,21 @@ impl Flow {
         id
     }
 
+    /// A gRPC method, and the function that implements it. Empty when it is not known: the
+    /// method is served where it is registered then, next to where others implement it.
+    pub fn rpc(&mut self, service: &Service, rpc: &Rpc, location: Location, handler: &str) {
+        let id = self.endpoint("grpc", &service.key(rpc), service.shown(rpc), location.clone(), service.attrs(rpc), handler);
+        if let Some(n) = self.nodes.get_mut(&id).filter(|n| handler.is_empty() && !n.locations.contains(&location)) {
+            n.locations.push(location);
+        }
+    }
+
+    /// A call of a gRPC method through a client generated from its `.proto` file.
+    pub fn rpc_call(&mut self, from: &str, service: &Service, rpc: &Rpc, location: Location, code: String) {
+        let why = "calls a method of a gRPC client, declared in a .proto file";
+        self.request(from, &service.endpoint(rpc), location, "grpc", code, (Confidence::High, why));
+    }
+
     /// A route; `service` tells apart routes with one path in several
     /// services of a repository (`order-service:GET /orders/:id`).
     pub fn http_route(&mut self, method: &str, path: &str, location: Location, handler: &str, framework: &str, service: Option<&str>) -> String {
@@ -363,7 +382,8 @@ impl Flow {
     }
 }
 
-/// Add each adapter's flow to the graph; a node the graph already has is kept.
+/// Add each adapter's flow to the graph; a node the graph already has is kept. A gRPC method
+/// may be served in several languages: its node has the places of all.
 pub(crate) fn merge(graph: &mut Graph, flows: Vec<Flow>) {
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut edges: BTreeSet<String> = graph.edges.iter().map(|e| e.id.clone()).collect();
@@ -371,6 +391,10 @@ pub(crate) fn merge(graph: &mut Graph, flows: Vec<Flow>) {
         for (id, n) in flow.nodes {
             if ids.insert(id) {
                 graph.nodes.push(n);
+            } else if n.id.starts_with(crate::grpc::PREFIX)
+                && let Some(had) = graph.nodes.iter_mut().find(|x| x.id == n.id)
+            {
+                had.locations.extend(n.locations);
             }
         }
         for (id, e) in flow.edges {
