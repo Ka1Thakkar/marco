@@ -31,7 +31,7 @@ impl Workload {
 }
 
 /// The objects of a file, those in a `List` included.
-fn objects(text: &str) -> Vec<Yaml> {
+pub(super) fn objects(text: &str) -> Vec<Yaml> {
     let list = |y: &Yaml| kind_of(y) == Some("List");
     config::yaml(text)
         .into_iter()
@@ -39,19 +39,19 @@ fn objects(text: &str) -> Vec<Yaml> {
         .collect()
 }
 
-fn path<'y>(y: &'y Yaml, keys: &[&str]) -> Option<&'y Yaml> {
+pub(super) fn path<'y>(y: &'y Yaml, keys: &[&str]) -> Option<&'y Yaml> {
     keys.iter().try_fold(y, |y, k| y.get(k))
 }
 
-fn kind_of(y: &Yaml) -> Option<&str> {
+pub(super) fn kind_of(y: &Yaml) -> Option<&str> {
     y.get("kind").and_then(Yaml::str)
 }
 
-fn name_of(y: &Yaml) -> Option<&str> {
+pub(super) fn name_of(y: &Yaml) -> Option<&str> {
     path(y, &["metadata", "name"]).and_then(Yaml::str)
 }
 
-fn namespace_of(y: &Yaml) -> Option<&str> {
+pub(super) fn namespace_of(y: &Yaml) -> Option<&str> {
     path(y, &["metadata", "namespace"]).and_then(Yaml::str)
 }
 
@@ -188,7 +188,7 @@ fn version(name: &str, host: &str) -> bool {
 }
 
 /// Is one of two folders the other, or around it?
-fn around(a: &str, b: &str) -> bool {
+pub(super) fn around(a: &str, b: &str) -> bool {
     within(a, b) || within(b, a)
 }
 
@@ -506,6 +506,7 @@ pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile], bases: &BTr
         let s = &mut known.list[i];
         s.hosts.extend(w.hosts);
         s.clusters.insert(project(&w.folder).to_string());
+        s.namespaces.insert(w.namespace.clone());
         s.started_with |= w.started_with;
         for (k, v, at) in w.env {
             s.set(&k, v, at);
