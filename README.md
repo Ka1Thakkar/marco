@@ -44,7 +44,8 @@ code did to them.
 - **System map.** Services from docker-compose, Helm, Kubernetes manifests,
   Dockerfiles and package manifests, and the calls between them: HTTP requests matched to the endpoint
   another service serves, or whose URL at least names that service, paths an
-  nginx or Apache configuration forwards, services a Zuul gateway finds in its
+  nginx or Apache configuration forwards, or a Kubernetes Ingress or Istio
+  gateway lets in, services a Zuul gateway finds in its
   registry, gRPC calls through the `.proto` files, and events through their
   topic. Where none is found, a compose
   `links` entry between two services stands in. Pick an arrow to see each

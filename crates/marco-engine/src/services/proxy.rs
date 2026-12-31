@@ -104,16 +104,18 @@ enum Runners {
 const MAX_RULES: usize = 1000;
 const MAX_MEMBERS: usize = 64;
 
-/// A link from the service that runs a proxy to one it forwards to.
+/// A link from the service that runs a proxy, or a cluster's ingress, to one it forwards to.
 #[derive(Clone, Debug)]
 pub(super) struct Forward {
-    from: usize,
-    to: usize,
-    path: String,
-    url: String,
-    at: Location,
+    pub from: usize,
+    pub to: usize,
+    pub path: String,
+    pub url: String,
+    pub at: Location,
     /// The configuration is known to run in `from`, and the address names `to`.
-    sure: bool,
+    pub sure: bool,
+    /// `proxy`, or `ingress`.
+    pub via: &'static str,
 }
 
 /// A directive: its words, whether it opens a block, and its line. A word of
@@ -511,6 +513,7 @@ impl Services {
                             url: redact(&x.url),
                             at: location(&f.rel, rule.line, 1),
                             sure: certain && named,
+                            via: "proxy",
                         };
                         match from {
                             Some(_) => forwards.push(forward),
@@ -610,25 +613,30 @@ impl Services {
             .map(|((from, to), rules)| {
                 let (from, to) = (self.list[from].id(), self.list[to].id());
                 let sure = rules.iter().all(|r| r.sure);
+                let via = rules[0].via;
+                let reason = match (via, sure) {
+                    ("ingress", true) => "a rule for requests from outside the cluster sends them to the service",
+                    ("ingress", false) => {
+                        "a rule for requests from outside the cluster sends them to its name, but no manifest that deploys the service was found, or not the gateway"
+                    }
+                    (_, true) => "the proxy's configuration forwards to the service's host",
+                    _ => "a proxy configuration forwards to it, but which service runs it, or which one the address is, is not certain",
+                };
                 let config = |r: &&Forward| json!({"variable": r.path, "value": r.url, "file": r.at.file, "line": r.at.line});
                 Edge {
                     id: format!("requests:{from}->{to}"),
                     kind: EdgeKind::Requests,
                     locations: rules.iter().map(|r| r.at.clone()).collect(),
                     attrs: BTreeMap::from([
-                        ("via".into(), json!("proxy")),
+                        ("via".into(), json!(via)),
                         ("service".into(), json!(to)),
                         ("config".into(), json!(rules.iter().map(config).collect::<Vec<_>>())),
                     ]),
                     provenance: Provenance {
                         source: Source::Config,
-                        rule: Some("services/proxy".into()),
+                        rule: Some(format!("services/{via}")),
                         confidence: if sure { Confidence::High } else { Confidence::Medium },
-                        reason: Some(if sure {
-                            "the proxy's configuration forwards to the service's host".into()
-                        } else {
-                            "a proxy configuration forwards to it, but which service runs it, or which one the address is, is not certain".into()
-                        }),
+                        reason: Some(reason.into()),
                     },
                     from,
                     to,

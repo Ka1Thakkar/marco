@@ -641,7 +641,7 @@ On the dataset above, precision / recall / F1:
 
 Five of the 39 missing links between services are found, four by proxy rules and one by its port, and none is wrong. Three of them need a seventh name pair set by hand: marco calls the server `apache`, the ground truth `apache_server`. Without it they count as wrong. The rules were again chosen by reading this dataset's misses, so this is not an independent measurement.
 
-All 19 goldens and 23 other graphs are identical, so nothing outside the dataset confirms the new links yet. The only other proxy rule in those checkouts, trigger.dev's, forwards to a port that is published in a compose file whose name (`services-compose.yml`) marco does not read, and stays unlinked. Not read: `fastcgi_pass`, `uwsgi_pass` and `grpc_pass`, Apache `RewriteRule ... [P]`, Traefik, Caddy, HAProxy and Kubernetes ingresses.
+All 19 goldens and 23 other graphs are identical, so nothing outside the dataset confirms the new links yet. The only other proxy rule in those checkouts, trigger.dev's, forwards to a port that is published in a compose file whose name (`services-compose.yml`) marco does not read, and stays unlinked. Not read: `fastcgi_pass`, `uwsgi_pass` and `grpc_pass`, Apache `RewriteRule ... [P]`, Traefik, Caddy, HAProxy and Kubernetes ingresses. Ingresses are read since 2026-12-31, see below.
 
 ### Feign clients that inherit their methods, 2026-12-24
 
@@ -726,7 +726,7 @@ Twelve of the evaluation checkouts and public projects tried have manifests:
 
 Every name added to a service that was there was checked by hand, and none is wrong. The rules were written while reading these projects, so this is not an independent measurement. No link is lost. The golden reports of ftgo, customers-orders, terrakube and multi-framework-microservices are identical; the other goldens were not rerun. The dataset above gains no link and three services, of which two are the duplicates.
 
-Not read: Helm templates, Ingress and Gateway routes, Jobs and CronJobs, settings that Kustomize generates, and a ConfigMap that holds a whole file such as `application.properties`.
+Not read: Helm templates, Ingress and Gateway routes, Jobs and CronJobs, settings that Kustomize generates, and a ConfigMap that holds a whole file such as `application.properties`. Ingress rules are read since 2026-12-31, see below.
 
 ### Kotlin: states, writes and guards, 2026-12-22
 
@@ -916,6 +916,25 @@ The methods that `.proto` files declare are now endpoints, linked to the code th
 The 14 links are the 14 pairs of services that the addresses in the Kubernetes manifests of microservices-demo give for its gRPC services. Its cart service is written in C#, which is not read, so the two links to it come from its name and the settings. The other 45 evaluation projects give the same graphs. The rules were written while reading these projects, so this is not an independent measurement.
 
 Not read: Kotlin and Rust servers and clients, `.proto` files that are not in the repository, a Node client passed as a parameter, and libraries that wrap the generated code, such as Connect or NestJS. Health checks and reflection are left out.
+
+### What a Kubernetes cluster lets in, 2026-12-31
+
+The rules of `Ingress` objects, and of Istio's `VirtualService` objects bound to a gateway, are now on the system map. A project's rules get a service called `ingress`, with a `requests` edge to every service they name, listing the host and path of each rule.
+
+* **Which rules.** Both forms of `Ingress`, with their default backend. A `VirtualService` without gateways, or for `mesh`, is about calls inside the cluster and is left out, as is one for an egress gateway and a version with a weight of 0. So are files under `docs`, `example*` or `sample*` folders.
+* **Which service.** The one the name means in the manifest's project. Confidence is high when a plain manifest deploys that service. It is medium when none does, because only compose or a Helm chart declares it, or when the Istio gateway is not in the workspace. A name that only another project deploys is not linked.
+
+| Repository | Rules | New links |
+| --- | --- | --- |
+| train-ticket | Istio | 38 |
+| sample-spring-microservices-kubernetes | Ingress | 3 |
+| aks-store-demo | Ingress | 1 |
+| microservices-demo, microservices-basics-spring-boot | Istio | 1, 1 |
+| robot-shop | Istio | 1, medium: a Helm chart deploys the service |
+
+All were compared with the files. Two names in them are not linked, as no service of the workspace answers to them: `default-http-backend` in sample-spring-microservices-kubernetes and `kafka` in train-ticket. The other 43 evaluation projects give the same graphs, and nothing is removed from these six. The rules were written while reading these projects, so this is not an independent measurement.
+
+Not read: ingresses in Helm templates (trigger.dev has two), the Gateway API (`HTTPRoute`), and the objects of Traefik, Contour and other controllers. Whether an ingress changes the path before it forwards is not shown.
 
 ## Baseline, 2026-12-08
 

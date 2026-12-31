@@ -14,6 +14,7 @@
 //! the value says which service is called. Nothing is run and nothing is
 //! guessed beyond what the files say.
 
+mod ingress;
 mod kubernetes;
 mod proxy;
 pub(crate) mod zuul;
@@ -789,6 +790,7 @@ pub(crate) fn discover(files: &[ConfigFile]) -> Services {
         }
     }
     services.proxies(files);
+    services.ingresses(files);
     services
 }
 
