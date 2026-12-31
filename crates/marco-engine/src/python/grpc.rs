@@ -1,0 +1,151 @@
+//! gRPC in Python: classes that extend the servicer generated from a `.proto`
+//! file (`class Cart(shop_pb2_grpc.CartServiceServicer)`), and calls through
+//! its stub (`shop_pb2_grpc.CartServiceStub(channel)`), kept in a local, a
+//! module variable or `self.attr`, or taken as an annotated parameter.
+
+use std::collections::HashMap;
+
+use tree_sitter::Node;
+
+use super::domains::{enclosing, last};
+use super::flow::{Cx, Def, fn_id};
+use crate::grpc::{Protos, Service};
+use crate::lang::Flow;
+use crate::source::SourceFile;
+use crate::syntax::{loc, named_children, one_line, text, walk};
+
+/// Where a name is bound: a function or class (by its node), or a file's module level.
+type Place = (usize, Option<usize>);
+
+/// What names hold: the stub's service, or `None` for a name bound to several things.
+type Stubs<'p> = HashMap<(Place, String), Option<&'p Service>>;
+
+fn generated(file: &SourceFile) -> bool {
+    file.rel.ends_with("_pb2_grpc.py") || file.rel.ends_with("_pb2.py")
+}
+
+/// The import statements of a file that bring in `name`, which say what package it is of.
+fn imported(file: &SourceFile, name: &str) -> String {
+    let root = name.split('.').next().unwrap_or(name);
+    let words = |l: &str| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == root);
+    file.text.lines().filter(|l| (l.starts_with("import ") || l.starts_with("from ")) && words(l)).collect::<Vec<_>>().join(" ")
+}
+
+/// The service `{name}{suffix}` in `path` (`shop_pb2_grpc.CartServiceStub`) is generated for.
+fn service<'p>(protos: &'p Protos, file: &SourceFile, path: &str, suffix: &str) -> Option<&'p Service> {
+    let name = last(path).strip_suffix(suffix).filter(|n| !n.is_empty())?;
+    let from = format!("{path} {}", imported(file, path));
+    // A class of the project's own may end in `Stub` too.
+    from.contains("_pb2_grpc").then(|| protos.find(name, &from)).flatten()
+}
+
+fn function(n: Node) -> Option<usize> {
+    enclosing(n, "function_definition").map(|f| f.id())
+}
+
+impl<'t> Cx<'_, 't> {
+    pub(super) fn grpc(&self, protos: &Protos, flow: &mut Flow) {
+        if protos.is_empty() {
+            return;
+        }
+        for (c, class) in self.ix.classes.iter().enumerate().filter(|(_, c)| !generated(&self.ix.files[c.fi])) {
+            // Its own bases, and those of the project's classes it extends.
+            let bases = self.ix.lineage(c).iter().map(|&a| &self.ix.classes[a]).filter(|a| !generated(&self.ix.files[a.fi]));
+            for service in bases.flat_map(|a| a.base_paths.iter().filter_map(|b| service(protos, &self.ix.files[a.fi], b, "Servicer"))) {
+                for rpc in &service.rpcs {
+                    let Some(def) = self.method(c, &rpc.name).filter(|d| !generated(&self.ix.files[d.fi])) else { continue };
+                    let id = self.shown(def, flow);
+                    flow.rpc(service, rpc, loc(&self.ix.files[class.fi], if def.fi == class.fi { def.node } else { class.body }), &id);
+                }
+            }
+        }
+        let stubs = self.stubs(protos);
+        for def in self.defs.all.iter().filter(|d| !generated(&self.ix.files[d.fi])) {
+            let file = &self.ix.files[def.fi];
+            let src = file.text.as_str();
+            walk(def.node, &mut |n| {
+                if n.kind() == "call"
+                    && let Some(f) = n.child_by_field_name("function").filter(|f| f.kind() == "attribute")
+                    && let (Some(object), Some(method)) = (f.child_by_field_name("object"), f.child_by_field_name("attribute"))
+                    && protos.has(text(method, src))
+                    && function(n) == Some(def.node.id())
+                    && let Some(service) = self.stub(protos, &stubs, def, object)
+                    && let Some(rpc) = service.rpcs.iter().find(|r| r.name == text(method, src))
+                {
+                    let caller = self.shown(def, flow);
+                    flow.rpc_call(&caller, service, rpc, loc(file, n), one_line(text(n, src), 100));
+                }
+            });
+        }
+    }
+
+    fn shown(&self, def: &Def<'t>, flow: &mut Flow) -> String {
+        let file = &self.ix.files[def.fi];
+        let id = fn_id(file, def);
+        flow.function(&id, &self.display(def), loc(file, def.node));
+        id
+    }
+
+    /// The names that hold a stub, in functions, on classes and in modules.
+    fn stubs<'p>(&self, protos: &'p Protos) -> Stubs<'p> {
+        let mut out = Stubs::new();
+        for (fi, file) in self.ix.files.iter().enumerate().filter(|(_, f)| !generated(f) && f.text.contains("_pb2_grpc")) {
+            let src = file.text.as_str();
+            walk(file.tree_root(), &mut |n| {
+                let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
+                if n.kind() != "assignment" {
+                    return;
+                }
+                let made = (right.kind() == "call")
+                    .then(|| right.child_by_field_name("function"))
+                    .flatten()
+                    .and_then(|f| service(protos, file, text(f, src), "Stub"));
+                let place = match left.kind() {
+                    "identifier" => function(n).or_else(|| enclosing(n, "class_definition").map(|c| c.id())),
+                    "attribute" if text(left, src).starts_with("self.") => enclosing(n, "class_definition").map(|c| c.id()),
+                    _ => return,
+                };
+                let full = |s: Option<&Service>| s.map(Service::full);
+                out.entry(((fi, place), text(left, src).trim_start_matches("self.").to_string()))
+                    .and_modify(|s| {
+                        // `stub = None` first is only a declaration.
+                        if right.kind() != "none" && full(*s) != full(made) {
+                            *s = None;
+                        }
+                    })
+                    .or_insert(made);
+            });
+        }
+        out
+    }
+
+    /// The service an expression is a stub of.
+    fn stub<'p>(&self, protos: &'p Protos, stubs: &Stubs<'p>, def: &Def<'t>, n: Node) -> Option<&'p Service> {
+        let (fi, src) = (def.fi, self.src(def.fi));
+        let file = &self.ix.files[fi];
+        match n.kind() {
+            "call" => service(protos, file, text(n.child_by_field_name("function")?, src), "Stub"),
+            "identifier" => {
+                let name = text(n, src).to_string();
+                if let Some(s) = stubs.get(&((fi, Some(def.node.id())), name.clone())) {
+                    return *s;
+                }
+                for p in def.node.child_by_field_name("parameters").map(named_children).unwrap_or_default() {
+                    let own = p.child_by_field_name("name").or_else(|| named_children(p).into_iter().next()).unwrap_or(p);
+                    if text(own, src) == name {
+                        return service(protos, file, text(p.child_by_field_name("type")?, src), "Stub");
+                    }
+                }
+                *stubs.get(&((fi, None), name))?
+            }
+            "attribute" => {
+                let attr = text(n, src).strip_prefix("self.")?.to_string();
+                self.ix.lineage(def.class?).iter().find_map(|&c| {
+                    let class = &self.ix.classes[c];
+                    *stubs.get(&((class.fi, class.body.parent().map(|p| p.id())), attr.clone()))?
+                })
+            }
+            _ => None,
+        }
+    }
+}

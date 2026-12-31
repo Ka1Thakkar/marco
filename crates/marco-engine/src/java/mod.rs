@@ -6,6 +6,7 @@ mod domains;
 mod elide;
 mod flow;
 mod gateway;
+mod grpc;
 mod http;
 mod migrations;
 mod queries;
@@ -69,7 +70,7 @@ impl Language for Java {
         found
     }
     fn flow(&self, files: &LangFiles, graph: &Graph) -> Flow {
-        flow::flow(&files.sources, &files.resources, graph)
+        flow::flow(files, graph)
     }
     fn is_function(&self, n: Node) -> bool {
         matches!(n.kind(), "method_declaration" | "constructor_declaration" | "compact_constructor_declaration")

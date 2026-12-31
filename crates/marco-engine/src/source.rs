@@ -102,6 +102,8 @@ pub(crate) struct Workspace {
     pub schemas: Vec<TextFile>,
     /// SQL scripts: migrations, functions.
     pub sql: Vec<TextFile>,
+    /// `.proto` files, for the gRPC services they declare.
+    pub protos: Vec<TextFile>,
     /// Sources of the other languages, one list per adapter in `lang::LANGUAGES`.
     pub langs: Vec<crate::lang::LangFiles>,
     /// Deployment configuration and package manifests (`config::kind`).
@@ -115,6 +117,7 @@ enum Loaded {
     Package(Vec<String>, Package),
     Schema(TextFile),
     Sql(TextFile),
+    Proto(TextFile),
     Lang((usize, crate::lang::Claim)),
     Source(SourceFile),
     Config(crate::config::ConfigFile),
@@ -142,6 +145,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
         has_package_json: false,
         schemas: Vec::new(),
         sql: Vec::new(),
+        protos: Vec::new(),
         langs: crate::lang::files(),
         configs: Vec::new(),
     };
@@ -154,6 +158,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
             }
             Loaded::Schema(f) => ws.schemas.push(f),
             Loaded::Sql(f) => ws.sql.push(f),
+            Loaded::Proto(f) => ws.protos.push(f),
             Loaded::Lang(c) => crate::lang::keep(&mut ws.langs, c),
             Loaded::Source(f) => ws.files.push(f),
             Loaded::Config(f) => ws.configs.push(f),
@@ -162,6 +167,7 @@ pub(crate) fn load(root: &Path) -> Result<Workspace> {
     ws.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.schemas.sort_by(|a, b| a.rel.cmp(&b.rel));
     ws.sql.sort_by(|a, b| a.rel.cmp(&b.rel));
+    ws.protos.sort_by(|a, b| a.rel.cmp(&b.rel));
     crate::config::drop_copies(&mut ws.configs);
     ws.configs.sort_by(|a, b| a.rel.cmp(&b.rel));
     for files in &mut ws.langs {
@@ -194,6 +200,10 @@ fn load_path(root: &Path, path: &Path) -> Vec<Loaded> {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return out };
     if ext == "prisma" && !is_excluded(&rel) {
         out.extend(std::fs::read_to_string(path).map(|text| Loaded::Schema(TextFile { rel, text })));
+        return out;
+    }
+    if ext == "proto" && !is_excluded(&rel) {
+        out.extend(std::fs::read_to_string(path).ok().filter(|t| t.len() <= 1_000_000).map(|text| Loaded::Proto(TextFile { rel, text })));
         return out;
     }
     // A Java adapter may also keep migrations as resources, so this does not claim the file.
@@ -233,7 +243,7 @@ pub fn reads(rel: &str) -> bool {
     if is_excluded(rel) {
         return false;
     }
-    if matches!(ext, "prisma" | "sql") || SOURCE_EXTENSIONS.contains(&ext) {
+    if matches!(ext, "prisma" | "sql" | "proto") || SOURCE_EXTENSIONS.contains(&ext) {
         return true;
     }
     match crate::lang::for_path(rel) {

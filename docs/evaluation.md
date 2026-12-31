@@ -896,6 +896,26 @@ The repository has a list of its routes that Elide generated for an older versio
 
 Not read: models in another module than the settings, of a version of their own (`@ApiVersion`), or in a package with an `@Include` of its own, models in Kotlin, Elide without Spring, and what a model's permissions forbid.
 
+### gRPC, 2026-12-31
+
+The methods that `.proto` files declare are now endpoints, linked to the code that serves them and the code that calls them, in Go, Java, Python, JavaScript and TypeScript.
+
+* **Servers.** Go types that embed `Unimplemented…Server` or are given to `Register…Server`, Java classes that extend `…ImplBase`, Python classes that extend `…Servicer`, and what `addService` gets in Node. A service that is registered in Go or Node, but whose code is not found, is still served there.
+* **Clients.** Calls on what the generated code makes (`NewCartServiceClient`, `newBlockingStub`, `CartServiceStub`, `new shop.CartService(..)`), also when kept in a variable or field, or, except in Node, taken as a parameter of its type.
+* **Several services with one method.** Each gets an endpoint, and a call goes to the one the caller's settings name. When none is named the call is shown without a service.
+* **Servers in other languages.** The method is shown where the `.proto` declares it. The call goes to a service that is called like it (`cartservice` for `CartService`) when a setting of the caller names that service's host, with medium confidence.
+
+| Repository | What changed |
+| --- | --- |
+| microservices-demo | 24 calls and 15 methods; 14 more links between services on the system map |
+| woodpecker | 12 calls from the agent to the server, and 12 methods |
+| thingsboard | 2 calls and 3 methods |
+| ftgo | 3 methods; only a test calls them |
+
+The 14 links are the 14 pairs of services that the addresses in the Kubernetes manifests of microservices-demo give for its gRPC services. Its cart service is written in C#, which is not read, so the two links to it come from its name and the settings. The other 45 evaluation projects give the same graphs. The rules were written while reading these projects, so this is not an independent measurement.
+
+Not read: Kotlin and Rust servers and clients, `.proto` files that are not in the repository, a Node client passed as a parameter, and libraries that wrap the generated code, such as Connect or NestJS. Health checks and reflection are left out.
+
 ## Baseline, 2026-12-08
 
 Engine revision: `b60b7fa` (foundation). Goldens were reviewed against pinned

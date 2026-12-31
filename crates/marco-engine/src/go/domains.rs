@@ -561,7 +561,7 @@ pub(super) struct TypeRef {
     built_here: bool,
 }
 
-fn type_ref(t: &str) -> TypeRef {
+pub(super) fn type_ref(t: &str) -> TypeRef {
     let t = t.trim_start_matches(['*', '&', '[', ']']);
     let t = t.split(['{', '(', '[']).next().unwrap_or(t).trim();
     match t.rsplit_once('.') {

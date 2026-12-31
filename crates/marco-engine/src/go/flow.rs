@@ -1,14 +1,14 @@
 //! Go flow: HTTP routes (net/http, gin, echo, chi), cron jobs, and calls resolved between
 //! functions, so a route or a job reaches the functions that write state.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use marco_graph::{Confidence, Graph};
 use serde_json::json;
 use tree_sitter::Node;
 
-use crate::lang::{Flow, join};
-use crate::source::{SourceFile, TextFile};
+use crate::lang::{Flow, LangFiles, join};
+use crate::source::SourceFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
 
 use super::domains::{Packages, TypeRef, bindings, declaring_function, dir, function, package_name, receiver_type};
@@ -36,22 +36,23 @@ const VERBS: &[&str] = &[
     "MethodFunc",
 ];
 
-struct Def<'t> {
-    fi: usize,
-    node: Node<'t>,
-    name: &'t str,
+pub(super) struct Def<'t> {
+    pub fi: usize,
+    pub node: Node<'t>,
+    pub name: &'t str,
     /// The receiver type, for methods.
-    owner: Option<String>,
+    pub owner: Option<String>,
 }
 
-struct Cx<'t> {
-    files: &'t [SourceFile],
-    packages: Packages,
-    defs: Vec<Def<'t>>,
+pub(super) struct Cx<'t> {
+    pub files: &'t [SourceFile],
+    pub packages: Packages,
+    pub defs: Vec<Def<'t>>,
     by_name: HashMap<&'t str, Vec<usize>>,
 }
 
-pub(super) fn flow(files: &[SourceFile], mods: &[TextFile], graph: &Graph) -> Flow {
+pub(super) fn flow(all: &LangFiles, graph: &Graph) -> Flow {
+    let (files, mods) = (all.sources.as_slice(), all.resources.as_slice());
     let mut flow = Flow::default();
     let mut defs = Vec::new();
     for (fi, f) in files.iter().enumerate() {
@@ -72,7 +73,8 @@ pub(super) fn flow(files: &[SourceFile], mods: &[TextFile], graph: &Graph) -> Fl
     let cx = Cx { files, packages: Packages::new(files, mods), defs, by_name };
     cx.routes(&mut flow);
     cx.jobs(&mut flow);
-    cx.calls(&mut flow);
+    let rpcs = cx.grpc(&all.protos, &mut flow);
+    cx.calls(&rpcs, &mut flow);
     flow.prune(graph);
     flow
 }
@@ -83,7 +85,7 @@ fn string(n: Node, src: &str) -> Option<String> {
 }
 
 /// The named function around a node, past closures.
-fn named_function(n: Node) -> Option<Node> {
+pub(super) fn named_function(n: Node) -> Option<Node> {
     let mut cur = n.parent();
     while let Some(p) = cur {
         if matches!(p.kind(), "function_declaration" | "method_declaration") {
@@ -95,11 +97,11 @@ fn named_function(n: Node) -> Option<Node> {
 }
 
 impl<'t> Cx<'t> {
-    fn src(&self, fi: usize) -> &'t str {
+    pub(super) fn src(&self, fi: usize) -> &'t str {
         self.files[fi].text.as_str()
     }
 
-    fn function(&self, flow: &mut Flow, d: usize) -> String {
+    pub(super) fn function(&self, flow: &mut Flow, d: usize) -> String {
         let def = &self.defs[d];
         let name = def.owner.as_ref().map_or_else(|| def.name.to_string(), |o| format!("{o}.{}", def.name));
         let id = crate::lang::fn_id(&self.files[def.fi].rel, def.owner.as_deref(), def.name);
@@ -113,7 +115,7 @@ impl<'t> Cx<'t> {
     }
 
     /// The function an expression names: `handler`, `pkg.Handler`, or a method value `h.Get`.
-    fn resolve(&self, fi: usize, n: Node<'t>) -> Option<(usize, Confidence, &'static str)> {
+    pub(super) fn resolve(&self, fi: usize, n: Node<'t>) -> Option<(usize, Confidence, &'static str)> {
         let src = self.src(fi);
         let found = |name: &str| self.by_name.get(name).map(Vec::as_slice).unwrap_or_default();
         match n.kind() {
@@ -357,14 +359,16 @@ impl<'t> Cx<'t> {
     }
 
     /// Calls between the repository's functions, through closures and `go` statements.
-    fn calls(&self, flow: &mut Flow) {
+    /// `rpcs` are calls of gRPC clients, which run code elsewhere.
+    fn calls(&self, rpcs: &BTreeSet<(usize, usize)>, flow: &mut Flow) {
         for (d, def) in self.defs.iter().enumerate() {
             let Some(body) = def.node.child_by_field_name("body") else { continue };
             walk(body, &mut |n| {
                 if n.kind() != "call_expression" || named_function(n).map(|f| f.id()) != Some(def.node.id()) {
                     return;
                 }
-                if let Some(f) = n.child_by_field_name("function")
+                if !rpcs.contains(&(def.fi, n.id()))
+                    && let Some(f) = n.child_by_field_name("function")
                     && let Some((to, confidence, reason)) = self.resolve(def.fi, f)
                     && to != d
                 {

@@ -20,7 +20,7 @@ use super::gateway::{self, Forward};
 use super::http::Http;
 use super::{annotations, arguments};
 use crate::config;
-use crate::lang::Flow;
+use crate::lang::{Flow, LangFiles};
 use crate::source::SourceFile;
 use crate::source::TextFile;
 use crate::syntax::{loc, named_children, one_line, text, walk};
@@ -168,7 +168,7 @@ pub(crate) const MAPPINGS: [(&str, &str); 6] = [
 ];
 
 /// A method's graph id and display name (`Class.method`).
-fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
+pub(super) fn fn_id(file: &SourceFile, method: Node) -> (String, String) {
     let name = trigger_of(method, &file.text);
     let owner = crate::syntax::owner_type(method, &file.text);
     let shown = owner.as_ref().map_or_else(|| name.clone(), |o| format!("{o}.{name}"));
@@ -712,7 +712,8 @@ fn calls(files: &[SourceFile], classes: &[Class], http: &Http, flow: &mut Flow) 
     }
 }
 
-pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) -> Flow {
+pub(super) fn flow(all: &LangFiles, graph: &Graph) -> Flow {
+    let (files, resources) = (all.sources.as_slice(), all.resources.as_slice());
     let mut flow = Flow::default();
     let classes = classes(files);
     let consts = Constants::new(files);
@@ -725,6 +726,7 @@ pub(super) fn flow(files: &[SourceFile], resources: &[TextFile], graph: &Graph) 
     publishers(files, &events, &topics, &consts, &mut flow);
     http.clients(&mut flow);
     calls(files, &classes, &http, &mut flow);
+    super::grpc::grpc(files, &classes, &all.protos, &mut flow);
     let requests = graph.nodes.iter().chain(flow.nodes.values()).filter_map(crate::links::client_call).collect();
     elide_routes(elide.called(&requests), qualify, &mut flow);
     flow.prune(graph);

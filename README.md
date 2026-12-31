@@ -45,7 +45,8 @@ code did to them.
   Dockerfiles and package manifests, and the calls between them: HTTP requests matched to the endpoint
   another service serves, or whose URL at least names that service, paths an
   nginx or Apache configuration forwards, services a Zuul gateway finds in its
-  registry, and events through their topic. Where none is found, a compose
+  registry, gRPC calls through the `.proto` files, and events through their
+  topic. Where none is found, a compose
   `links` entry between two services stands in. Pick an arrow to see each
   call's client code, handler and the config that filled in its URL. Passwords
   and tokens in a URL are masked in names, snippets and exports, and so are those
@@ -121,12 +122,12 @@ cargo run -p marco-app -- examples/shop
 
 | Language | States | Writes and guards | Entry points |
 | --- | --- | --- | --- |
-| TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch`, axios and Angular `HttpClient` calls |
-| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/Retrofit/OkHttp/`HttpRequest` client calls, Spring Data REST repositories, Elide models, Spring Cloud Gateway and Zuul routes |
+| TypeScript / JavaScript | string unions, enums, `as const`, Zod, React state, Convex, Prisma, TypeORM, Redux, Zustand, XState | assignments, ORM updates, setters, reducers | Express, Next.js, Remix, tRPC, Convex, Electron IPC, Tauri, client `fetch`, axios and Angular `HttpClient` calls, gRPC services and calls |
+| Java | enums, `String` fields written from a closed set | assignments, repository `@Query` updates; JPA, Liquibase and Flyway defaults | Spring routes, event and message listeners, schedules, `RestTemplate`/`WebClient`/`RestClient`/Feign/Retrofit/OkHttp/`HttpRequest` client calls, Spring Data REST repositories, Elide models, Spring Cloud Gateway and Zuul routes, gRPC services and calls |
 | Kotlin | enum classes, sealed types named as a state (`UiState`) | assignments, `copy(status = …)`, constructor calls, `MutableStateFlow`/`LiveData`/Compose state; `when`, `if`, `require`/`check`, early exits, and the same in functions that throw, return a `Left` or answer yes or no | Spring routes, Ktor routes (including `fun Route.x()` helpers, with the prefixes of the blocks that call them), `RestTemplate`/`WebClient`/Feign/Retrofit/OkHttp/`HttpRequest`/Ktor client calls |
-| Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set, LangGraph `StateGraph` | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls, Kafka topics, Redis streams and pub/sub, SQS queues |
+| Python | enums, Django `TextChoices` and `choices`, `str` fields written from a closed set, LangGraph `StateGraph` | assignments, `objects.create`, queryset `.update()`, `if` and early-exit guards | FastAPI, Flask, Django, Celery tasks and schedules, `requests`/`httpx`/`aiohttp` client calls, gRPC services and calls, Kafka topics, Redis streams and pub/sub, SQS queues |
 | Rust | enums and the fields they type | assignments, struct literals, `match`/`matches!`, early exits, Diesel filters, `sqlx::query!` | Rocket, Actix, Axum, cron |
-| Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron |
+| Go | named types with typed constants | assignments, composite literals, `if`/`switch`, early exits | gin, echo, chi, net/http, robfig/cron, gRPC services and calls |
 | Zig | enums and the struct fields they type, file structs and generics included | assignments, struct initializers, `if`/`switch`, early exits, `assert` | http.zig, tokamak, zap; calls across `@import` |
 | SQL (any language, and `.sql` files) | enum types, `CHECK` lists, defaults | `UPDATE … SET` and `INSERT` with their `WHERE` tests, including SQL built from strings, constants and helpers | the code that runs each statement |
 

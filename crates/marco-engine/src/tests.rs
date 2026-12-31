@@ -8348,3 +8348,258 @@ export function fh({ axios }: any) { return axios.get("/x"); }
     ];
     assert_eq!(calls_of(&cast, &["axios"]), ["a GET /api/x high"]);
 }
+
+const SHOP_PROTO: &str = r#"
+syntax = "proto3";
+package shop;
+option go_package = "example.com/shop/genproto";
+service CartService {
+  rpc AddItem(Item) returns (Empty) {}
+  rpc GetCart(Id) returns (Cart) {}
+}
+service Payments { rpc Charge(Card) returns (Receipt); }
+"#;
+
+/// The links of the gRPC endpoints: `handler < endpoint` for what serves one, `caller > endpoint` for a call.
+fn grpc_links(g: &Graph) -> Vec<String> {
+    let short = |id: &str| id.trim_start_matches("endpoint:grpc:").to_string();
+    let mut out: Vec<String> = g
+        .edges
+        .iter()
+        .filter_map(|e| match e.kind {
+            marco_graph::EdgeKind::Serves if e.from.starts_with("endpoint:grpc:") => Some(format!("{} < {}", e.to, short(&e.from))),
+            marco_graph::EdgeKind::Requests if e.to.starts_with("endpoint:grpc:") => Some(format!("{} > {}", e.from, short(&e.to))),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn go_grpc_servers_and_clients() {
+    let server = r#"
+package main
+
+import pb "example.com/shop/genproto"
+
+type cart struct {
+	pb.UnimplementedCartServiceServer
+}
+
+func (c *cart) AddItem(ctx context.Context, in *pb.Item) (*pb.Empty, error) { return nil, nil }
+func (c *cart) GetCart(ctx context.Context, in *pb.Id) (*pb.Cart, error) { return nil, nil }
+func (c *cart) helper() {}
+
+type pay struct{}
+
+func (p *pay) Charge(ctx context.Context, in *pb.Card) (*pb.Receipt, error) { return nil, nil }
+
+func main() {
+	srv := grpc.NewServer()
+	p := &pay{}
+	pb.RegisterPaymentsServer(srv, p)
+}
+"#;
+    let client = r#"
+package main
+
+import pb "example.com/shop/genproto"
+
+type front struct {
+	carts pb.CartServiceClient
+	other Local
+}
+
+type Local struct{}
+
+func (l Local) AddItem(ctx context.Context) {}
+
+func (f *front) add(ctx context.Context) { f.carts.AddItem(ctx, nil) }
+func (f *front) local(ctx context.Context) { f.other.AddItem(ctx) }
+func once(ctx context.Context, conn *grpc.ClientConn) { pb.NewCartServiceClient(conn).GetCart(ctx, nil) }
+func kept(ctx context.Context, conn *grpc.ClientConn) {
+	c := pb.NewPaymentsClient(conn)
+	c.Charge(ctx, nil)
+}
+func unknown(ctx context.Context, c Thing) { c.Charge(ctx, nil) }
+"#;
+    let g = index_sources(&[("protos/shop.proto", SHOP_PROTO), ("server/main.go", server), ("client/main.go", client)], &[]).unwrap();
+    assert_eq!(
+        grpc_links(&g),
+        [
+            "fn:client/main.go:front.add > shop.CartService/AddItem",
+            "fn:client/main.go:kept > shop.Payments/Charge",
+            "fn:client/main.go:once > shop.CartService/GetCart",
+            "fn:server/main.go:cart.AddItem < shop.CartService/AddItem",
+            "fn:server/main.go:cart.GetCart < shop.CartService/GetCart",
+            "fn:server/main.go:pay.Charge < shop.Payments/Charge",
+        ]
+    );
+    let e = g.nodes.iter().find(|n| n.id == "endpoint:grpc:shop.CartService/GetCart").unwrap();
+    assert_eq!((e.name.as_str(), &e.attrs["path"]), ("CartService/GetCart", &json!("/shop.CartService/GetCart")));
+}
+
+#[test]
+fn java_grpc_servers_and_clients() {
+    let server = r#"
+package shop.server;
+import shop.CartServiceGrpc;
+public class Cart extends CartServiceGrpc.CartServiceImplBase {
+    @Override
+    public void addItem(Item in, StreamObserver<Empty> out) { }
+    public void other() { }
+}
+"#;
+    let client = r#"
+package shop.client;
+import shop.CartServiceGrpc;
+public class Front {
+    private final CartServiceGrpc.CartServiceBlockingStub stub;
+    private final Local local;
+    public void add() { stub.withDeadlineAfter(1, SECONDS).addItem(null); }
+    public void once(Channel channel) { CartServiceGrpc.newBlockingStub(channel).getCart(null); }
+    public void own() { local.addItem(null); }
+}
+class Local { void addItem(Item i) { } }
+"#;
+    let g = index_sources(&[("shop.proto", SHOP_PROTO), ("server/Cart.java", server), ("client/Front.java", client)], &[]).unwrap();
+    assert_eq!(
+        grpc_links(&g),
+        [
+            "fn:client/Front.java:Front.add > shop.CartService/AddItem",
+            "fn:client/Front.java:Front.once > shop.CartService/GetCart",
+            "fn:server/Cart.java:Cart.addItem < shop.CartService/AddItem",
+        ]
+    );
+}
+
+#[test]
+fn python_grpc_servers_and_clients() {
+    let server = r#"
+import shop_pb2_grpc
+
+class Cart(shop_pb2_grpc.CartServiceServicer):
+    def AddItem(self, request, context):
+        return None
+
+    def helper(self):
+        return None
+"#;
+    let client = r#"
+import shop_pb2_grpc
+
+class Front:
+    def __init__(self, channel):
+        self.carts = shop_pb2_grpc.CartServiceStub(channel)
+
+    def add(self):
+        return self.carts.AddItem(None)
+
+def once(channel):
+    stub = shop_pb2_grpc.PaymentsStub(channel)
+    return stub.Charge(None)
+
+def unknown(stub):
+    return stub.Charge(None)
+"#;
+    let g = index_sources(&[("shop.proto", SHOP_PROTO), ("server/cart.py", server), ("client/front.py", client)], &[]).unwrap();
+    assert_eq!(
+        grpc_links(&g),
+        [
+            "fn:client/front.py:Front.add > shop.CartService/AddItem",
+            "fn:client/front.py:once > shop.Payments/Charge",
+            "fn:server/cart.py:Cart.AddItem < shop.CartService/AddItem",
+        ]
+    );
+}
+
+#[test]
+fn node_grpc_servers_and_clients() {
+    let server = r#"
+const grpc = require("@grpc/grpc-js");
+const shop = grpc.loadPackageDefinition(definition).shop;
+function addItem(call, callback) { callback(null, {}); }
+const server = new grpc.Server();
+server.addService(shop.CartService.service, { addItem, getCart: (call, callback) => callback(null, {}) });
+"#;
+    let client = r#"
+import * as grpc from "@grpc/grpc-js";
+const shop = grpc.loadPackageDefinition(definition).shop;
+const payments = new shop.Payments("payments:1", grpc.credentials.createInsecure());
+export function pay() { return payments.charge({}); }
+export function own(local: any) { return local.charge({}); }
+"#;
+    let g = index_sources(&[("shop.proto", SHOP_PROTO), ("server/index.js", server), ("client/index.ts", client)], &[]).unwrap();
+    assert_eq!(
+        grpc_links(&g),
+        [
+            "fn:client/index.ts:pay > shop.Payments/Charge",
+            "fn:server/index.js:addItem < shop.CartService/AddItem",
+            "fn:server/index.js:getCart > rpc CartService/GetCart < shop.CartService/GetCart",
+        ]
+    );
+}
+
+#[test]
+fn a_grpc_call_goes_to_the_service_the_settings_name() {
+    let compose = r#"
+services:
+  front:
+    build: ./front
+    environment:
+      - CART_ADDR=cart-b:7070
+      - PAYMENTS_ADDR=payments:50051
+  cart-a:
+    build: ./cart-a
+  cart-b:
+    build: ./cart-b
+  payments:
+    build: ./payments
+"#;
+    let server = r#"
+import shop_pb2_grpc
+
+class Cart(shop_pb2_grpc.CartServiceServicer):
+    def AddItem(self, request, context):
+        return None
+"#;
+    let client = r#"
+import shop_pb2_grpc
+
+def add(channel):
+    return shop_pb2_grpc.CartServiceStub(channel).AddItem(None)
+
+def pay(channel):
+    return shop_pb2_grpc.PaymentsStub(channel).Charge(None)
+"#;
+    let graph = |compose: &str| {
+        let files = [
+            ("docker-compose.yml", compose),
+            ("shop.proto", SHOP_PROTO),
+            ("cart-a/cart.py", server),
+            ("cart-b/cart.py", server),
+            ("payments/Program.cs", ""),
+            ("front/front.py", client),
+        ];
+        index_sources(&files, &[]).unwrap()
+    };
+    let call = |g: &Graph, from: &str| {
+        let id = format!("fn:front/front.py:{from}");
+        g.edges.iter().find(|e| e.kind == marco_graph::EdgeKind::Requests && e.from == id).unwrap().clone()
+    };
+    let g = graph(compose);
+    let add = call(&g, "add");
+    assert_eq!((add.to.as_str(), add.provenance.confidence), ("endpoint:grpc:cart-b:shop.CartService/AddItem", Confidence::Medium));
+    assert_eq!(add.attrs["config"][0]["variable"], json!("CART_ADDR"));
+    let contains = edges(&g, marco_graph::EdgeKind::Contains);
+    assert!(contains.contains(&("service:cart-a", "endpoint:grpc:cart-a:shop.CartService/AddItem")), "{contains:?}");
+    // No code of the payments service is read: it is known by its name and the setting.
+    let pay = call(&g, "pay");
+    assert_eq!((pay.to.as_str(), &pay.attrs["service"]), ("endpoint:grpc:shop.Payments/Charge", &json!("service:payments")));
+    // Without the settings, neither is a guess.
+    let g = graph(&compose.replace("cart-b:7070", "elsewhere:1").replace("payments:50051", "elsewhere:2"));
+    let (add, pay) = (call(&g, "add"), call(&g, "pay"));
+    assert_eq!((add.to.as_str(), add.provenance.confidence), ("endpoint:grpc:shop.CartService/AddItem", Confidence::Low));
+    assert!(!add.attrs.contains_key("service") && !pay.attrs.contains_key("service"));
+}

@@ -120,6 +120,14 @@ impl Service {
     }
 }
 
+/// A service that a setting of another one names, and the setting.
+pub(crate) struct Reached {
+    /// Its index in [`Services::list`].
+    pub service: usize,
+    pub variable: String,
+    pub setting: Setting,
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Services {
     pub list: Vec<Service>,
@@ -1220,6 +1228,30 @@ impl Services {
                 }
             }
         }
+    }
+
+    /// The services whose hosts the settings of the code at `rel` name
+    /// (`CART_SERVICE_ADDR=cartservice:7070`), each with the setting.
+    pub fn named_by(&self, rel: &str) -> Vec<Reached> {
+        let Some(from) = self.owner(rel) else { return Vec::new() };
+        let s = &self.list[from];
+        let lookup = |k: &str| s.env.get(k).or_else(|| s.props.get(k)).and_then(|v| v.first()).map(|v| v.value.clone());
+        let env = s.env.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::interpolate(&v.value, &lookup))));
+        let props =
+            s.props.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v, config::spring_interpolate(&v.value, &mut |k: &str| lookup(k), 0))));
+        let mut out: Vec<Reached> = Vec::new();
+        for (key, setting, value) in env.chain(props) {
+            // gRPC's own form of an address: `dns:///cartservice:7070`.
+            for (host, port) in infra_hosts_in(key, value.trim_start_matches("dns:///")) {
+                let url = format!("tcp://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default());
+                let Some(t) = self.target_in(&url, &self.scope(Some(from), &setting.at.file)) else { continue };
+                let Some(to) = self.list.iter().position(|s| std::ptr::eq(s, t.service)).filter(|to| *to != from) else { continue };
+                if !out.iter().any(|r| r.service == to && r.variable == *key) {
+                    out.push(Reached { service: to, variable: key.clone(), setting: setting.clone() });
+                }
+            }
+        }
+        out
     }
 
     /// Links to the services `wanted` that a service `depends_on`, when nothing

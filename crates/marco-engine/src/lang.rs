@@ -10,12 +10,14 @@
 //! use, so a call or endpoint lands on the function that writes the state.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use ast_grep_language::SupportLang;
 use marco_graph::{Confidence, Edge, EdgeKind, Graph, Location, Node as GraphNode, NodeKind, Provenance, Source};
 use serde_json::{Value, json};
 use tree_sitter::Node;
 
+use crate::grpc::{Protos, Rpc, Service};
 use crate::model::Domain;
 use crate::source::{SourceFile, TextFile};
 
@@ -55,6 +57,8 @@ pub(crate) const LANGUAGES: &[&dyn Language] =
 pub(crate) struct LangFiles {
     pub sources: Vec<SourceFile>,
     pub resources: Vec<TextFile>,
+    /// The gRPC services the workspace declares, the same for every language.
+    pub protos: Arc<Protos>,
 }
 
 /// Empty file lists, one per adapter.
@@ -223,6 +227,17 @@ impl Flow {
             provenance: provenance(Source::Recognizer, rule, Confidence::High, "the framework runs this function for the endpoint"),
         });
         id
+    }
+
+    /// A gRPC method, and the function that implements it (empty when it is not known).
+    pub fn rpc(&mut self, service: &Service, rpc: &Rpc, location: Location, handler: &str) {
+        self.endpoint("grpc", &service.key(rpc), service.shown(rpc), location, service.attrs(rpc), handler);
+    }
+
+    /// A call of a gRPC method through a client generated from its `.proto` file.
+    pub fn rpc_call(&mut self, from: &str, service: &Service, rpc: &Rpc, location: Location, code: String) {
+        let why = "calls a method of a gRPC client, declared in a .proto file";
+        self.request(from, &service.endpoint(rpc), location, "grpc", code, (Confidence::High, why));
     }
 
     /// A route; `service` tells apart routes with one path in several
