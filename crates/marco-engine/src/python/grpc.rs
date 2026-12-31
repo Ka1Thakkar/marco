@@ -17,7 +17,7 @@ use crate::syntax::{loc, named_children, one_line, text, walk};
 /// Where a name is bound: a function or class (by its node), or a file's module level.
 type Place = (usize, Option<usize>);
 
-/// What names hold: the stub's service, or `None` for a name bound to several things.
+/// What names hold: the stub's service, or `None` for something else, or for several things.
 type Stubs<'p> = HashMap<(Place, String), Option<&'p Service>>;
 
 fn generated(file: &SourceFile) -> bool {
@@ -35,8 +35,8 @@ fn imported(file: &SourceFile, name: &str) -> String {
 fn service<'p>(protos: &'p Protos, file: &SourceFile, path: &str, suffix: &str) -> Option<&'p Service> {
     let name = last(path).strip_suffix(suffix).filter(|n| !n.is_empty())?;
     let from = format!("{path} {}", imported(file, path));
-    // A class of the project's own may end in `Stub` too.
-    from.contains("_pb2_grpc").then(|| protos.find(name, &from)).flatten()
+    // A class of the project's own may end in `Stub` too, and so may another product's.
+    protos.find_python(name, &from)
 }
 
 fn function(n: Node) -> Option<usize> {
@@ -92,6 +92,22 @@ impl<'t> Cx<'_, 't> {
         for (fi, file) in self.ix.files.iter().enumerate().filter(|(_, f)| !generated(f) && f.text.contains("_pb2_grpc")) {
             let src = file.text.as_str();
             walk(file.tree_root(), &mut |n| {
+                // Names that loops, `with .. as`, `except .. as`, `:=` and unpacking bind hold something else.
+                let bound = match n.kind() {
+                    "for_statement" | "for_in_clause" => n.child_by_field_name("left"),
+                    "as_pattern" => n.child_by_field_name("alias"),
+                    "named_expression" => n.child_by_field_name("name"),
+                    "assignment" => n.child_by_field_name("left").filter(|l| !matches!(l.kind(), "identifier" | "attribute")),
+                    _ => None,
+                };
+                if let Some(bound) = bound {
+                    let place = function(n).or_else(|| enclosing(n, "class_definition").map(|c| c.id()));
+                    walk(bound, &mut |x| {
+                        if x.kind() == "identifier" {
+                            out.insert(((fi, place), text(x, src).to_string()), None);
+                        }
+                    });
+                }
                 let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right")) else { return };
                 if n.kind() != "assignment" {
                     return;
@@ -127,14 +143,21 @@ impl<'t> Cx<'_, 't> {
             "call" => service(protos, file, text(n.child_by_field_name("function")?, src), "Stub"),
             "identifier" => {
                 let name = text(n, src).to_string();
-                if let Some(s) = stubs.get(&((fi, Some(def.node.id())), name.clone())) {
-                    return *s;
-                }
-                for p in def.node.child_by_field_name("parameters").map(named_children).unwrap_or_default() {
-                    let own = p.child_by_field_name("name").or_else(|| named_children(p).into_iter().next()).unwrap_or(p);
-                    if text(own, src) == name {
-                        return service(protos, file, text(p.child_by_field_name("type")?, src), "Stub");
+                // The function around it, lambdas and the functions around that included.
+                let mut at = n.parent();
+                while let Some(f) = at {
+                    if matches!(f.kind(), "function_definition" | "lambda") {
+                        if let Some(s) = stubs.get(&((fi, Some(f.id())), name.clone())) {
+                            return *s;
+                        }
+                        for p in f.child_by_field_name("parameters").map(named_children).unwrap_or_default() {
+                            let own = p.child_by_field_name("name").or_else(|| named_children(p).into_iter().next()).unwrap_or(p);
+                            if text(own, src) == name {
+                                return service(protos, file, text(p.child_by_field_name("type")?, src), "Stub");
+                            }
+                        }
                     }
+                    at = f.parent();
                 }
                 *stubs.get(&((fi, None), name))?
             }

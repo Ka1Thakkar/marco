@@ -32,8 +32,12 @@ pub(crate) struct Rpc {
 pub(crate) struct Service {
     pub name: String,
     pub package: String,
-    /// The Go import path its generated code has (`option go_package`).
-    go_package: Option<String>,
+    /// The Go import paths its generated code has (`option go_package`), one per copy of the file.
+    go_packages: BTreeSet<String>,
+    /// The Java packages, likewise (`option java_package`).
+    java_packages: BTreeSet<String>,
+    /// The names of the files that declare it, as Python's generated modules have them: `shop` for `shop.proto`.
+    modules: BTreeSet<String>,
     pub rpcs: Vec<Rpc>,
 }
 
@@ -46,6 +50,14 @@ impl Service {
     /// The method a language's generated code calls `name`: `GetCart`, `getCart`, `get_cart`.
     pub fn rpc(&self, name: &str) -> Option<&Rpc> {
         self.rpcs.iter().find(|r| r.name == name).or_else(|| self.rpcs.iter().find(|r| plain(&r.name) == plain(name)))
+    }
+
+    /// Does the Go import path `path` say it is this service's generated code? For code outside
+    /// the project: that of another product can declare a service of the same name.
+    pub fn is_go(&self, path: &str) -> bool {
+        let words: BTreeSet<&str> = path.split(|c: char| !c.is_alphanumeric()).collect();
+        let generated = words.iter().any(|w| ["gen", "generated", "grpc"].contains(w) || w.ends_with("pb") || w.contains("proto"));
+        self.go_packages.contains(path) || (generated && !self.package.is_empty() && self.package.split(['.', '_']).all(|w| words.contains(w)))
     }
 
     pub fn endpoint(&self, rpc: &Rpc) -> String {
@@ -89,7 +101,9 @@ impl Protos {
             }
             match services.iter_mut().find(|o| o.name == s.name && o.package == s.package) {
                 Some(o) => {
-                    o.go_package = o.go_package.take().or(s.go_package);
+                    o.go_packages.extend(s.go_packages);
+                    o.java_packages.extend(s.java_packages);
+                    o.modules.extend(s.modules);
                     for r in s.rpcs {
                         if o.rpcs.iter().all(|x| x.name != r.name) {
                             o.rpcs.push(r);
@@ -121,10 +135,29 @@ impl Protos {
         }
         let only = |found: Vec<&'_ Service>| (found.len() == 1).then(|| found[0].full());
         let words: BTreeSet<&str> = hint.split(|c: char| !c.is_alphanumeric()).collect();
-        let full = only(named.iter().copied().filter(|s| s.go_package.as_deref().is_some_and(|p| p == hint)).collect()).or_else(|| {
+        let full = only(named.iter().copied().filter(|s| s.go_packages.contains(hint)).collect()).or_else(|| {
             only(named.iter().copied().filter(|s| !s.package.is_empty() && s.package.split(['.', '_']).all(|w| words.contains(w))).collect())
         })?;
         named.into_iter().find(|s| s.full() == full)
+    }
+
+    /// The service called `name` that a Python import statement brings in: the
+    /// generated module has the name of the `.proto` file (`shop_pb2_grpc`).
+    pub fn find_python(&self, name: &str, import: &str) -> Option<&Service> {
+        let words: BTreeSet<&str> = import.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+        let from = |s: &Service| s.modules.iter().any(|m| words.contains(format!("{m}_pb2_grpc").as_str()));
+        let named: Vec<&Service> = self.services.iter().filter(|s| s.name == name && from(s)).collect();
+        if let [one] = named.as_slice() { Some(one) } else { self.find(name, import).filter(|s| from(s)) }
+    }
+
+    /// The service called `name` whose generated Java code is in `package`.
+    pub fn find_java(&self, name: &str, package: &str) -> Option<&Service> {
+        let of = |s: &Service| {
+            let own = !s.package.is_empty() && (package == s.package || package.ends_with(&format!(".{}", s.package)));
+            own || s.java_packages.contains(package)
+        };
+        let mut named = self.services.iter().filter(|s| s.name == name && of(s));
+        named.next().filter(|_| named.next().is_none())
     }
 }
 
@@ -177,7 +210,8 @@ fn parse(file: &TextFile) -> Vec<Service> {
         Location { file: file.rel.clone(), line: before.matches('\n').count() + 1, column: before.len() - line + 1 }
     };
     let mut package = String::new();
-    let mut go_package = None;
+    let (mut go_packages, mut java_packages) = (BTreeSet::new(), BTreeSet::new());
+    let stem = file.rel.rsplit('/').next().unwrap_or("").trim_end_matches(".proto").replace(['-', '.'], "_");
     let mut services: Vec<Service> = Vec::new();
     let mut depth = 0usize;
     // The depth inside the service being read.
@@ -190,12 +224,23 @@ fn parse(file: &TextFile) -> Vec<Service> {
                 inside = inside.filter(|d| depth >= *d);
             }
             "package" if depth == 0 && word(i + 2) == ";" => package = word(i + 1).to_string(),
-            "option" if depth == 0 && word(i + 1) == "go_package" && word(i + 2) == "=" => {
-                let path = word(i + 3).trim_matches(['"', '\'']);
-                go_package = Some(path.split(';').next().unwrap_or(path).to_string());
+            "option" if depth == 0 && word(i + 2) == "=" => {
+                let value = word(i + 3).trim_matches(['"', '\'']);
+                match word(i + 1) {
+                    "go_package" => _ = go_packages.insert(value.split(';').next().unwrap_or(value).to_string()),
+                    "java_package" => _ = java_packages.insert(value.to_string()),
+                    _ => {}
+                }
             }
             "service" if depth == 0 && word(i + 2) == "{" => {
-                services.push(Service { name: word(i + 1).to_string(), package: String::new(), go_package: None, rpcs: Vec::new() });
+                services.push(Service {
+                    name: word(i + 1).to_string(),
+                    package: String::new(),
+                    go_packages: BTreeSet::new(),
+                    java_packages: BTreeSet::new(),
+                    modules: BTreeSet::from([stem.clone()]),
+                    rpcs: Vec::new(),
+                });
                 inside = Some(1);
             }
             "rpc" if inside == Some(depth) && word(i + 2) == "(" => {
@@ -208,7 +253,8 @@ fn parse(file: &TextFile) -> Vec<Service> {
     }
     for s in &mut services {
         s.package = package.clone();
-        s.go_package = go_package.clone();
+        s.go_packages = go_packages.clone();
+        s.java_packages = java_packages.clone();
     }
     services
 }
@@ -386,7 +432,7 @@ service Users{rpc Get(Id)returns(User){}}
         )]);
         let shown: Vec<String> = p.services.iter().flat_map(|s| s.rpcs.iter().map(|r| format!("{}:{}", s.key(r), r.at.line))).collect();
         assert_eq!(shown, ["shop.v1.CartService/AddItem:10", "shop.v1.CartService/Watch:13", "shop.v1.Users/Get:15"]);
-        assert_eq!(p.services[0].go_package.as_deref(), Some("example.com/shop/v1"));
+        assert!(p.services[0].go_packages.contains("example.com/shop/v1"));
         let cart = &p.services[0];
         assert!(["AddItem", "addItem", "add_item"].iter().all(|n| cart.rpc(n).is_some_and(|r| r.name == "AddItem")));
         assert!(cart.rpc("Remove").is_none());

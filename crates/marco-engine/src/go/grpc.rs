@@ -101,14 +101,66 @@ fn callee<'t>(call: Node<'t>, src: &'t str) -> Option<(Option<&'t str>, &'t str)
     }
 }
 
+/// How a name is bound around `at` in the function `f`, where [`bindings`] does not look.
+enum Other<'t> {
+    /// The first of the values a call gives: `client, err := connect()`.
+    First(Node<'t>),
+    /// A loop's, a type switch's or a channel's value, another of several, or one of several bindings.
+    Unknown,
+}
+
+fn other<'t>(f: Node<'t>, at: Node, name: &str, src: &str) -> Option<Other<'t>> {
+    let holds = |n: Option<Node>| n.is_some_and(|b| b.start_byte() <= at.start_byte() && at.end_byte() <= b.end_byte());
+    let mut found = Vec::new();
+    walk(f, &mut |n| {
+        let left = match n.kind() {
+            "range_clause" | "receive_statement" if holds(n.parent()) => n.child_by_field_name("left"),
+            "type_switch_statement" if holds(Some(n)) => n.child_by_field_name("alias"),
+            "short_var_declaration" | "assignment_statement" if n.start_byte() < at.start_byte() && holds(n.parent()) => {
+                n.child_by_field_name("left")
+            }
+            "var_spec" if n.start_byte() < at.start_byte() && holds(block(n)) => {
+                let names = n.children_by_field_name("name", &mut n.walk()).collect::<Vec<_>>();
+                if names.len() > 1 && names.iter().any(|x| text(*x, src) == name) {
+                    found.push(Other::Unknown);
+                }
+                None
+            }
+            _ => None,
+        };
+        let Some(left) = left else { return };
+        let names = if left.kind() == "expression_list" { named_children(left) } else { vec![left] };
+        let Some(i) = names.iter().position(|x| text(*x, src) == name) else { return };
+        if !matches!(n.kind(), "short_var_declaration" | "assignment_statement") {
+            found.push(Other::Unknown);
+            return;
+        }
+        let values = n.child_by_field_name("right").map(named_children).unwrap_or_default();
+        if values.len() != names.len() {
+            found.push(match values.as_slice() {
+                [v] if i == 0 && v.kind() == "call_expression" => Other::First(*v),
+                _ => Other::Unknown,
+            });
+        }
+    });
+    if found.len() > 1 { Some(Other::Unknown) } else { found.pop() }
+}
+
+/// The block a `var` is declared in.
+fn block(spec: Node) -> Option<Node> {
+    let mut at = spec.parent();
+    while let Some(p) = at.filter(|p| matches!(p.kind(), "var_declaration" | "var_spec_list")) {
+        at = p.parent();
+    }
+    at
+}
+
 impl<'t> Cx<'t> {
     /// The service `name` of the generated package `q`, as file `fi` imports it.
     fn service<'p>(&self, protos: &'p Protos, fi: usize, q: Option<&str>, name: &str) -> Option<&'p Service> {
-        let hint = match q {
-            Some(q) => self.packages.imports[fi].get(q)?.as_str(),
-            None => dir(&self.files[fi].rel),
-        };
-        protos.find(name, hint)
+        let Some(q) = q else { return protos.find(name, dir(&self.files[fi].rel)) };
+        let path = self.packages.imports[fi].get(q)?.as_str();
+        protos.find(name, path).filter(|s| s.is_go(path) || self.packages.own(path))
     }
 
     /// Does the project's own code declare `ty`, as file `fi` names it?
@@ -142,13 +194,12 @@ impl<'t> Cx<'t> {
                 // The function around it, then those around that when it is a closure.
                 let mut at = n;
                 while let Some(f) = function(at) {
-                    let lists = [f.child_by_field_name("receiver"), f.child_by_field_name("parameters")];
-                    for p in lists.into_iter().flatten().flat_map(named_children).filter(|c| c.kind() == "parameter_declaration") {
-                        if p.children_by_field_name("name", &mut p.walk()).any(|x| text(x, src) == name) {
-                            return Some((fi, named(p.child_by_field_name("type")?, src)));
-                        }
+                    let mut values = bindings(at, name, src)?;
+                    match other(f, at, name, src) {
+                        None => {}
+                        Some(Other::First(v)) if values.is_empty() => values.push(v),
+                        Some(_) => return None,
                     }
-                    let values = bindings(at, name, src)?;
                     if !values.is_empty() {
                         // Every value it may have must be of one type.
                         let mut found = values.into_iter().map(|v| self.type_of(types, fi, v, depth + 1));
@@ -157,12 +208,24 @@ impl<'t> Cx<'t> {
                     }
                     let mut declared = None;
                     walk(f, &mut |v| {
-                        if v.kind() == "var_spec" && v.child_by_field_name("name").is_some_and(|x| text(x, src) == name) {
-                            declared = declared.or(v.child_by_field_name("type"));
+                        if v.kind() == "var_spec"
+                            && v.start_byte() < n.start_byte()
+                            && v.child_by_field_name("name").is_some_and(|x| text(x, src) == name)
+                            && block(v).is_some_and(|b| b.start_byte() <= n.start_byte() && n.end_byte() <= b.end_byte())
+                        {
+                            // The last one is the nearest.
+                            declared = v.child_by_field_name("type");
                         }
                     });
                     if let Some(t) = declared {
                         return Some((fi, named(t, src)));
+                    }
+                    let lists = [f.child_by_field_name("receiver"), f.child_by_field_name("parameters"), f.child_by_field_name("result")];
+                    for p in lists.into_iter().flatten().flat_map(named_children) {
+                        if p.children_by_field_name("name", &mut p.walk()).any(|x| text(x, src) == name) {
+                            let one = p.kind() == "parameter_declaration";
+                            return Some((fi, named(p.child_by_field_name("type").filter(|_| one)?, src)));
+                        }
                     }
                     at = f;
                 }
@@ -217,7 +280,7 @@ impl<'t> Cx<'t> {
                 found.extend(service.and_then(|x| self.service(protos, s.file, q.as_deref(), x)).map(|s| (*folder, *name, s)));
             }
         }
-        // Where a service is registered.
+        // Where a service is registered with something whose code was not found.
         let mut registered = Vec::new();
         for (fi, f) in self.files.iter().enumerate().filter(|(_, f)| !generated(f)) {
             let src = f.text.as_str();
@@ -227,11 +290,14 @@ impl<'t> Cx<'t> {
                     && let Some(service) = between(name, "Register", "Server").and_then(|x| self.service(protos, fi, q, x))
                     && let Some(value) = n.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().nth(1))
                 {
-                    registered.push((fi, n, service));
-                    if let Some((from, ty)) = self.type_of(types, fi, value, 0)
-                        && let Some((folder, name, _)) = self.structure(types, from, &ty)
-                    {
-                        found.push((folder, name, service));
+                    let ty = self.type_of(types, fi, value, 0);
+                    match ty.as_ref().and_then(|(from, ty)| self.structure(types, *from, ty)) {
+                        Some((folder, name, _)) => {
+                            found.push((folder, name, service));
+                            registered.push((fi, n, service, Some(folder)));
+                        }
+                        // `NewServer() pb.CartServiceServer`: the package of the function has the type.
+                        None => registered.push((fi, n, service, ty.map(|(from, _)| dir(&self.files[from].rel)))),
                     }
                 }
             });
@@ -245,12 +311,13 @@ impl<'t> Cx<'t> {
                 {
                     let id = self.function(flow, d);
                     flow.rpc(service, rpc, loc(&self.files[def.fi], def.node), &id);
-                    served.insert(service.full());
+                    served.insert((folder, service.full()));
                 }
             }
         }
         // A service whose implementation was not found still runs where it is registered.
-        for (fi, n, service) in registered.into_iter().filter(|(_, _, s)| !served.contains(&s.full())) {
+        let known = |folder: Option<&str>, s: &Service| folder.is_some_and(|f| served.iter().any(|(d, n)| *d == f && *n == s.full()));
+        for (fi, n, service, _) in registered.into_iter().filter(|(_, _, s, folder)| !known(*folder, s)) {
             for rpc in &service.rpcs {
                 flow.rpc(service, rpc, loc(&self.files[fi], n), "");
             }

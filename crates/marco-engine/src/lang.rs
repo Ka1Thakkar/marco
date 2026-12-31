@@ -229,9 +229,13 @@ impl Flow {
         id
     }
 
-    /// A gRPC method, and the function that implements it (empty when it is not known).
+    /// A gRPC method, and the function that implements it. Empty when it is not known: the
+    /// method is served where it is registered then, next to where others implement it.
     pub fn rpc(&mut self, service: &Service, rpc: &Rpc, location: Location, handler: &str) {
-        self.endpoint("grpc", &service.key(rpc), service.shown(rpc), location, service.attrs(rpc), handler);
+        let id = self.endpoint("grpc", &service.key(rpc), service.shown(rpc), location.clone(), service.attrs(rpc), handler);
+        if let Some(n) = self.nodes.get_mut(&id).filter(|n| handler.is_empty() && !n.locations.contains(&location)) {
+            n.locations.push(location);
+        }
     }
 
     /// A call of a gRPC method through a client generated from its `.proto` file.
@@ -378,7 +382,8 @@ impl Flow {
     }
 }
 
-/// Add each adapter's flow to the graph; a node the graph already has is kept.
+/// Add each adapter's flow to the graph; a node the graph already has is kept. A gRPC method
+/// may be served in several languages: its node has the places of all.
 pub(crate) fn merge(graph: &mut Graph, flows: Vec<Flow>) {
     let mut ids: BTreeSet<String> = graph.nodes.iter().map(|n| n.id.clone()).collect();
     let mut edges: BTreeSet<String> = graph.edges.iter().map(|e| e.id.clone()).collect();
@@ -386,6 +391,10 @@ pub(crate) fn merge(graph: &mut Graph, flows: Vec<Flow>) {
         for (id, n) in flow.nodes {
             if ids.insert(id) {
                 graph.nodes.push(n);
+            } else if n.id.starts_with(crate::grpc::PREFIX)
+                && let Some(had) = graph.nodes.iter_mut().find(|x| x.id == n.id)
+            {
+                had.locations.extend(n.locations);
             }
         }
         for (id, e) in flow.edges {
