@@ -506,6 +506,7 @@ pub(super) fn deploy(list: &mut Vec<Service>, files: &[&ConfigFile], bases: &BTr
         let s = &mut known.list[i];
         s.hosts.extend(w.hosts);
         s.clusters.insert(project(&w.folder).to_string());
+        s.namespaces.insert(w.namespace.clone());
         s.started_with |= w.started_with;
         for (k, v, at) in w.env {
             s.set(&k, v, at);

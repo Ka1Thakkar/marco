@@ -62,6 +62,8 @@ pub(crate) struct Service {
     pub projects: BTreeMap<String, bool>,
     /// The projects (folders) whose Kubernetes manifests deploy it.
     pub clusters: BTreeSet<String>,
+    /// The namespaces those say it is in; `None` is one that says none.
+    pub namespaces: BTreeSet<Option<String>>,
     /// Compose services its older `links` name, and where.
     pub links: Vec<(String, Location)>,
     /// Workspace files and folders compose mounts, and where in the container.
@@ -90,6 +92,7 @@ impl Service {
             depends: Vec::new(),
             projects: BTreeMap::new(),
             clusters: BTreeSet::new(),
+            namespaces: BTreeSet::new(),
             links: Vec::new(),
             mounts: Vec::new(),
             dockerfiles: Vec::new(),

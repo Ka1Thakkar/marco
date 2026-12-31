@@ -15,16 +15,22 @@ struct Rule {
     path: String,
     host: String,
     port: Option<String>,
+    /// The namespace the rule's own object is in, if it says.
+    namespace: Option<String>,
     file: String,
     at: Location,
     /// Istio: the gateway that lets the requests in is in the workspace.
     sure: bool,
 }
 
-/// `shop.example.com/orders`; a host of `*` stands for all.
+/// `shop.example.com/orders`; a host of `*` stands for all. A pattern that is no
+/// path of its own is told apart from the host: `shop.example.com ~ .*\.png`.
 fn shown(host: Option<&str>, path: Option<&str>) -> String {
     let host = host.filter(|h| *h != "*").unwrap_or_default();
-    format!("{host}{}", path.filter(|p| !p.is_empty()).unwrap_or("/"))
+    match path.filter(|p| !p.is_empty()).unwrap_or("/") {
+        p if p.starts_with('/') => format!("{host}{p}"),
+        p => format!("{host} ~ {p}").trim_start().to_string(),
+    }
 }
 
 /// The rules of an `Ingress`, in its form of today and the one before Kubernetes 1.19.
@@ -38,7 +44,15 @@ fn ingress(rel: &str, y: &Yaml, out: &mut Vec<Rule>) {
             .and_then(Yaml::str)
             .map(str::to_string);
         if let Some((name, to)) = name.and_then(|n| Some((n, n.str()?))) {
-            out.push(Rule { path: shown(host, at), host: to.to_string(), port, file: rel.to_string(), at: yaml_at(rel, name), sure: true });
+            out.push(Rule {
+                path: shown(host, at),
+                host: to.to_string(),
+                port,
+                namespace: namespace_of(y).map(str::to_string),
+                file: rel.to_string(),
+                at: yaml_at(rel, name),
+                sure: true,
+            });
         }
     };
     let Some(spec) = y.get("spec") else { return };
@@ -78,22 +92,40 @@ fn virtual_service(rel: &str, y: &Yaml, gateways: &[Gateway], out: &mut Vec<Rule
     let through = |list: Option<&Yaml>| list.map(Yaml::items).unwrap_or_default().iter().filter_map(Yaml::str).filter_map(lets_in).max();
     let Some(spec) = y.get("spec") else { return };
     let Some(sure) = through(spec.get("gateways")) else { return };
-    let hosts: Vec<Option<&str>> = spec.get("hosts").map(Yaml::items).unwrap_or_default().iter().map(Yaml::str).collect();
-    let hosts = if hosts.is_empty() { vec![None] } else { hosts };
+    let texts = |y: Option<&'_ Yaml>| y.map(Yaml::items).unwrap_or_default().iter().filter_map(Yaml::str).map(str::to_string).collect::<Vec<_>>();
+    let mut hosts = texts(spec.get("hosts"));
+    // For `mesh` too: a name of the cluster's own is not how the outside calls it.
+    if texts(spec.get("gateways")).iter().any(|g| g == "mesh") {
+        hosts.retain(|h| h == "*" || (h.contains('.') && !h.contains(".svc")));
+        if hosts.is_empty() {
+            return;
+        }
+    }
+    if hosts.is_empty() {
+        hosts.push("*".into());
+    }
     for kind in ["http", "tls", "tcp"] {
         for rule in spec.get(kind).map(Yaml::items).unwrap_or_default() {
             let matches = rule.get("match").map(Yaml::items).unwrap_or_default();
-            let mut paths: Vec<Option<&str>> = Vec::new();
+            // What the rule is for: hosts with a path.
+            let mut wanted: Vec<String> = Vec::new();
             for m in matches {
                 // A match may be for some of the gateways only.
                 if m.get("gateways").is_some_and(|g| through(Some(g)).is_none()) {
                     continue;
                 }
                 let uri = m.get("uri");
-                paths.push(["exact", "prefix", "regex"].iter().find_map(|k| uri?.get(k)?.str()));
+                let uri = ["exact", "prefix", "regex"].iter().find_map(|k| uri?.get(k)?.str());
+                // It may also be for some of the hosts; which, a pattern does not say.
+                let own = match (m.get("authority"), m.get("sniHosts")) {
+                    (Some(a), _) => vec![a.get("exact").and_then(Yaml::str).unwrap_or("*").to_string()],
+                    (None, Some(sni)) => texts(Some(sni)),
+                    _ => hosts.clone(),
+                };
+                wanted.extend(own.iter().map(|h| shown(Some(h), uri)));
             }
             if matches.is_empty() {
-                paths.push(None);
+                wanted.extend(hosts.iter().map(|h| shown(Some(h), None)));
             }
             for to in rule.get("route").map(Yaml::items).unwrap_or_default() {
                 // A version that gets none of the requests.
@@ -102,17 +134,16 @@ fn virtual_service(rel: &str, y: &Yaml, gateways: &[Gateway], out: &mut Vec<Rule
                 }
                 let Some((at, name)) = path(to, &["destination", "host"]).and_then(|h| Some((h, h.str()?))) else { continue };
                 let port = path(to, &["destination", "port", "number"]).and_then(Yaml::str);
-                for host in &hosts {
-                    for p in &paths {
-                        out.push(Rule {
-                            path: shown(*host, *p),
-                            host: name.to_string(),
-                            port: port.map(str::to_string),
-                            file: rel.to_string(),
-                            at: yaml_at(rel, at),
-                            sure,
-                        });
-                    }
+                for path in &wanted {
+                    out.push(Rule {
+                        path: path.clone(),
+                        host: name.to_string(),
+                        port: port.map(str::to_string),
+                        namespace: space.map(str::to_string),
+                        file: rel.to_string(),
+                        at: yaml_at(rel, at),
+                        sure,
+                    });
                 }
             }
         }
@@ -156,27 +187,45 @@ impl Services {
     /// service of the workspace get one `ingress` service, which forwards to them.
     pub(super) fn ingresses(&mut self, files: &[ConfigFile]) {
         let manifests: Vec<&ConfigFile> = files.iter().filter(|f| self.manifests.contains(&f.rel)).collect();
-        let mut found: BTreeMap<String, Vec<Forward>> = BTreeMap::new();
+        let mut found: Vec<(String, Forward)> = Vec::new();
+        // The project of a rule's file → the outermost folder that deploys what its rules name.
+        // Manifests of one project can be in several folders.
+        let mut whole: BTreeMap<String, String> = BTreeMap::new();
         for rule in rules(&manifests) {
             let port = rule.port.filter(|p| p.parse::<u16>().is_ok()).map(|p| format!(":{p}")).unwrap_or_default();
-            let url = format!("http://{}{port}", rule.host.to_ascii_lowercase());
+            let host = rule.host.to_ascii_lowercase();
+            let url = format!("http://{host}{port}");
             if local(&url) {
                 continue;
             }
             let Some(target) = self.target_in(&url, &self.scope(None, &rule.file)) else { continue };
-            let project = project_of(&rule.file);
-            let deployed: Vec<&String> = target.service.clusters.iter().filter(|c| around(c, project)).collect();
-            // One that only another project deploys is not meant.
-            if deployed.is_empty() && !target.service.clusters.is_empty() {
+            let s = target.service;
+            // `web.shop.svc.cluster.local` says its namespace; a bare name is one of the rule's own.
+            let space = host.split('.').nth(1).map(String::from).or(rule.namespace);
+            if space.is_some() && !s.namespaces.is_empty() && !s.namespaces.contains(&None) && !s.namespaces.contains(&space) {
                 continue;
             }
-            let Some(to) = self.list.iter().position(|s| std::ptr::eq(s, target.service)) else { continue };
-            // Manifests of one project can be in several folders: the outermost stands for all.
-            let whole = deployed.iter().map(|c| c.as_str()).chain([project]).min_by_key(|c| c.len()).unwrap_or(project);
+            let project = project_of(&rule.file);
+            let deployed: Vec<&String> = s.clusters.iter().filter(|c| around(c, project)).collect();
+            // One that is only of another project is not meant.
+            let declared = [s.root.as_deref().unwrap_or(dir(&s.at.file)), dir(&s.at.file)];
+            if deployed.is_empty() && (!s.clusters.is_empty() || !declared.iter().any(|d| around(d, project))) {
+                continue;
+            }
+            let Some(to) = self.list.iter().position(|o| std::ptr::eq(o, s)) else { continue };
+            let outermost = deployed.iter().map(|c| c.as_str()).chain([project]).min_by_key(|c| c.len()).unwrap_or(project);
+            let known = whole.entry(project.to_string()).or_insert_with(|| outermost.to_string());
+            if outermost.len() < known.len() {
+                *known = outermost.to_string();
+            }
             let sure = rule.sure && !deployed.is_empty();
-            found.entry(whole.to_string()).or_default().push(Forward { from: 0, to, path: rule.path, url, at: rule.at, sure, via: "ingress" });
+            found.push((project.to_string(), Forward { from: 0, to, path: rule.path, url, at: rule.at, sure, via: "ingress" }));
         }
-        for (project, forwards) in found {
+        let mut grouped: BTreeMap<&String, Vec<Forward>> = BTreeMap::new();
+        for (project, forward) in found {
+            grouped.entry(&whole[&project]).or_default().push(forward);
+        }
+        for (project, forwards) in grouped {
             let taken = |n: &str| self.list.iter().any(|s| s.name.eq_ignore_ascii_case(n));
             let mut names = ["ingress".to_string(), format!("{}-ingress", project.replace('/', "-"))].into_iter().filter(|n| !n.starts_with('-'));
             let name = names.find(|n| !taken(n)).or_else(|| (2..).map(|i| format!("ingress-{i}")).find(|n| !taken(n))).unwrap_or_default();
@@ -322,5 +371,71 @@ spec:
         assert_eq!(of(&gateway("egressgateway"), "  gateways:\n  - door\n"), none);
         assert_eq!(of(&gateway("ingressgateway"), "  gateways:\n  - mesh\n"), none);
         assert_eq!(of(&gateway("ingressgateway"), ""), none);
+    }
+
+    /// A `VirtualService` in `k8s/` for a gateway beside it.
+    fn istio(spec: &str) -> String {
+        format!(
+            "apiVersion: networking.istio.io/v1\nkind: Gateway\nmetadata:\n  name: door\nspec:\n  selector:\n    istio: ingressgateway\n---\napiVersion: networking.istio.io/v1\nkind: VirtualService\nmetadata:\n  name: shop\nspec:\n{spec}"
+        )
+    }
+
+    /// `to path` of each link.
+    fn reached(list: &[(&str, &str)]) -> Vec<String> {
+        let part = |l: String| l.split_once(" -> ").unwrap().1.split(" http://").next().unwrap().to_string();
+        forwards(list).into_iter().map(part).collect()
+    }
+
+    #[test]
+    fn a_match_says_which_hosts_a_rule_is_for() {
+        let apps = app("alpha") + &app("beta");
+        let of = |spec: &str| reached(&[("k8s/apps.yaml", &apps), ("k8s/istio.yaml", &istio(spec))]);
+        let tls = "  hosts: [a.example.com, b.example.com]
+  gateways: [door]
+  tls:
+  - match: [{sniHosts: [a.example.com]}]
+    route: [{destination: {host: alpha}}]
+  - match: [{sniHosts: [b.example.com]}]
+    route: [{destination: {host: beta}}]
+";
+        assert_eq!(of(tls), ["alpha a.example.com/", "beta b.example.com/"]);
+        let http = "  hosts: [a.example.com, b.example.com]
+  gateways: [door]
+  http:
+  - match: [{authority: {exact: a.example.com}, uri: {prefix: /x}}]
+    route: [{destination: {host: alpha}}]
+  - match: [{authority: {prefix: a.}, uri: {prefix: /y}}]
+    route: [{destination: {host: alpha}}]
+  - match: [{uri: {regex: '.*[.]png'}}]
+    route: [{destination: {host: beta}}]
+";
+        assert_eq!(of(http), ["alpha a.example.com/x", "alpha /y", "beta a.example.com ~ .*[.]png", "beta b.example.com ~ .*[.]png"]);
+        let both = "  hosts: [alpha, alpha.shop.svc.cluster.local, a.example.com]
+  gateways: [door, mesh]
+  http:
+  - route: [{destination: {host: alpha}}]
+";
+        assert_eq!(of(both), ["alpha a.example.com/"]);
+        assert_eq!(of(&both.replace(", a.example.com", "")), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_name_is_one_of_the_rule_s_namespace_and_project() {
+        let shop = app("web").replace("  name: web\nspec", "  name: web\n  namespace: shop\nspec");
+        let of = |space: &str| TODAY.replace("  name: shop\nspec", &format!("  name: shop\n  namespace: {space}\nspec"));
+        assert_eq!(reached(&[("k8s/web.yaml", &shop), ("k8s/in.yaml", &of("shop"))]), ["web /"]);
+        assert_eq!(reached(&[("k8s/web.yaml", &shop), ("k8s/in.yaml", TODAY)]), ["web /"]);
+        assert_eq!(reached(&[("k8s/web.yaml", &shop), ("k8s/in.yaml", &of("blog"))]), [] as [&str; 0]);
+        let far = |host: &str| istio(&format!("  hosts: ['*']\n  gateways: [door]\n  http:\n  - route: [{{destination: {{host: {host}}}}}]\n"));
+        assert_eq!(reached(&[("k8s/web.yaml", &shop), ("k8s/in.yaml", &far("web.shop.svc.cluster.local"))]), ["web /"]);
+        assert_eq!(reached(&[("k8s/web.yaml", &shop), ("k8s/in.yaml", &far("web.blog.svc.cluster.local"))]), [] as [&str; 0]);
+
+        let compose = "services:\n  web:\n    build: ./web\n";
+        assert_eq!(reached(&[("shop/docker-compose.yml", compose), ("blog/k8s/in.yaml", TODAY)]), [] as [&str; 0]);
+        // One project's rules are one ingress, also when only compose knows a service.
+        let rules = istio("  hosts: ['*']\n  gateways: [door]\n  http:\n  - route: [{destination: {host: alpha}}, {destination: {host: web}}]\n");
+        let files = [("docker-compose.yml", compose), ("k8s/a.yaml", &app("alpha")), ("istio/v.yaml", &rules)];
+        let from: BTreeSet<String> = forwards(&files).iter().map(|l| l.split(" -> ").next().unwrap().to_string()).collect();
+        assert_eq!((forwards(&files).len(), from), (2, BTreeSet::from(["ingress".to_string()])));
     }
 }

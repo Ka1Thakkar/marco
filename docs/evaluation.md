@@ -922,7 +922,7 @@ Not read: Kotlin and Rust servers and clients, `.proto` files that are not in th
 The rules of `Ingress` objects, and of Istio's `VirtualService` objects bound to a gateway, are now on the system map. A project's rules get a service called `ingress`, with a `requests` edge to every service they name, listing the host and path of each rule.
 
 * **Which rules.** Both forms of `Ingress`, with their default backend. A `VirtualService` without gateways, or for `mesh`, is about calls inside the cluster and is left out, as is one for an egress gateway and a version with a weight of 0. So are files under `docs`, `example*` or `sample*` folders.
-* **Which service.** The one the name means in the manifest's project. Confidence is high when a plain manifest deploys that service. It is medium when none does, because only compose or a Helm chart declares it, or when the Istio gateway is not in the workspace. A name that only another project deploys is not linked.
+* **Which service.** The one the name means in the manifest's project. Confidence is high when a plain manifest deploys that service. It is medium when none does, because only compose or a Helm chart declares it, or when the Istio gateway is not in the workspace. A name that only another project declares or deploys, or only another namespace has, is not linked.
 
 | Repository | Rules | New links |
 | --- | --- | --- |
