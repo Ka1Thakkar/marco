@@ -95,11 +95,22 @@ fn virtual_service(rel: &str, y: &Yaml, gateways: &[Gateway], out: &mut Vec<Rule
     let texts = |y: Option<&'_ Yaml>| y.map(Yaml::items).unwrap_or_default().iter().filter_map(Yaml::str).map(str::to_string).collect::<Vec<_>>();
     let mut hosts = texts(spec.get("hosts"));
     // For `mesh` too: a name of the cluster's own is not how the outside calls it.
-    if texts(spec.get("gateways")).iter().any(|g| g == "mesh") {
-        hosts.retain(|h| h == "*" || (h.contains('.') && !h.contains(".svc")));
-        if hosts.is_empty() {
-            return;
-        }
+    let mesh = texts(spec.get("gateways")).iter().any(|g| g == "mesh");
+    let destinations: BTreeSet<&str> = ["http", "tls", "tcp"]
+        .iter()
+        .flat_map(|k| spec.get(k).map(Yaml::items).unwrap_or_default())
+        .flat_map(|r| r.get("route").map(Yaml::items).unwrap_or_default())
+        .filter_map(|to| path(to, &["destination", "host"])?.str()?.split('.').next())
+        .collect();
+    let outside = |h: &String| {
+        // `web.shop` is the `web` of a namespace when the rules send to a `web`.
+        let short = h.split_once('.').is_some_and(|(name, rest)| !rest.contains('.') && destinations.contains(name));
+        !mesh || h == "*" || (h.contains('.') && !h.ends_with(".svc") && !h.contains(".svc.") && !short)
+    };
+    let named = !hosts.is_empty();
+    hosts.retain(outside);
+    if named && hosts.is_empty() {
+        return;
     }
     if hosts.is_empty() {
         hosts.push("*".into());
@@ -116,12 +127,17 @@ fn virtual_service(rel: &str, y: &Yaml, gateways: &[Gateway], out: &mut Vec<Rule
                 }
                 let uri = m.get("uri");
                 let uri = ["exact", "prefix", "regex"].iter().find_map(|k| uri?.get(k)?.str());
-                // It may also be for some of the hosts; which, a pattern does not say.
-                let own = match (m.get("authority"), m.get("sniHosts")) {
-                    (Some(a), _) => vec![a.get("exact").and_then(Yaml::str).unwrap_or("*").to_string()],
+                // It may also be for some of the hosts.
+                let mut own = match (m.get("authority"), m.get("sniHosts")) {
+                    (Some(a), _) => {
+                        let of = |k: &str| a.get(k).and_then(Yaml::str);
+                        let pattern = || of("prefix").map(|p| format!("{p}*")).or_else(|| Some(format!("({})", of("regex")?)));
+                        of("exact").map(String::from).or_else(pattern).into_iter().collect()
+                    }
                     (None, Some(sni)) => texts(Some(sni)),
                     _ => hosts.clone(),
                 };
+                own.retain(outside);
                 wanted.extend(own.iter().map(|h| shown(Some(h), uri)));
             }
             if matches.is_empty() {
@@ -188,9 +204,11 @@ impl Services {
     pub(super) fn ingresses(&mut self, files: &[ConfigFile]) {
         let manifests: Vec<&ConfigFile> = files.iter().filter(|f| self.manifests.contains(&f.rel)).collect();
         let mut found: Vec<(String, Forward)> = Vec::new();
-        // The project of a rule's file → the outermost folder that deploys what its rules name.
-        // Manifests of one project can be in several folders.
+        // The project of a rule's file → the outermost folder that deploys what its rules name,
+        // as manifests of one project can be in several folders. One that deploys some of it
+        // itself is a project of its own, which may share a service with others.
         let mut whole: BTreeMap<String, String> = BTreeMap::new();
+        let mut settled: BTreeSet<String> = BTreeSet::new();
         for rule in rules(&manifests) {
             let port = rule.port.filter(|p| p.parse::<u16>().is_ok()).map(|p| format!(":{p}")).unwrap_or_default();
             let host = rule.host.to_ascii_lowercase();
@@ -213,10 +231,14 @@ impl Services {
                 continue;
             }
             let Some(to) = self.list.iter().position(|o| std::ptr::eq(o, s)) else { continue };
-            let outermost = deployed.iter().map(|c| c.as_str()).chain([project]).min_by_key(|c| c.len()).unwrap_or(project);
+            let own = deployed.iter().any(|c| *c == project);
+            let outermost = deployed.iter().map(|c| c.as_str()).chain([project]).min_by_key(|c| c.len()).filter(|_| !own).unwrap_or(project);
             let known = whole.entry(project.to_string()).or_insert_with(|| outermost.to_string());
-            if outermost.len() < known.len() {
+            if own || (outermost.len() < known.len() && !settled.contains(project)) {
                 *known = outermost.to_string();
+            }
+            if own {
+                settled.insert(project.to_string());
             }
             let sure = rule.sure && !deployed.is_empty();
             found.push((project.to_string(), Forward { from: 0, to, path: rule.path, url, at: rule.at, sure, via: "ingress" }));
@@ -409,7 +431,7 @@ spec:
   - match: [{uri: {regex: '.*[.]png'}}]
     route: [{destination: {host: beta}}]
 ";
-        assert_eq!(of(http), ["alpha a.example.com/x", "alpha /y", "beta a.example.com ~ .*[.]png", "beta b.example.com ~ .*[.]png"]);
+        assert_eq!(of(http), ["alpha a.example.com/x", "alpha a.*/y", "beta a.example.com ~ .*[.]png", "beta b.example.com ~ .*[.]png"]);
         let both = "  hosts: [alpha, alpha.shop.svc.cluster.local, a.example.com]
   gateways: [door, mesh]
   http:
@@ -417,6 +439,9 @@ spec:
 ";
         assert_eq!(of(both), ["alpha a.example.com/"]);
         assert_eq!(of(&both.replace(", a.example.com", "")), [] as [&str; 0]);
+        assert_eq!(of(&both.replace("alpha.shop.svc.cluster.local", "alpha.shop")), ["alpha a.example.com/"]);
+        let inside = both.to_string() + "  - match: [{authority: {exact: beta.shop.svc.cluster.local}}]\n    route: [{destination: {host: beta}}]\n";
+        assert_eq!(of(&inside), ["alpha a.example.com/"]);
     }
 
     #[test]
@@ -437,5 +462,22 @@ spec:
         let files = [("docker-compose.yml", compose), ("k8s/a.yaml", &app("alpha")), ("istio/v.yaml", &rules)];
         let from: BTreeSet<String> = forwards(&files).iter().map(|l| l.split(" -> ").next().unwrap().to_string()).collect();
         assert_eq!((forwards(&files).len(), from), (2, BTreeSet::from(["ingress".to_string()])));
+
+        // Two projects that share a service keep their own.
+        let rules = |own: &str| {
+            let to = |name: &str| format!("  - http:\n      paths:\n      - path: /{name}\n        backend: {{service: {{name: {name}}}}}\n");
+            format!("apiVersion: networking.k8s.io/v1\nkind: Ingress\nspec:\n  rules:\n{}{}", to("auth"), to(own))
+        };
+        let (auth, cart, posts, shop, blog) = (app("auth"), app("cart"), app("posts"), rules("cart"), rules("posts"));
+        let files = [
+            ("k8s/auth.yaml", auth.as_str()),
+            ("shop/k8s/cart.yaml", &cart),
+            ("shop/k8s/in.yaml", &shop),
+            ("blog/k8s/posts.yaml", &posts),
+            ("blog/k8s/in.yaml", &blog),
+        ];
+        let mut links: Vec<String> = forwards(&files).iter().map(|l| l.split(" /").next().unwrap().to_string()).collect();
+        links.sort();
+        assert_eq!(links, ["ingress -> auth", "ingress -> posts", "shop-ingress -> auth", "shop-ingress -> cart"]);
     }
 }
